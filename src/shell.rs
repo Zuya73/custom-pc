@@ -1,0 +1,376 @@
+use crate::{
+    audio::{Levels, BANDS},
+    config::{Rect, Settings},
+    draw,
+    layer::*,
+};
+use std::{ptr::null_mut, time::Instant};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::Threading::*,
+    UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+};
+
+fn layout(bar: Rect, start: Option<Rect>, tray: Option<Rect>, compact: bool) -> Vec<Rect> {
+    let h = bar.h - 7;
+    if let (true, Some(start), Some(tray)) = (compact, start, tray) {
+        let left = start.x - bar.x - 19;
+        let right = bar.w - left;
+        let notify = tray.x - bar.x - 15;
+        if left > 50 && right - left > 200 && notify > right + 18 && tray.right() == bar.right() {
+            return vec![
+                Rect::new(left, 4, right - left, h),
+                Rect::new(notify, 4, bar.w - 8 - notify, h),
+            ];
+        }
+    }
+    vec![Rect::new(9, 4, bar.w - 17, h)]
+}
+
+struct Region(HRGN);
+impl Region {
+    unsafe fn shape(boxes: &[Rect]) -> Self {
+        let result = Self(CreateRectRgn(0, 0, 0, 0));
+        for r in boxes {
+            let piece = Self(CreateRoundRectRgn(
+                r.x,
+                r.y,
+                r.right() + 1,
+                r.bottom() + 1,
+                30,
+                30,
+            ));
+            CombineRgn(result.0, result.0, piece.0, RGN_OR);
+        }
+        result
+    }
+    unsafe fn apply(self, h: HWND) -> bool {
+        if SetWindowRgn(h, self.0, 1) == 0 {
+            return false;
+        }
+        // Windows owns the HRGN on success.
+        std::mem::forget(self);
+        true
+    }
+}
+impl Drop for Region {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteObject(self.0);
+        }
+    }
+}
+struct Shape {
+    hwnd: HWND,
+    boxes: Vec<Rect>,
+    original: Option<Region>,
+}
+impl Shape {
+    fn update(&mut self, h: HWND, bar: Rect, want: &[Rect]) -> bool {
+        unsafe {
+            if self.hwnd != h {
+                self.restore();
+            }
+            let current = Region::shape(&[]);
+            let kind = GetWindowRgn(h, current.0);
+            let proposed = Region::shape(want);
+            if kind == COMPLEXREGION && EqualRgn(current.0, proposed.0) != 0 {
+                return self.hwnd == h;
+            }
+            let ours = self.hwnd == h && EqualRgn(current.0, Region::shape(&self.boxes).0) != 0;
+            let full = Region(CreateRectRgn(0, 0, bar.w, bar.h));
+            // Do not replace a region controlled by another taskbar utility.
+            if !ours && kind != 0 && EqualRgn(current.0, full.0) == 0 {
+                return false;
+            }
+            if !proposed.apply(h) {
+                return false;
+            }
+            if !ours {
+                self.original = (kind != 0).then_some(current)
+            }
+            self.hwnd = h;
+            self.boxes = want.to_vec();
+            true
+        }
+    }
+    fn restore(&mut self) {
+        unsafe {
+            if !self.hwnd.is_null() && self.hwnd == find("Shell_TrayWnd") {
+                let current = Region::shape(&[]);
+                if GetWindowRgn(self.hwnd, current.0) == COMPLEXREGION
+                    && EqualRgn(current.0, Region::shape(&self.boxes).0) != 0
+                {
+                    if let Some(original) = self.original.take() {
+                        original.apply(self.hwnd);
+                    } else {
+                        SetWindowRgn(self.hwnd, null_mut(), 1);
+                    }
+                }
+            }
+            self.original = None;
+            self.hwnd = null_mut();
+            self.boxes.clear();
+        }
+    }
+}
+impl Drop for Shape {
+    fn drop(&mut self) {
+        self.restore()
+    }
+}
+fn pid(h: HWND) -> u32 {
+    unsafe {
+        let mut id = 0;
+        GetWindowThreadProcessId(h, &mut id);
+        id
+    }
+}
+fn is_start(h: HWND) -> bool {
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid(h));
+        if p.is_null() {
+            return false;
+        }
+        let mut name = [0u16; 1024];
+        let mut len = name.len() as u32;
+        let ok = QueryFullProcessImageNameW(p, 0, name.as_mut_ptr(), &mut len);
+        CloseHandle(p);
+        if ok == 0 {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&name[..len as usize]).to_lowercase();
+        path.ends_with("\\startmenuexperiencehost.exe") || path.ends_with("\\searchhost.exe")
+    }
+}
+pub fn desktop(h: HWND) -> bool {
+    h == find("Progman")
+        || (!h.is_null()
+            && !child(h, "SHELLDLL_DefView").is_null()
+            && unsafe {
+                let mut name = [0u16; 32];
+                let n = GetClassNameW(h, name.as_mut_ptr(), 32);
+                String::from_utf16_lossy(&name[..n as usize]) == "WorkerW"
+            })
+}
+fn fullscreen(h: HWND) -> bool {
+    let screen = screen();
+    !h.is_null()
+        && !desktop(h)
+        && bounds(h).is_some_and(|r| {
+            r.x <= 0 && r.y <= 0 && r.right() >= screen.w && r.bottom() >= screen.h
+        })
+}
+fn button(start: Rect) -> Rect {
+    Rect::new(start.x + 12, start.y + 13, 23, 23)
+}
+pub struct Shell {
+    shape: Shape,
+    frame: Layer,
+    logo: Layer,
+    tray: Layer,
+    start: Layer,
+    bars: Layer,
+    last_active: HWND,
+    menu: HWND,
+    since: Instant,
+    overflow_since: Option<Instant>,
+    drawn: Vec<Rect>,
+    span: Option<Rect>,
+    levels: Levels,
+    previous: Instant,
+}
+impl Shell {
+    pub fn new() -> Self {
+        Self {
+            shape: Shape {
+                hwnd: null_mut(),
+                boxes: vec![],
+                original: None,
+            },
+            frame: Layer::new("Neon · Панель", false),
+            logo: Layer::new("Neon · Пуск", false),
+            tray: Layer::new("Neon · Трей", false),
+            start: Layer::new("Neon · Меню", false),
+            bars: Layer::new("Neon · Спектр", false),
+            last_active: null_mut(),
+            menu: null_mut(),
+            since: Instant::now(),
+            overflow_since: None,
+            drawn: vec![],
+            span: None,
+            levels: [0.; BANDS],
+            previous: Instant::now(),
+        }
+    }
+    fn menu_light(&mut self, active: HWND, enabled: bool) {
+        if self.last_active != active {
+            self.last_active = active;
+            if !active.is_null() && is_start(active) {
+                self.menu = active;
+                self.since = Instant::now()
+            }
+        }
+        if let Some(r) = bounds(self.menu).filter(|r| {
+            enabled
+                && visible(self.menu)
+                && r.w >= 500
+                && r.w <= 1600
+                && r.h >= 320
+                && (r.bottom() - area().bottom()).abs() <= 6
+        }) {
+            if self.since.elapsed().as_millis() >= 160 {
+                self.start.overlay(r, HWND_TOPMOST, || {
+                    draw::frame(r.w, r.h, &[Rect::new(11, 11, r.w - 22, r.h - 22)], 10.)
+                });
+            }
+        } else {
+            self.start.hide();
+            if !visible(self.menu) {
+                self.menu = null_mut()
+            }
+        }
+    }
+    pub fn tick(&mut self, cfg: &Settings) {
+        unsafe {
+            let active = GetForegroundWindow();
+            let bar = find("Shell_TrayWnd");
+            self.span = None;
+            self.menu_light(active, cfg.start);
+            let Some(r) = bounds(bar).filter(|r| {
+                visible(bar)
+                    && r.x == 0
+                    && r.w == screen().w
+                    && r.bottom() == screen().h
+                    && r.h == 48
+                    && GetDpiForWindow(bar) == 96
+            }) else {
+                self.shape.restore();
+                self.frame.hide();
+                self.logo.hide();
+                self.tray.hide();
+                return;
+            };
+            if fullscreen(active) {
+                self.frame.hide();
+                self.logo.hide();
+                self.tray.hide();
+                self.start.hide();
+                return;
+            }
+            let start = bounds(child(bar, "Start"));
+            let notify = bounds(child(bar, "TrayNotifyWnd"));
+            let boxes = layout(r, start, notify, cfg.islands);
+            let span = if cfg.dock {
+                boxes[0]
+            } else {
+                layout(r, start, notify, true)[0]
+            };
+            self.span = Some(Rect::new(span.x, r.y - 55, span.w, 54));
+            if cfg.dock && self.shape.update(bar, r, &boxes) {
+                if self.drawn != boxes {
+                    let outlines: Vec<_> = boxes
+                        .iter()
+                        .map(|b| Rect::new(b.x - 1, b.y - 1, b.w + 2, b.h + 2))
+                        .collect();
+                    if self
+                        .frame
+                        .upload(r, &draw::frame(r.w, r.h, &outlines, 16.), 244)
+                    {
+                        self.drawn = boxes;
+                    }
+                }
+                self.frame.place(r, HWND_BOTTOM);
+            } else {
+                self.shape.restore();
+                self.frame.hide();
+            }
+            if let Some(s) = start.filter(|s| {
+                cfg.logo
+                    && (40..=50).contains(&s.w)
+                    && s.y == r.y
+                    && GetAncestor(
+                        WindowFromPoint(POINT {
+                            x: s.x + 17,
+                            y: s.y + 18,
+                        }),
+                        GA_ROOT,
+                    ) == bar
+            }) {
+                self.logo.overlay(button(s), HWND_TOPMOST, draw::logo)
+            } else {
+                self.logo.hide()
+            }
+            let tray = find("TopLevelWindowForOverflowXamlIsland");
+            if let Some(b) = bounds(tray).filter(|b| {
+                cfg.overflow
+                    && visible(tray)
+                    && pid(bar) == pid(tray)
+                    && (55..950).contains(&b.w)
+                    && (55..1300).contains(&b.h)
+            }) {
+                if self
+                    .overflow_since
+                    .get_or_insert_with(Instant::now)
+                    .elapsed()
+                    .as_millis()
+                    >= 115
+                {
+                    self.tray.overlay(b, HWND_TOPMOST, || {
+                        draw::frame(b.w, b.h, &[Rect::new(12, 12, b.w - 24, b.h - 24)], 9.)
+                    });
+                }
+            } else {
+                self.overflow_since = None;
+                self.tray.hide()
+            }
+        }
+    }
+    pub fn animate(&mut self, target: &Levels, enabled: bool) -> bool {
+        let dt = self.previous.elapsed().as_secs_f32().min(0.085);
+        self.previous = Instant::now();
+        let Some(r) = self.span.filter(|r| enabled && r.w > 320) else {
+            self.bars.hide();
+            self.levels.fill(0.);
+            return false;
+        };
+        let mut peak = 0f32;
+        for (v, x) in self.levels.iter_mut().zip(target) {
+            let k = if *x > *v { 0.041 } else { 0.128 };
+            *v += (*x - *v) * (1. - (-dt / k).exp());
+            peak = peak.max(*v);
+        }
+        if peak < 0.019 {
+            self.bars.hide();
+            return false;
+        }
+        self.bars.upload(
+            r,
+            &draw::spectrum(r.w, &self.levels),
+            (peak * 1600.).min(241.) as u8,
+        );
+        self.bars.place(r, HWND_BOTTOM);
+        true
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn follows_start_after_login() {
+        let bar = Rect::new(0, 1392, 2560, 48);
+        let tray = Some(Rect::new(2310, 1392, 250, 48));
+        for x in [815, 793, 771, 793] {
+            let start = Rect::new(x, 1392, 45, 48);
+            assert_eq!(button(start), Rect::new(x + 12, 1405, 23, 23));
+            let shape = layout(bar, Some(start), tray, true);
+            assert_eq!(shape.len(), 2);
+            assert_eq!(shape[0].x, x - 19);
+        }
+    }
+    #[test]
+    fn fallback() {
+        assert_eq!(layout(Rect::new(0, 0, 1280, 48), None, None, true).len(), 1);
+    }
+}

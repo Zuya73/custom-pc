@@ -1,0 +1,6 @@
+/target/
+/preview.png
+*.pdb
+*.log
+.vs/
+.idea/

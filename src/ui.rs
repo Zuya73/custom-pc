@@ -1,0 +1,499 @@
+use crate::{
+    audio,
+    config::{Rect, Settings, SCALES},
+    draw,
+    layer::*,
+    metrics::Metrics,
+    shell::{desktop, Shell},
+    weather::{Forecast, URL},
+};
+use std::{
+    cell::RefCell,
+    mem,
+    ptr::{null, null_mut},
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::{
+    core::w,
+    Win32::{
+        Foundation::*,
+        UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    },
+};
+
+const TRAY: u32 = WM_APP + 10;
+enum Event {
+    Down(HWND, POINT),
+    Up,
+    Move(POINT),
+    Menu(HWND),
+    Show,
+    Taskbar,
+}
+thread_local! { static EVENTS:RefCell<Vec<Event>>=const{RefCell::new(Vec::new())};
+ static RESTART:u32=unsafe{RegisterWindowMessageW(w!("TaskbarCreated"))};
+}
+unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let event = match msg {
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
+        WM_LBUTTONDOWN => Event::Down(h, cursor()),
+        WM_MOUSEMOVE => Event::Move(cursor()),
+        WM_LBUTTONUP | WM_CAPTURECHANGED => Event::Up,
+        WM_RBUTTONUP => Event::Menu(h),
+        WM_CLOSE | WM_ENDSESSION if msg == WM_CLOSE || wp != 0 => {
+            PostQuitMessage(0);
+            return 0;
+        }
+        TRAY if lp as u32 == WM_LBUTTONUP => Event::Show,
+        TRAY if lp as u32 == WM_RBUTTONUP => Event::Menu(null_mut()),
+        _ if msg != 0 && RESTART.with(|id| *id == msg) => Event::Taskbar,
+        _ => return DefWindowProcW(h, msg, wp, lp),
+    };
+    EVENTS.with(|q| q.borrow_mut().push(event));
+    0
+}
+
+struct Tray(NOTIFYICONDATAW);
+impl Tray {
+    fn new(h: HWND) -> Self {
+        unsafe {
+            let mut entry: NOTIFYICONDATAW = mem::zeroed();
+            entry.cbSize = mem::size_of_val(&entry) as u32;
+            entry.uID = 1;
+            entry.hWnd = h;
+            entry.hIcon = icon(&draw::logo());
+            entry.uFlags = NIF_MESSAGE | NIF_TIP | NIF_ICON;
+            entry.uCallbackMessage = TRAY;
+            let tip = wide("Neon Tokyo · Показать виджеты");
+            entry.szTip[..tip.len()].copy_from_slice(&tip);
+            let tray = Self(entry);
+            tray.add();
+            tray
+        }
+    }
+    fn add(&self) {
+        unsafe {
+            Shell_NotifyIconW(NIM_ADD, &self.0);
+        }
+    }
+}
+impl Drop for Tray {
+    fn drop(&mut self) {
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &self.0);
+            DestroyIcon(self.0.hIcon);
+        }
+    }
+}
+
+fn item(menu: HMENU, id: usize, label: &str, checked: bool) {
+    unsafe {
+        let flags = if checked { MF_CHECKED } else { 0 } | if id == 0 { MF_GRAYED } else { 0 };
+        AppendMenuW(menu, flags, id, wide(label).as_ptr());
+    }
+}
+fn divider(menu: HMENU) {
+    unsafe {
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    }
+}
+fn popup(
+    owner: HWND,
+    cfg: &Settings,
+    panel: Option<usize>,
+    weather: Option<&Forecast>,
+    audio: audio::State,
+) -> usize {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if let Some(i) = panel {
+            item(
+                menu,
+                0,
+                ["Часы", "Нагрузка", "Ульяновск · Яндекс Погода"][i],
+                false,
+            );
+            divider(menu);
+            if i == 2 {
+                if let Some(f) = weather {
+                    item(
+                        menu,
+                        0,
+                        &format!("{} · {}", f.condition, f.at.format("%H:%M")),
+                        false,
+                    );
+                    for (j, d) in f.days.iter().enumerate() {
+                        let date = f.at + chrono::Duration::days(j as i64);
+                        item(
+                            menu,
+                            0,
+                            &format!(
+                                "{}   {}   {}° / {}°",
+                                date.format("%d.%m"),
+                                d.wet(),
+                                d.low,
+                                d.high
+                            ),
+                            false,
+                        );
+                    }
+                }
+                item(menu, 3, "Обновить прогноз", false);
+                item(menu, 4, "Открыть Яндекс Погоду", false);
+                divider(menu);
+            }
+            item(menu, 1, "Закрепить на месте", cfg.locked[i]);
+        } else {
+            item(menu, 2, "Показать виджеты на 8 секунд", false);
+            divider(menu);
+            for (id, name, on) in [
+                (10, "Оформление панели задач", cfg.dock),
+                (11, "Отдельные блоки приложений и трея", cfg.islands),
+                (12, "Подсветка меню «Пуск»", cfg.start),
+                (13, "Цвет значка «Пуск»", cfg.logo),
+                (14, "Обводка скрытых значков", cfg.overflow),
+                (15, "Эквалайзер над панелью", cfg.audio),
+                (16, "Только при воспроизведении медиа", cfg.media_only),
+            ] {
+                item(menu, id, name, on)
+            }
+            if cfg.audio {
+                let status = match (audio.ready, audio.error) {
+                    (true, _) => "Звук · подключён".to_owned(),
+                    (_, Some(hr)) => format!("Звук · повтор подключения (0x{hr:08X})"),
+                    _ if cfg.media_only => "Звук · ожидание плеера".to_owned(),
+                    _ => "Звук · подключение…".to_owned(),
+                };
+                item(menu, 0, &status, false);
+            }
+            divider(menu);
+        }
+        let sizes = CreatePopupMenu();
+        for k in SCALES {
+            item(sizes, k as usize, &format!("{k} %"), cfg.scale == k)
+        }
+        AppendMenuW(menu, MF_POPUP, sizes as usize, w!("Масштаб всех виджетов"));
+        item(menu, 5, "Выровнять справа", false);
+        item(menu, 6, "Сбросить позиции и размер", false);
+        divider(menu);
+        item(menu, 7, "Закрыть Neon Tokyo", false);
+        let p = cursor();
+        SetForegroundWindow(owner);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            p.x,
+            p.y,
+            0,
+            owner,
+            null(),
+        );
+        PostMessageW(owner, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        cmd as usize
+    }
+}
+
+struct Weather {
+    value: Option<Forecast>,
+    pending: Option<Receiver<Option<Forecast>>>,
+    deadline: Instant,
+    offline: bool,
+}
+impl Weather {
+    fn new() -> Self {
+        Self {
+            value: Forecast::cached(),
+            pending: None,
+            deadline: Instant::now(),
+            offline: true,
+        }
+    }
+    fn tick(&mut self) -> bool {
+        let mut changed = false;
+        if self.value.as_ref().is_some_and(|f| !f.valid()) {
+            self.value = None;
+            self.deadline = Instant::now();
+            changed = true
+        }
+        if let Some(receiver) = &self.pending {
+            let packet = match receiver.try_recv() {
+                Ok(r) => r,
+                Err(mpsc::TryRecvError::Empty) => return changed,
+                Err(_) => None,
+            };
+            self.offline = packet.is_none();
+            if packet.is_some() {
+                self.value = packet
+            }
+            self.pending = None;
+            changed = true;
+            self.deadline =
+                Instant::now() + Duration::from_secs(if self.offline { 600 } else { 900 });
+        }
+        if Instant::now() >= self.deadline {
+            let (tx, rx) = mpsc::channel();
+            self.pending = Some(rx);
+            if self.value.is_none() {
+                self.offline = false;
+                changed = true;
+            }
+            thread::spawn(move || {
+                let _ = tx.send(Forecast::fetch());
+            });
+        }
+        changed
+    }
+}
+
+struct App {
+    tray: Tray,
+    widgets: [Layer; 3],
+    cfg: Settings,
+    metrics: Metrics,
+    fonts: draw::Fonts,
+    weather: Weather,
+    shell: Shell,
+    audio: audio::Shared,
+    stats: [Option<u32>; 3],
+    drag: Option<(usize, i32, i32)>,
+    front: Instant,
+    last_stats: Instant,
+    minute: chrono::NaiveDateTime,
+    area: Rect,
+}
+impl App {
+    fn new(fonts: draw::Fonts) -> Self {
+        let widgets = ["Часы", "Нагрузка", "Погода"]
+            .map(|s| Layer::new(&format!("Neon Tokyo Rust · {s}"), true));
+        let tray = Tray::new(widgets[0].hwnd);
+        let area = area();
+        let cfg = Settings::load(area);
+        let mut metrics = Metrics::new();
+        let stats = metrics.sample();
+        let audio = audio::start(cfg.audio, cfg.media_only);
+        let mut app = Self {
+            tray,
+            widgets,
+            cfg,
+            fonts,
+            metrics,
+            weather: Weather::new(),
+            shell: Shell::new(),
+            audio,
+            stats,
+            drag: None,
+            front: Instant::now(),
+            last_stats: Instant::now(),
+            minute: draw::local(),
+            area,
+        };
+        app.weather.tick();
+        app.repaint();
+        app
+    }
+    fn render(&mut self, i: usize) {
+        let r = self.cfg.panels[i];
+        let image = self.fonts.card(
+            i,
+            r,
+            self.stats,
+            self.weather.value.as_ref(),
+            self.weather.offline,
+        );
+        self.widgets[i].upload(r, &image, 255);
+    }
+    fn repaint(&mut self) {
+        for i in 0..3 {
+            self.render(i)
+        }
+    }
+    fn save(&self) {
+        if self.cfg.save().is_err() {
+            eprintln!("Не удалось сохранить настройки");
+        }
+    }
+    fn show(&mut self) {
+        self.front = Instant::now() + Duration::from_secs(8);
+    }
+    fn menu(&mut self, h: HWND) {
+        let i = self.widgets.iter().position(|w| w.hwnd == h);
+        let audio_state = *self.audio.lock().unwrap();
+        let cmd = popup(
+            self.widgets[0].hwnd,
+            &self.cfg,
+            i,
+            self.weather.value.as_ref(),
+            audio_state,
+        );
+        let cfg = &mut self.cfg;
+        match cmd {
+            1 => {
+                if let Some(i) = i {
+                    cfg.locked[i] = !cfg.locked[i]
+                }
+            }
+            2 => self.show(),
+            3 => self.weather.deadline = Instant::now(),
+            4 => unsafe {
+                ShellExecuteW(
+                    null_mut(),
+                    w!("open"),
+                    wide(URL).as_ptr(),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                );
+            },
+            5 => cfg.resize(cfg.scale, self.area, true),
+            6 => {
+                cfg.locked = [false; 3];
+                cfg.resize(100, self.area, true)
+            }
+            7 => unsafe {
+                PostQuitMessage(0);
+                return;
+            },
+            10 => cfg.dock = !cfg.dock,
+            11 => cfg.islands = !cfg.islands,
+            12 => cfg.start = !cfg.start,
+            13 => cfg.logo = !cfg.logo,
+            14 => cfg.overflow = !cfg.overflow,
+            15 => cfg.audio = !cfg.audio,
+            16 => cfg.media_only = !cfg.media_only,
+            n if SCALES.contains(&(n as i32)) => cfg.resize(n as i32, self.area, false),
+            _ => return,
+        }
+        {
+            let mut sound = self.audio.lock().unwrap();
+            sound.enabled = self.cfg.audio;
+            sound.media = self.cfg.media_only;
+        }
+        self.save();
+        self.repaint();
+    }
+    fn handle(&mut self, e: Event) {
+        match e {
+            Event::Show => self.show(),
+            Event::Taskbar => self.tray.add(),
+            Event::Down(h, p) => {
+                if let Some(i) = self.widgets.iter().position(|w| w.hwnd == h) {
+                    if !self.cfg.locked[i] {
+                        let r = self.cfg.panels[i];
+                        self.drag = Some((i, p.x - r.x, p.y - r.y));
+                        unsafe {
+                            SetCapture(h);
+                        }
+                    }
+                }
+            }
+            Event::Up => {
+                if self.drag.take().is_some() {
+                    unsafe {
+                        ReleaseCapture();
+                    }
+                    self.save();
+                }
+            }
+            Event::Move(p) => {
+                if let Some((i, dx, dy)) = self.drag {
+                    let r = Rect {
+                        x: p.x - dx,
+                        y: p.y - dy,
+                        ..self.cfg.panels[i]
+                    }
+                    .fit(self.area);
+                    self.cfg.panels[i] = r;
+                    self.widgets[i].place(r, HWND_TOP);
+                }
+            }
+            Event::Menu(h) => self.menu(h),
+        }
+    }
+    fn tick(&mut self) {
+        let current = area();
+        if self.area != current {
+            self.area = current;
+            self.cfg.resize(self.cfg.scale, current, false);
+            self.repaint();
+        }
+        let now = draw::local();
+        if self.minute != now {
+            self.minute = now;
+            self.render(0)
+        }
+        if self.last_stats.elapsed() >= Duration::from_secs(2) {
+            self.stats = self.metrics.sample();
+            self.last_stats = Instant::now();
+            self.render(1);
+        }
+        if self.weather.tick() {
+            self.render(2)
+        }
+        let front = desktop(unsafe { GetForegroundWindow() }) || self.front > Instant::now();
+        for (i, w) in self.widgets.iter_mut().enumerate() {
+            if self.drag.is_some_and(|d| d.0 == i) {
+                continue;
+            }
+            w.place(
+                self.cfg.panels[i],
+                if front { HWND_TOP } else { HWND_BOTTOM },
+            );
+        }
+        self.shell.tick(&self.cfg);
+    }
+}
+pub fn run(fonts: draw::Fonts, smoke: bool) -> bool {
+    unsafe {
+        if !register(Some(window_proc)) {
+            return false;
+        }
+        let mut app = App::new(fonts);
+        let started = Instant::now();
+        let mut last = None;
+        let mut interval = 45;
+        let owner = app.widgets[0].hwnd;
+        if SetTimer(owner, 1, interval, None) == 0 {
+            return false;
+        }
+        app.tick();
+        loop {
+            let mut msg: MSG = mem::zeroed();
+            if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            for event in EVENTS.with(|q| mem::take(&mut *q.borrow_mut())) {
+                app.handle(event)
+            }
+            if msg.message == WM_TIMER {
+                if last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(40)) {
+                    app.tick();
+                    last = Some(Instant::now());
+                }
+                let levels = app.audio.lock().unwrap().levels;
+                let active = app.shell.animate(&levels, app.cfg.audio);
+                let next = if active { 20 } else { 45 };
+                if next != interval {
+                    interval = next;
+                    SetTimer(owner, 1, interval, None);
+                }
+                if smoke && started.elapsed() >= Duration::from_secs(8) {
+                    break;
+                }
+            }
+        }
+        KillTimer(owner, 1);
+        if smoke {
+            let ok = app.audio.lock().unwrap().ready && app.widgets.iter().all(|w| visible(w.hwnd));
+            drop(app);
+            if !ok {
+                std::process::exit(2)
+            }
+        }
+        true
+    }
+}
