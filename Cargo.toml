@@ -14,7 +14,7 @@ fontdue = "0.9"
 tiny-skia = "0.11"
 rustfft = "6"
 windows = { version = "0.58", features = [
- "Win32_UI_Shell", "Win32_Storage_FileSystem","Win32_System_Com_StructuredStorage","Media_Control", "Foundation", "Win32_System_Com", "Win32_Media_Audio",
+ "Win32_UI_Accessibility", "Win32_UI_Shell", "Win32_Storage_FileSystem","Win32_System_Com_StructuredStorage","Media_Control", "Foundation", "Win32_System_Com", "Win32_Media_Audio",
  "Win32_Media_Multimedia", "Win32_Foundation"
 ] }
 windows-sys = { version = "0.59", features = [

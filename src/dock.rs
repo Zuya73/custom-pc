@@ -147,8 +147,6 @@ pub struct Dock {
     menu_mouse: Option<(i32, i32)>,
     opening: bool,
     closing: bool,
-    native_until: Option<Instant>,
-    native_x: i32,
     weather: Option<(i32, String)>,
     minute: chrono::NaiveDateTime,
 }
@@ -181,8 +179,6 @@ impl Dock {
             menu_mouse: None,
             opening: false,
             closing: false,
-            native_until: None,
-            native_x: 0,
             weather: None,
             minute: draw::local(),
         }
@@ -198,7 +194,6 @@ impl Dock {
         self.tip.hide();
         self.shown_tip = false;
         self.hover = None;
-        self.native_until = None;
     }
     pub fn is_menu(&self, h: HWND) -> bool {
         h == self.menu.hwnd
@@ -279,9 +274,7 @@ impl Dock {
                 }
             }
             Some(Hit::Tray(0)) => {
-                self.native_x = self.layout.bar.w - 300;
-                self.native_until = Some(Instant::now() + Duration::from_secs(5));
-                self.dirty = true;
+                std::thread::spawn(toggle_overflow);
                 self.tip.hide();
                 self.shown_tip = false;
             }
@@ -317,7 +310,7 @@ impl Dock {
             Hit::Dock(i) => self.apps.list().get(i - 2).map(|a| a.name.as_str()),
             Hit::Tray(i) => Some(
                 [
-                    "Показать системный трей",
+                    "Скрытые значки",
                     "Сети Wi-Fi",
                     "Звук и быстрые настройки",
                     "Уведомления",
@@ -374,21 +367,15 @@ impl Dock {
             self.open,
         );
         part(&mut bg, &d, l.dock);
-        if self.native_until.is_none() {
-            let t = art::tray(
-                fonts,
-                match self.hover {
-                    Some(Hit::Tray(i)) => Some(i),
-                    _ => None,
-                },
-                progress,
-            );
-            part(&mut bg, &t, l.tray);
-        } else {
-            for row in bg.data_mut().chunks_exact_mut(l.bar.w as usize * 4) {
-                row[self.native_x as usize * 4..].fill(0)
-            }
-        }
+        let t = art::tray(
+            fonts,
+            match self.hover {
+                Some(Hit::Tray(i)) => Some(i),
+                _ => None,
+            },
+            progress,
+        );
+        part(&mut bg, &t, l.tray);
         bg
     }
     pub fn tick(&mut self, forecast: Option<&Forecast>) -> Option<Rect> {
@@ -442,23 +429,6 @@ impl Dock {
             self.dirty = true;
         }
         self.layout.show_weather = self.weather.is_some();
-        if let Some(until) = self.native_until {
-            let left = bounds(child(shell, "TrayNotifyWnd"))
-                .map_or(bar.w - 300, |r| r.x - 8)
-                .clamp(0, bar.w - 240);
-            if self.native_x != left {
-                self.native_x = left;
-                self.dirty = true
-            }
-            let p = cursor();
-            if n > until
-                && !(p.y >= bar.y && p.x >= left)
-                && !visible(find("TopLevelWindowForOverflowXamlIsland"))
-            {
-                self.native_until = None;
-                self.dirty = true
-            }
-        }
         if self.open
             && active != self.menu.hwnd
             && self.changed.elapsed() > Duration::from_millis(220)
@@ -484,11 +454,7 @@ impl Dock {
             }
         }
         let p = cursor();
-        let h = if self.native_until.is_some() && p.x >= self.native_x {
-            None
-        } else {
-            self.layout.hit(p)
-        };
+        let h = self.layout.hit(p);
         if h != self.hover {
             self.hover = h;
             self.hov_time = Instant::now();
@@ -647,9 +613,70 @@ fn live_dock() {
     assert!(!d.open && !visible(d.menu.hwnd));
     d.click(d.bar.hwnd, point(l.tray + 26), &fonts);
     d.animate(&fonts);
-    assert!(d.native_until.is_some());
-    assert_ne!(unsafe { WindowFromPoint(point(l.bar.w - 35)) }, d.bar.hwnd);
+    for _ in 0..50 {
+        if visible(find("TopLevelWindowForOverflowXamlIsland")) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(visible(find("TopLevelWindowForOverflowXamlIsland")));
+    std::thread::sleep(Duration::from_millis(250));
+    d.animate(&fonts);
+    assert_eq!(unsafe { WindowFromPoint(point(l.bar.w - 35)) }, d.bar.hwnd);
     assert_eq!(unsafe { WindowFromPoint(point(l.dock + 32)) }, d.bar.hwnd);
+    d.click(d.bar.hwnd, point(l.tray + 26), &fonts);
+    for _ in 0..50 {
+        std::thread::sleep(Duration::from_millis(40));
+        if !visible(find("TopLevelWindowForOverflowXamlIsland")) {
+            break;
+        }
+    }
+    assert!(!visible(find("TopLevelWindowForOverflowXamlIsland")));
     d.hide();
     assert!(!visible(d.bar.hwnd));
+}
+
+fn toggle_overflow() {
+    use windows::Win32::{System::Com::*, UI::Accessibility::*};
+    unsafe {
+        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+            return;
+        }
+        let run = || -> windows::core::Result<()> {
+            let u: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+            let root =
+                u.ElementFromHandle(windows::Win32::Foundation::HWND(find("Shell_TrayWnd")))?;
+            let items = root.FindAll(TreeScope_Descendants, &u.CreateTrueCondition()?)?;
+            for i in 0..items.Length()? {
+                let e = items.GetElement(i)?;
+                let id = e
+                    .CurrentAutomationId()
+                    .unwrap_or_default()
+                    .to_string()
+                    .to_lowercase();
+                if id != "systemtrayicon" && !id.ends_with("chevron") {
+                    continue;
+                }
+                let name = e
+                    .CurrentName()
+                    .unwrap_or_default()
+                    .to_string()
+                    .to_lowercase();
+                if id.ends_with("chevron")
+                    || name.contains("скрытые значки")
+                    || name.contains("скрытых значков")
+                    || name == "show hidden icons"
+                {
+                    if let Ok(button) =
+                        e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                    {
+                        return button.Invoke();
+                    }
+                }
+            }
+            Ok(())
+        };
+        let _ = run();
+        CoUninitialize();
+    }
 }
