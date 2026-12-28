@@ -1,5 +1,3 @@
-//! Optional single-modifier shortcut. Keep Windows shortcuts intact: never
-//! block physical input. The only remembered state is a pending Win tap.
 use std::{cell::Cell, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::*,
@@ -54,27 +52,25 @@ unsafe extern "system" fn shortcut(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     && [VK_CONTROL, VK_MENU, VK_SHIFT]
                         .iter()
                         .any(|k| GetAsyncKeyState(*k as i32) < 0);
-                let idle = state.held == 0;
                 let launch = state.step(key, event.flags & LLKHF_UP == 0, modified);
-                if idle && state.pending {
-                    // Unassigned VK 0xE8 marks the Win press as a chord for the native shell.
-                    let mask = [0, KEYEVENTF_KEYUP].map(|flags| INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: 0xe8,
-                                dwFlags: flags,
-                                ..std::mem::zeroed()
-                            },
-                        },
-                    });
-                    if SendInput(2, mask.as_ptr(), std::mem::size_of::<INPUT>() as i32) != 2 {
-                        state.pending = false;
-                    }
-                }
                 STATE.set(state);
+                // Only replace an isolated release. By now Windows has processed
+                // the physical down. Never insert a mask into a real Win chord.
                 if launch {
-                    PostMessageW(OWNER.get(), LAUNCH, 0, 0);
+                    let owner = OWNER.get();
+                    if !owner.is_null() && IsWindow(owner) != 0 {
+                        let inputs = release_sequence(key);
+                        if SendInput(
+                            inputs.len() as u32,
+                            inputs.as_ptr(),
+                            std::mem::size_of::<INPUT>() as i32,
+                        ) == inputs.len() as u32
+                        {
+                            PostMessageW(owner, LAUNCH, 0, 0);
+                            return 1;
+                        }
+                    }
+                    // If injection is unavailable, pass the real release through.
                 }
             }
         }
@@ -200,5 +196,41 @@ fn installed_binding() {
         );
         assert!(!h.is_null());
         assert!(!GetPropW(h, STATUS).is_null());
+    }
+}
+
+fn release_sequence(win: u16) -> [INPUT; 3] {
+    // A neutral modifier tap suppresses Windows Start. Release Ctrl before
+    // replacing the physical Win up so partial delivery cannot leave Win held.
+    [
+        (VK_LCONTROL, 0),
+        (VK_LCONTROL, KEYEVENTF_KEYUP),
+        (win, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY),
+    ]
+    .map(|(key, flags)| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: key,
+                dwFlags: flags,
+                ..unsafe { std::mem::zeroed() }
+            },
+        },
+    })
+}
+#[test]
+fn matching_win_release_after_mask() {
+    for win in [VK_LWIN, VK_RWIN] {
+        let seq = release_sequence(win);
+        let events =
+            seq.map(|input| unsafe { (input.Anonymous.ki.wVk, input.Anonymous.ki.dwFlags) });
+        assert_eq!(
+            events,
+            [
+                (VK_LCONTROL, 0),
+                (VK_LCONTROL, KEYEVENTF_KEYUP),
+                (win, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY)
+            ]
+        );
     }
 }

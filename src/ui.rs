@@ -58,7 +58,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
     let event = match msg {
         WM_DEVICECHANGE if wp == 0x8000 || wp == 0x8004 || wp == 7 => Event::Devices,
-        WM_MOUSEACTIVATE if GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_APPWINDOW as isize != 0 => {
+        WM_MOUSEACTIVATE if GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_NOACTIVATE as isize == 0 => {
             return MA_ACTIVATE as isize
         }
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,

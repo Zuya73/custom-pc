@@ -208,6 +208,7 @@ pub struct Dock {
     enabled: bool,
     dirty: bool,
     open: bool,
+    initial_focus: HWND,
     menu_dirty: bool,
     hover: Option<Hit>,
     hov_time: Instant,
@@ -245,6 +246,7 @@ impl Dock {
             enabled: false,
             dirty: true,
             open: false,
+            initial_focus: null_mut(),
             menu_dirty: true,
             hover: None,
             hov_time: now,
@@ -332,8 +334,12 @@ impl Dock {
         self.dirty = true;
         self.paint_menu(fonts);
         unsafe {
+            self.initial_focus = GetForegroundWindow();
             SetForegroundWindow(self.menu.hwnd);
-            SetFocus(self.menu.hwnd);
+            if GetForegroundWindow() == self.menu.hwnd {
+                self.initial_focus = null_mut();
+                SetFocus(self.menu.hwnd);
+            }
         }
     }
     pub fn key(&mut self, h: HWND, key: u32) {
@@ -675,11 +681,25 @@ impl Dock {
             self.dirty = true;
         }
         self.layout.show_weather = self.weather.is_some();
-        if self.open
-            && active != self.menu.hwnd
-            && self.changed.elapsed() > Duration::from_millis(220)
-        {
-            self.close()
+        if self.open {
+            if active == self.menu.hwnd {
+                self.initial_focus = null_mut();
+            } else if self.changed.elapsed() > Duration::from_millis(220) {
+                let outside = unsafe {
+                    let target = WindowFromPoint(cursor());
+                    (GetAsyncKeyState(VK_LBUTTON as i32) < 0
+                        || GetAsyncKeyState(VK_RBUTTON as i32) < 0)
+                        && target != self.menu.hwnd
+                        && target != self.bar.hwnd
+                };
+                if self.initial_focus.is_null()
+                    || active != self.initial_focus
+                    || outside
+                    || unsafe { GetAsyncKeyState(VK_ESCAPE as i32) < 0 }
+                {
+                    self.close()
+                }
+            }
         }
         if self.open && self.launcher.tick() {
             self.menu_dirty = true;

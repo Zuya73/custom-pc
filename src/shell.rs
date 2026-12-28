@@ -185,6 +185,7 @@ pub(crate) fn fullscreen(h: HWND) -> bool {
         && bounds(h).is_some_and(|r| {
             r.x <= 0 && r.y <= 0 && r.right() >= screen.w && r.bottom() >= screen.h
         })
+        && !is_start(h)
 }
 fn button(start: Rect) -> Rect {
     Rect::new(start.x + 12, start.y + 13, 23, 23)
