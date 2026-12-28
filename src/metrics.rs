@@ -1,112 +1,287 @@
-use std::{ffi::c_void, mem, ptr::null_mut};
+#[derive(Clone, Copy, Debug)]
+pub struct Memory {
+    pub used: u64,
+    pub total: u64,
+}
+pub fn gb(bytes: u64) -> String {
+    let gib = bytes as f64 / 1_073_741_824.;
+    format!("{gib:.1}").trim_end_matches(".0").replace('.', ",")
+}
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Snapshot {
+    pub cpu_c: Option<i32>,
+    pub gpu_c: Option<i32>,
+    pub ram_c: Option<i32>,
+    pub dimms: [Option<i32>; 2],
+    pub usage: [Option<u32>; 3],
+    pub ghz: Option<f64>,
+    pub vram: Option<Memory>,
+    pub ram: Option<Memory>,
+    pub installed: Option<u64>,
+}
+
+use std::time::{Duration, Instant};
 use windows_sys::{
     core::w,
     Win32::{
-        Foundation::{FreeLibrary, FILETIME, HMODULE},
-        System::{
-            LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
-            SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
-            Threading::GetSystemTimes,
-        },
+        Foundation::{CloseHandle, HWND, LPARAM},
+        System::{Memory::*, SystemInformation::GetPhysicallyInstalledSystemMemory, Threading::*},
+        UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId},
     },
 };
-type Device = *mut c_void;
-type Simple = unsafe extern "C" fn() -> i32;
-type DeviceFn = unsafe extern "C" fn(u32, *mut Device) -> i32;
-type Sample = unsafe extern "C" fn(Device, *mut [u32; 2]) -> i32;
-struct Nvidia {
-    module: HMODULE,
-    device: Device,
-    read: Sample,
-    shutdown: Simple,
-}
-impl Nvidia {
-    fn open() -> Option<Self> {
-        unsafe {
-            let module = LoadLibraryExW(w!("nvml.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
-            if module.is_null() {
-                return None;
-            }
-            // Resolve every symbol before initializing the optional vendor library.
-            let result = (|| {
-                let init: Simple =
-                    mem::transmute(GetProcAddress(module, c"nvmlInit_v2".as_ptr().cast())?);
-                let shutdown: Simple =
-                    mem::transmute(GetProcAddress(module, c"nvmlShutdown".as_ptr().cast())?);
-                let device_fn: DeviceFn = mem::transmute(GetProcAddress(
-                    module,
-                    c"nvmlDeviceGetHandleByIndex_v2".as_ptr().cast(),
-                )?);
-                let read: Sample = mem::transmute(GetProcAddress(
-                    module,
-                    c"nvmlDeviceGetUtilizationRates".as_ptr().cast(),
-                )?);
-                if init() != 0 {
-                    return None;
-                }
-                let mut device = null_mut();
-                if device_fn(0, &mut device) != 0 {
-                    shutdown();
-                    return None;
-                }
-                Some(Self {
-                    module,
-                    device,
-                    read,
-                    shutdown,
-                })
-            })();
-            if result.is_none() {
-                FreeLibrary(module);
-            }
-            result
-        }
+// AIDA64 may already be starting or have shared memory disabled. In either
+// case avoid opening another copy and stealing focus from the desktop.
+fn launch_once() {
+    let path = std::path::Path::new(r"C:\Program Files (x86)\AIDA64\aida64.exe");
+    if !path.is_file() {
+        return;
     }
-    fn value(&self) -> Option<u32> {
-        let mut out = [0; 2];
-        unsafe { ((self.read)(self.device, &mut out) == 0).then_some(out[0]) }
+    unsafe extern "system" fn check(h: HWND, _: LPARAM) -> i32 {
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, &mut pid);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return 1;
+        }
+        let mut name = [0u16; 1024];
+        let mut len = name.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, name.as_mut_ptr(), &mut len);
+        CloseHandle(process);
+        if ok != 0
+            && String::from_utf16_lossy(&name[..len as usize])
+                .rsplit('\\')
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case("aida64.exe"))
+        {
+            return 0;
+        }
+        1
+    }
+    if unsafe { EnumWindows(Some(check), 0) } != 0 && xml().is_none() {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new(path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
     }
 }
-impl Drop for Nvidia {
-    fn drop(&mut self) {
-        unsafe {
-            (self.shutdown)();
-            FreeLibrary(self.module);
+fn xml() -> Option<String> {
+    unsafe {
+        let h = OpenFileMappingW(FILE_MAP_READ, 0, w!("AIDA64_SensorValues"));
+        if h.is_null() {
+            return None;
         }
+        let view = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0);
+        CloseHandle(h);
+        if view.Value.is_null() {
+            return None;
+        }
+        let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        let mut data = Vec::new();
+        let mut complete = false;
+        if VirtualQuery(view.Value, &mut info, std::mem::size_of_val(&info)) != 0 {
+            for i in 0..info.RegionSize.min(262144) {
+                let c = view.Value.cast::<u8>().add(i).read_volatile();
+                if c == 0 {
+                    complete = true;
+                    break;
+                }
+                data.push(c);
+            }
+        }
+        UnmapViewOfFile(view);
+        // The producer updates this NUL-terminated fragment in place.
+        // Reject an incomplete frame and retry on the next poll.
+        if !complete || data.is_empty() {
+            return None;
+        }
+        let xml = String::from_utf8_lossy(&data);
+        let fragment = xml.trim();
+        if !fragment.starts_with('<')
+            || !fragment.ends_with('>')
+            || fragment.matches("<id>").count() != fragment.matches("</value>").count()
+        {
+            return None;
+        }
+        Some(xml.into_owned())
+    }
+}
+fn parse(xml: &str) -> Snapshot {
+    let mut vals = std::collections::HashMap::new();
+    for row in xml.split("<id>").skip(1) {
+        let Some((key, body)) = row.split_once("</id>") else {
+            continue;
+        };
+        if let Some(n) = body
+            .split_once("<value>")
+            .and_then(|v| v.1.split_once("</value>"))
+            .and_then(|v| {
+                let raw = v.0.trim();
+                if raw.contains(',') {
+                    raw.replace(',', ".").parse::<f64>().ok()
+                } else {
+                    raw.parse::<f64>().ok()
+                }
+            })
+            .filter(|v| v.is_finite())
+        {
+            vals.insert(key, n);
+        }
+    }
+    let get = |key: &str| vals.get(key).copied();
+    let temp = |key| {
+        get(key)
+            .filter(|v| (-40.0..=150.).contains(v))
+            .map(|v| v.round() as i32)
+    };
+    let pct = |key| {
+        get(key)
+            .filter(|v| (0.0..=100.).contains(v))
+            .map(|v| v.round() as u32)
+    };
+    let memory = |u, f| -> Option<Memory> {
+        let (a, b) = (get(u)?, get(f)?);
+        if a < 0. || b < 0. || a + b <= 0. || a + b > 1e9 {
+            return None;
+        }
+        Some(Memory {
+            used: (a * 1048576.) as u64,
+            total: ((a + b) * 1048576.) as u64,
+        })
+    };
+    let dimms = [temp("TDIMMTS2"), temp("TDIMMTS4")];
+    Snapshot {
+        cpu_c: temp("TCPU").or_else(|| temp("TCPUDIO")),
+        gpu_c: temp("TGPU1"),
+        ram_c: dimms[0].zip(dimms[1]).map(|(a, b)| a.max(b)),
+        dimms,
+        usage: [pct("SCPUUTI"), pct("SGPU1UTI"), pct("SMEMUTI")],
+        ghz: get("SCPUCLK")
+            .filter(|v| *v > 0. && *v < 20000.)
+            .map(|v| v / 1000.),
+        vram: memory("SUSEDVMEM", "SFREEVMEM"),
+        ram: memory("SUSEDMEM", "SFREEMEM"),
+        installed: None,
     }
 }
 pub struct Metrics {
-    gpu: Option<Nvidia>,
-    prev: Option<(u64, u64)>,
+    installed: Option<u64>,
+    previous: Option<(Instant, Snapshot)>,
+    clock: Option<(Instant, String)>,
 }
 impl Metrics {
     pub fn new() -> Self {
-        let mut s = Self {
-            gpu: Nvidia::open(),
-            prev: None,
-        };
-        s.sample();
-        s
-    }
-    pub fn sample(&mut self) -> [Option<u32>; 3] {
-        unsafe {
-            let mut m: MEMORYSTATUSEX = mem::zeroed();
-            m.dwLength = mem::size_of_val(&m) as u32;
-            let ram = (GlobalMemoryStatusEx(&mut m) != 0).then_some(m.dwMemoryLoad);
-            let mut idle: FILETIME = mem::zeroed();
-            let (mut kernel, mut user) = (idle, idle);
-            let ticks = |v: FILETIME| ((v.dwHighDateTime as u64) << 32) | v.dwLowDateTime as u64;
-            let mut cpu = None;
-            if GetSystemTimes(&mut idle, &mut kernel, &mut user) != 0 {
-                let total = ticks(kernel) + ticks(user);
-                let free = ticks(idle);
-                if let Some((t, f)) = self.prev.replace((total, free)) {
-                    let dt = total.saturating_sub(t);
-                    let busy = dt.saturating_sub(free.saturating_sub(f));
-                    cpu = (busy * 100 + dt / 2).checked_div(dt).map(|p| p as u32);
-                }
-            }
-            [cpu, self.gpu.as_ref().and_then(Nvidia::value), ram]
+        let mut kib = 0;
+        let installed =
+            (unsafe { GetPhysicallyInstalledSystemMemory(&mut kib) } != 0).then_some(kib * 1024);
+        Self {
+            installed,
+            previous: None,
+            clock: None,
         }
     }
+    pub fn sample(&mut self) -> Snapshot {
+        self.update(xml().as_deref(), Instant::now())
+    }
+    fn update(&mut self, data: Option<&str>, now: Instant) -> Snapshot {
+        // Only use the optional exported clock as a heartbeat. Real CPU
+        // and RAM temperatures can legitimately stay unchanged for hours.
+        let tick = data
+            .and_then(|x| x.split_once("<id>STIME</id>"))
+            .and_then(|(_, body)| body.split_once("<value>"))
+            .and_then(|(_, v)| v.split_once("</value>"))
+            .map(|(time, _)| time);
+        let stalled = match (&self.clock, tick) {
+            (Some((at, last)), Some(t)) if t == last => {
+                now.duration_since(*at) > Duration::from_secs(20)
+            }
+            _ => {
+                self.clock = tick.map(|t| (now, t.to_owned()));
+                false
+            }
+        };
+        let mut s = data.filter(|_| !stalled).map(parse).unwrap_or_default();
+        s.installed = self.installed;
+        if s.usage.iter().any(Option::is_some)
+            || s.cpu_c.is_some()
+            || s.gpu_c.is_some()
+            || s.ram_c.is_some()
+            || s.ram.is_some()
+            || s.ghz.is_some()
+            || s.vram.is_some()
+        {
+            self.previous = Some((now, s));
+        } else if let Some((at, last)) = self.previous {
+            if !stalled && now.duration_since(at) < Duration::from_secs(5) {
+                return last;
+            }
+            self.previous = None;
+        }
+        s
+    }
+    pub fn worker() -> std::sync::mpsc::Receiver<Snapshot> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut metrics = Self::new();
+            if xml().is_none() {
+                launch_once();
+            }
+            let started = Instant::now();
+            loop {
+                let s = metrics.sample();
+                if tx.send(s).is_err() {
+                    break;
+                }
+                let loading =
+                    metrics.previous.is_none() && started.elapsed() < Duration::from_secs(30);
+                std::thread::sleep(Duration::from_millis(if loading { 500 } else { 2000 }));
+            }
+        });
+        rx
+    }
+}
+#[test]
+fn sensor_restart_and_clock_stall() {
+    let mut m = Metrics {
+        installed: Some(32 << 30),
+        previous: None,
+        clock: None,
+    };
+    let t = Instant::now();
+    let data = "<id>STIME</id><value>12:01:00</value><id>TCPU</id><value>48,5</value>";
+    assert_eq!(m.update(Some(data), t).cpu_c, Some(49));
+    assert_eq!(m.update(None, t + Duration::from_secs(2)).cpu_c, Some(49));
+    assert_eq!(m.update(None, t + Duration::from_secs(6)).cpu_c, None);
+    assert_eq!(
+        m.update(Some(data), t + Duration::from_secs(8)).cpu_c,
+        Some(49)
+    );
+    assert_eq!(
+        m.update(Some(data), t + Duration::from_secs(29)).cpu_c,
+        None
+    );
+    assert_eq!(
+        m.update(
+            Some(&data.replace("12:01:00", "12:01:22")),
+            t + Duration::from_secs(30)
+        )
+        .cpu_c,
+        Some(49)
+    );
+}
+#[test]
+fn rejects_invalid_counters() {
+    let s=parse("<id>TCPU</id><value>NaN</value><id>TCPUDIO</id><value>56</value><id>SGPU1UTI</id><value>102</value><id>SUSEDMEM</id><value>10</value><id>SFREEMEM</id><value>-1</value>");
+    assert_eq!(s.cpu_c, Some(56));
+    assert_eq!(s.usage[1], None);
+    assert!(s.ram.is_none());
+}
+#[test]
+fn sensors() {
+    let a = "<id>TDIMMTS2</id><value>42.5</value>";
+    assert_eq!(parse(a).ram_c, None);
+    let b = parse(&format!(
+        "{a}<id>TDIMMTS4</id><value>40</value><id>SCPUUTI</id><value>0</value>"
+    ));
+    assert_eq!(b.ram_c, Some(43));
+    assert_eq!(b.usage[0], Some(0));
 }

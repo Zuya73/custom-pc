@@ -125,7 +125,21 @@ impl Fonts {
         &self,
         i: usize,
         r: BoxPx,
-        stats: [Option<u32>; 3],
+        stats: crate::metrics::Snapshot,
+        data: Option<&Forecast>,
+        offline: bool,
+    ) -> Pixmap {
+        let mut b = self.card_base(i, r, stats, data, offline);
+        if i == 1 {
+            meters(&mut b, stats.usage.map(|v| v.unwrap_or_default() as f32));
+        }
+        b
+    }
+    pub(crate) fn card_base(
+        &self,
+        i: usize,
+        r: BoxPx,
+        stats: crate::metrics::Snapshot,
         data: Option<&Forecast>,
         offline: bool,
     ) -> Pixmap {
@@ -186,30 +200,48 @@ impl Fonts {
                 );
             }
             1 => {
-                for (j, val) in stats.into_iter().enumerate() {
+                use crate::metrics::gb;
+                let details = [
+                    stats.ghz.map(|f| format!("{f:.2} ГГц").replace('.', ",")),
+                    stats
+                        .vram
+                        .map(|m| format!("VRAM  {} / {} ГБ", gb(m.used), gb(m.total))),
+                    stats.ram.map(|m| {
+                        format!(
+                            "{} / {} ГБ",
+                            gb(m.used),
+                            gb(stats.installed.unwrap_or(m.total))
+                        )
+                    }),
+                ];
+                for (j, val) in stats.usage.into_iter().enumerate() {
                     let y = 35. + 42. * j as f32;
                     let ink = [ICE, LILAC, PINK][j];
                     circle(&mut b, 33., y, 4., ink, t);
                     label(&mut b, ["CPU", "GPU", "RAM"][j], 73., y, 21., WHITE);
                     let value = val.map(|v| format!("{v}%")).unwrap_or_else(|| "—".into());
                     label(&mut b, &value, 356., y, 21., WHITE);
+                    let detail = details[j].as_deref().unwrap_or("—");
+                    if j < 2 || stats.ram_c.is_some() {
+                        let temp = [stats.cpu_c, stats.gpu_c, stats.ram_c][j]
+                            .map(|c| format!("{c} °C"))
+                            .unwrap_or_else(|| "— °C".into());
+                        let size = if detail.chars().count() > 16 {
+                            13.
+                        } else {
+                            15.
+                        };
+                        label(&mut b, detail, 174., y - 6., size, PALE);
+                        label(&mut b, &temp, 279., y - 6., 16., ink);
+                    } else {
+                        label(&mut b, detail, 210., y - 6., 16., PALE);
+                    }
                     fill(
                         &mut b,
-                        &round(119., y - 4.5, 182., 9., 4.5),
+                        &round(119., y + 8., 182., 6., 3.),
                         &solid([159, 126, 187, 72]),
                         t,
                     );
-                    if let Some(v @ 1..) = val {
-                        let width = (v.min(100) as f32 * 1.82).max(9.);
-                        let mut dim = ink;
-                        dim[3] = 145;
-                        fill(
-                            &mut b,
-                            &round(119., y - 4.5, width, 9., 4.5),
-                            &gradient(119., 0., width, 0., &[dim, ink]),
-                            t,
-                        );
-                    }
                 }
             }
             _ => {
@@ -334,6 +366,25 @@ fn temp(n: i32) -> String {
         "0°".to_string()
     } else {
         format!("{n:+}°").replace('-', "−")
+    }
+}
+
+pub(crate) fn meters(b: &mut Pixmap, values: [f32; 3]) {
+    let t = Transform::from_scale(b.width() as f32 / 412., b.height() as f32 / 154.);
+    for (j, v) in values.into_iter().enumerate() {
+        if v <= 0. {
+            continue;
+        }
+        let ink = [ICE, LILAC, PINK][j];
+        let width = (v.min(100.) * 1.82).max(6.);
+        let mut dim = ink;
+        dim[3] = 145;
+        fill(
+            b,
+            &round(119., 43. + 42. * j as f32, width, 6., 3.),
+            &gradient(119., 0., width, 0., &[dim, ink]),
+            t,
+        );
     }
 }
 
@@ -467,4 +518,121 @@ pub fn spectrum(width: i32, levels: &[f32]) -> Pixmap {
         }
     }
     b
+}
+
+impl Fonts {
+    pub fn player(&self, r: BoxPx, m: &crate::music::Track) -> Pixmap {
+        let mut b = Pixmap::new(r.w as u32, r.h as u32).unwrap();
+        let s = r.w as f32 / 412.;
+        let t = Transform::from_scale(s, r.h as f32 / 154.);
+        let bg = round(5., 5., 402., 144., 17.);
+        line(&mut b, &bg, &solid([15, 4, 25, 100]), 5., t);
+        fill(
+            &mut b,
+            &bg,
+            &gradient(155., 0., 67., 154., &[[40, 22, 57, 236], [16, 11, 30, 242]]),
+            t,
+        );
+        line(&mut b, &bg, &edge(412., 154.), 1.5, t);
+        let mut label = |txt: &str, y: f32, size: f32, c: Ink| {
+            let mut v = String::new();
+            let mut width = 0.;
+            for ch in txt.chars().filter(|ch| !ch.is_control()) {
+                width += self.semibold.metrics(ch, size * s).advance_width;
+                if width > 332. * s {
+                    v.push('…');
+                    break;
+                }
+                v.push(ch);
+            }
+            text(
+                &mut b,
+                &self.semibold,
+                &v,
+                (206. * s, y * s),
+                size * s,
+                0.,
+                c,
+            );
+        };
+        label("Я Н Д Е К С   М У З Ы К А", 23., 11., PINK);
+        label(
+            if m.title.is_empty() {
+                "Яндекс Музыка"
+            } else {
+                &m.title
+            },
+            48.,
+            21.,
+            WHITE,
+        );
+        label(
+            if m.mask == 0 {
+                "Открой вкладку в Chrome"
+            } else if m.artist.is_empty() {
+                "Моя волна"
+            } else {
+                &m.artist
+            },
+            71.,
+            15.,
+            PALE,
+        );
+        for (i, x) in [105., 172., 239., 306.].into_iter().enumerate() {
+            let y = 112.;
+            let enabled = m.mask & (1 << i) != 0;
+            let c = if !enabled {
+                [121, 103, 145, 255]
+            } else if i == 3 {
+                PINK
+            } else {
+                WHITE
+            };
+            if i == 1 && enabled {
+                let path = round(x - 22., y - 22., 44., 44., 22.);
+                fill(
+                    &mut b,
+                    &path,
+                    &gradient(x - 20., y - 20., 40., 40., &[LILAC, [208, 88, 189, 255]]),
+                    t,
+                )
+            } else {
+                circle(&mut b, x, y, 20., [104, 81, 134, 75], t);
+            }
+            let mut p = PathBuilder::new();
+            if i == 3 {
+                p.move_to(x, y + 9.);
+                p.cubic_to(x - 19., y - 3., x - 6., y - 15., x, y - 6.);
+                p.cubic_to(x + 6., y - 15., x + 19., y - 3., x, y + 9.);
+                p.close();
+                let path = p.finish().unwrap();
+                if m.liked {
+                    fill(&mut b, &path, &solid(c), t)
+                } else {
+                    line(&mut b, &path, &solid(c), 2., t)
+                }
+            } else if i == 1 && m.playing {
+                for dx in [-6., 2.] {
+                    fill(&mut b, &round(x + dx, y - 8., 4., 16., 1.), &solid(c), t)
+                }
+            } else {
+                let d = if i == 0 { -1. } else { 1. };
+                let e = if i == 1 { 9. } else { 6. };
+                p.move_to(x + d * e, y);
+                p.line_to(x - 6. * d, y - e);
+                p.line_to(x - 6. * d, y + e);
+                p.close();
+                fill(&mut b, &p.finish().unwrap(), &solid(c), t);
+                if i != 1 {
+                    fill(
+                        &mut b,
+                        &round(x + 7. * d - 1., y - 7., 2.5, 14., 1.),
+                        &solid(c),
+                        t,
+                    )
+                }
+            }
+        }
+        b
+    }
 }

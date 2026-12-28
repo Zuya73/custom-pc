@@ -244,8 +244,8 @@ impl Shell {
                 && r.h >= 320
                 && (r.bottom() - area().bottom()).abs() <= 6
         }) {
-            if self.since.elapsed().as_millis() >= 160 {
-                self.start.overlay(r, HWND_TOPMOST, || {
+            if self.since.elapsed().as_millis() >= 110 {
+                self.start.reveal_above(self.menu, r, || {
                     draw::frame(r.w, r.h, &[Rect::new(11, 11, r.w - 22, r.h - 22)], 10.)
                 });
             }
@@ -276,7 +276,7 @@ impl Shell {
                 self.tray.hide();
                 return;
             };
-            if fullscreen(active) {
+            if active != self.menu && fullscreen(active) {
                 self.frame.hide();
                 self.logo.hide();
                 self.tray.hide();
@@ -314,15 +314,12 @@ impl Shell {
                 cfg.logo
                     && (40..=50).contains(&s.w)
                     && s.y == r.y
-                    && GetAncestor(
-                        WindowFromPoint(POINT {
-                            x: s.x + 17,
-                            y: s.y + 18,
-                        }),
-                        GA_ROOT,
-                    ) == bar
+                    && s.x >= r.x
+                    && s.right() <= r.right()
             }) {
-                self.logo.overlay(button(s), HWND_TOPMOST, draw::logo)
+                // Explorer raises the taskbar when Start opens or focus changes.
+                // Its rectangle may stay unchanged even when the logo is now behind it.
+                self.logo.above(bar, button(s), draw::logo)
             } else {
                 self.logo.hide()
             }
@@ -339,9 +336,9 @@ impl Shell {
                     .get_or_insert_with(Instant::now)
                     .elapsed()
                     .as_millis()
-                    >= 115
+                    >= 80
                 {
-                    self.tray.above(tray, b, || {
+                    self.tray.reveal_above(tray, b, || {
                         draw::frame(b.w, b.h, &[Rect::new(12, 12, b.w - 24, b.h - 24)], 9.)
                     });
                 }
@@ -352,12 +349,13 @@ impl Shell {
         }
     }
     pub fn animate(&mut self, target: &Levels, enabled: bool) -> bool {
+        let fading = self.start.fade() | self.tray.fade();
         let dt = self.previous.elapsed().as_secs_f32().min(0.085);
         self.previous = Instant::now();
         let Some(r) = self.span.filter(|r| enabled && r.w > 320) else {
             self.bars.hide();
             self.levels.fill(0.);
-            return false;
+            return fading;
         };
         let mut peak = 0f32;
         for (v, x) in self.levels.iter_mut().zip(target) {
@@ -367,7 +365,7 @@ impl Shell {
         }
         if peak < 0.019 {
             self.bars.hide();
-            return false;
+            return fading;
         }
         self.bars.upload(
             r,

@@ -3,25 +3,42 @@ mod audio;
 mod config;
 mod draw;
 mod layer;
+mod link;
 mod metrics;
+mod music;
+
 mod shell;
 mod ui;
 mod weather;
 fn preview() {
     let mut meter = metrics::Metrics::new();
     let fonts = draw::Fonts::load().unwrap();
-    let mut b = tiny_skia::Pixmap::new(412, 456).unwrap();
+    let mut b = tiny_skia::Pixmap::new(412, 607).unwrap();
     let f = weather::Forecast::cached();
-    let stats = meter.sample();
+    let wait = 2;
+    let mut stats = metrics::Snapshot::default();
+    for _ in 0..wait {
+        std::thread::sleep(std::time::Duration::from_millis(550));
+        stats = meter.sample();
+        if stats.cpu_c.is_some() {
+            break;
+        }
+    }
     println!("{stats:?}");
-    for i in 0..3 {
-        let card = fonts.card(
-            i,
-            config::Rect::new(0, 0, 412, 154),
-            stats,
-            f.as_ref(),
-            false,
-        );
+    let mut m = music::Music::new();
+    m.tick();
+    for i in 0..4 {
+        let card = if i == 3 {
+            fonts.player(config::Rect::new(0, 0, 412, 154), &m.track)
+        } else {
+            fonts.card(
+                i,
+                config::Rect::new(0, 0, 412, 154),
+                stats,
+                f.as_ref(),
+                false,
+            )
+        };
         b.draw_pixmap(
             0,
             i as i32 * 151,
@@ -47,6 +64,16 @@ fn main() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let arg = std::env::args().nth(1).unwrap_or_default();
+    if arg == "--stop" {
+        // Use the ordinary close path so Explorer gets its previous region back.
+        unsafe {
+            let clock = FindWindowW(layer::CLASS, w!("Neon Tokyo Rust · Часы"));
+            if !clock.is_null() && PostMessageW(clock, WM_CLOSE, 0, 0) == 0 {
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if arg == "--preview" {
         preview();
         return;

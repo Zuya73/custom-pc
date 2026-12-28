@@ -80,7 +80,7 @@ pub fn register(proc: WNDPROC) -> bool {
 }
 
 // A top-down 32-bit DIB uses BGRA; tiny-skia already premultiplies the alpha.
-fn dib(p: &Pixmap) -> HBITMAP {
+fn dib(p: &Pixmap) -> (HBITMAP, *mut u8) {
     unsafe {
         let mut info: BITMAPINFO = mem::zeroed();
         info.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
@@ -91,22 +91,71 @@ fn dib(p: &Pixmap) -> HBITMAP {
         let mut data = null_mut();
         let bitmap = CreateDIBSection(null_mut(), &info, DIB_RGB_COLORS, &mut data, null_mut(), 0);
         if !bitmap.is_null() {
-            let bytes = std::slice::from_raw_parts_mut(data.cast::<u8>(), p.data().len());
-            for (dst, src) in bytes
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(p.data().as_chunks::<4>().0)
-            {
-                dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
-            }
+            copy_pixels(data.cast(), p);
         }
-        bitmap
+        (bitmap, data.cast())
+    }
+}
+unsafe fn copy_pixels(data: *mut u8, p: &Pixmap) {
+    let out = std::slice::from_raw_parts_mut(data, p.data().len());
+    for (dst, src) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(p.data().as_chunks::<4>().0)
+    {
+        dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
+    }
+}
+// Reuse a selected, top-down DIB until the layer changes size.
+// Each surface lives on the thread which created its DC.
+struct Surface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    data: *mut u8,
+    size: (u32, u32),
+}
+impl Surface {
+    fn new(p: &Pixmap) -> Option<Self> {
+        unsafe {
+            let (bitmap, data) = dib(p);
+            if bitmap.is_null() {
+                return None;
+            }
+            let dc = CreateCompatibleDC(null_mut());
+            if dc.is_null() {
+                DeleteObject(bitmap);
+                return None;
+            }
+            let old = SelectObject(dc, bitmap);
+            if old.is_null() {
+                DeleteDC(dc);
+                DeleteObject(bitmap);
+                return None;
+            }
+            Some(Self {
+                dc,
+                bitmap,
+                old,
+                data,
+                size: (p.width(), p.height()),
+            })
+        }
+    }
+}
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
     }
 }
 pub fn icon(pic: &Pixmap) -> HICON {
     unsafe {
-        let color = dib(pic);
+        let (color, _) = dib(pic);
         let mask = CreateBitmap(pic.width() as i32, pic.height() as i32, 1, 1, null());
         let icon = CreateIconIndirect(&ICONINFO {
             fIcon: 1,
@@ -124,6 +173,9 @@ pub struct Layer {
     shown: bool,
     last: Rect,
     z: HWND,
+    surface: Option<Surface>,
+    appear: Option<std::time::Instant>,
+    alpha: u8,
 }
 impl Layer {
     pub fn new(title: &str, interactive: bool) -> Self {
@@ -156,10 +208,14 @@ impl Layer {
                 shown: false,
                 last: Rect::default(),
                 z: null_mut(),
+                surface: None,
+                appear: None,
+                alpha: 0,
             }
         }
     }
     pub fn hide(&mut self) {
+        self.appear = None;
         if self.shown {
             unsafe {
                 ShowWindow(self.hwnd, SW_HIDE);
@@ -168,13 +224,25 @@ impl Layer {
         }
     }
     pub fn upload(&mut self, r: Rect, p: &Pixmap, alpha: u8) -> bool {
+        let size = (p.width(), p.height());
+        if size != (r.w as u32, r.h as u32) {
+            return false;
+        }
+        match &self.surface {
+            Some(surface) if surface.size == size => unsafe {
+                GdiFlush();
+                copy_pixels(surface.data, p)
+            },
+            _ => self.surface = Surface::new(p),
+        }
+        self.present(r, alpha)
+    }
+    fn present(&mut self, r: Rect, alpha: u8) -> bool {
+        let Some(surface) = &self.surface else {
+            return false;
+        };
+        let dc = surface.dc;
         unsafe {
-            let bm = dib(p);
-            if bm.is_null() {
-                return false;
-            }
-            let dc = CreateCompatibleDC(null_mut());
-            let old = SelectObject(dc, bm);
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
@@ -192,10 +260,9 @@ impl Layer {
                 &blend,
                 ULW_ALPHA,
             );
-            SelectObject(dc, old);
-            DeleteDC(dc);
-            DeleteObject(bm);
+
             if ok != 0 {
+                self.alpha = alpha;
                 self.last = r
             }
             ok != 0
@@ -228,9 +295,18 @@ impl Layer {
             }
         }
     }
-    // Insert between the overflow host and the next higher window. In particular,
+    // Insert between a shell window and the next higher window. In particular,
     // a third-party context menu must stay above the frame when focus changes.
     pub fn above(&mut self, target: HWND, r: Rect, render: impl FnOnce() -> Pixmap) {
+        self.above_with_alpha(target, r, 255, render)
+    }
+    pub fn above_with_alpha(
+        &mut self,
+        target: HWND,
+        r: Rect,
+        alpha: u8,
+        render: impl FnOnce() -> Pixmap,
+    ) {
         unsafe {
             let mut z = GetWindow(target, GW_HWNDPREV);
             if z == self.hwnd {
@@ -238,11 +314,50 @@ impl Layer {
             } else {
                 self.z = HWND_BOTTOM;
             }
-            self.overlay(r, if z.is_null() { HWND_TOPMOST } else { z }, render);
+            self.overlay_alpha(r, if z.is_null() { HWND_TOPMOST } else { z }, alpha, render);
         }
     }
+    pub fn reveal_above(&mut self, target: HWND, r: Rect, render: impl FnOnce() -> Pixmap) {
+        if !self.shown && crate::ui::animations_enabled() {
+            self.appear = Some(std::time::Instant::now());
+        }
+        self.above_with_alpha(
+            target,
+            r,
+            if self.appear.is_some() {
+                self.alpha.min(if self.shown { 255 } else { 24 })
+            } else {
+                255
+            },
+            render,
+        );
+    }
+    pub fn fade(&mut self) -> bool {
+        let Some(start) = self.appear else {
+            return false;
+        };
+        let progress = (start.elapsed().as_secs_f32() / 0.14).min(1.);
+        let a = (24. + 231. * progress * (2. - progress)).round() as u8;
+        if self.alpha != a && !self.present(self.last, a) {
+            self.hide();
+            return false;
+        }
+        if a == 255 {
+            self.appear = None;
+        }
+        self.appear.is_some()
+    }
+    #[cfg(test)]
     pub fn overlay(&mut self, r: Rect, z: HWND, render: impl FnOnce() -> Pixmap) {
-        if (self.last.w != r.w || self.last.h != r.h) && !self.upload(r, &render(), 255) {
+        self.overlay_alpha(r, z, 255, render)
+    }
+    pub fn overlay_alpha(&mut self, r: Rect, z: HWND, alpha: u8, render: impl FnOnce() -> Pixmap) {
+        let ok = if self.last.w != r.w || self.last.h != r.h || self.surface.is_none() {
+            self.upload(r, &render(), alpha)
+        } else {
+            self.alpha == alpha || self.present(r, alpha)
+        };
+        if !ok {
             self.hide();
             return;
         }
@@ -260,6 +375,30 @@ impl Drop for Layer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires running Neon Tokyo with the logo enabled"]
+    fn running_shell_layers() {
+        let _guard = DESKTOP_TEST.lock().unwrap();
+        let app = |s: &str| unsafe { FindWindowW(CLASS, wide(s).as_ptr()) };
+        let logo = app("Neon · Пуск");
+        let bar = find("Shell_TrayWnd");
+        let start = child(bar, "Start");
+        let s = bounds(start).unwrap();
+        let rect = bounds(logo).unwrap();
+        println!(
+            "logo {rect:?}, taskbar start {s:?}, visible={}, above={}",
+            visible(logo),
+            higher_than(logo, bar)
+        );
+        for label in ["Часы", "Нагрузка", "Погода", "Яндекс Музыка"] {
+            let widget = app(&format!("Neon Tokyo Rust · {label}"));
+            println!("{label} {:?} visible={}", bounds(widget), visible(widget));
+            assert!(visible(widget));
+        }
+        assert!(visible(logo) && higher_than(logo, bar));
+        assert_eq!((rect.x, rect.y), (s.x + 12, s.y + 13));
+    }
+    static DESKTOP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn higher_than(upper: HWND, lower: HWND) -> bool {
         let mut h = lower;
@@ -277,8 +416,63 @@ mod tests {
 
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
+    fn logo_follows_raised_taskbar_even_without_moving() {
+        let _guard = DESKTOP_TEST.lock().unwrap();
+        let _ = register(Some(DefWindowProcW));
+        let r = Rect::new(-14000, -14000, 23, 23);
+        let mut bar = Layer::new("Test taskbar", true);
+        let mut logo = Layer::new("Test logo", false);
+        bar.overlay(r, HWND_TOPMOST, crate::draw::logo);
+        logo.above(bar.hwnd, r, crate::draw::logo);
+        for dx in [0, 0, 22, -22, 0] {
+            let moved = Rect { x: r.x + dx, ..r };
+            unsafe {
+                assert_ne!(
+                    SetWindowPos(
+                        bar.hwnd,
+                        HWND_TOPMOST,
+                        moved.x,
+                        r.y,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOSIZE
+                    ),
+                    0
+                );
+            }
+            assert!(higher_than(bar.hwnd, logo.hwnd));
+            logo.above(bar.hwnd, moved, crate::draw::logo);
+            assert!(higher_than(logo.hwnd, bar.hwnd));
+            assert_eq!(bounds(logo.hwnd), Some(moved));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn reuse_and_resize_backing_surface() {
+        let _guard = DESKTOP_TEST.lock().unwrap();
+        let _ = register(Some(DefWindowProcW));
+        let mut layer = Layer::new("Test surface", false);
+        let r = Rect::new(-12000, -12000, 23, 23);
+        let p = crate::draw::logo();
+        assert!(layer.upload(r, &p, 255));
+        let first = layer.surface.as_ref().unwrap().dc;
+        for a in 1..=64 {
+            assert!(layer.upload(r, &p, a));
+            assert_eq!(layer.surface.as_ref().unwrap().dc, first);
+        }
+        assert!(layer.upload(
+            Rect { w: 46, h: 46, ..r },
+            &Pixmap::new(46, 46).unwrap(),
+            255
+        ));
+        assert_eq!(layer.surface.as_ref().unwrap().size, (46, 46));
+    }
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
     fn menu_stays_above_tray_frame() {
-        assert!(register(Some(DefWindowProcW)));
+        let _guard = DESKTOP_TEST.lock().unwrap();
+        let _ = register(Some(DefWindowProcW));
         let r = Rect::new(-12000, -12000, 23, 23);
         let mut host = Layer::new("Test overflow host", true);
         let mut frame = Layer::new("Test frame", false);

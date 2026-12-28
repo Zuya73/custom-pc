@@ -1,0 +1,58 @@
+const vm=require('node:vm'), fs=require('node:fs'),assert=require('node:assert/strict');
+let onMessage, last, clicked=[];
+const names=['Предыдущий трек','Пауза','Следующий трек','Мне нравится'];
+const buttons=names.map((title,i)=>({title,getAttribute(){return null},querySelector(){},getClientRects(){return [1]},click(){clicked.push(i);if(i===3)this.title='Убрать из понравившихся';if(i===1)this.title='Воспроизвести'}}));
+const root={querySelectorAll:s=>s.includes('button')?buttons:[],querySelector(){}};
+const port={onMessage:{addListener:f=>onMessage=f},onDisconnect:{addListener(){}},postMessage:v=>last=v};
+vm.runInNewContext(fs.readFileSync('music-extension/player.js','utf8'),{chrome:{runtime:{connect:()=>port}},document:{querySelector:()=>root},navigator:{mediaSession:{metadata:{title:'test',artist:'artist'}}}});
+onMessage({action:'status'});assert.equal(last.mask,15);assert(last.playing);
+for(const action of ['prev','play','next','like'])onMessage({action,key:last.key});
+onMessage({action:'like',key:'wrong'});
+assert.deepEqual(clicked,[0,1,2,3]);onMessage({action:'status'});assert(!last.playing);assert(last.liked);
+buttons[3].title='Убрать из коллекции';onMessage({action:'like',key:last.key});assert.equal(clicked.length,5);
+
+buttons[3].title='Не нравится';
+onMessage({action:'status'});assert.equal(last.mask,7);
+buttons[3].title='Убрать из коллекции';
+buttons[3].getAttribute=k=>k==='aria-pressed'?'false':null;
+buttons[2].disabled=true;
+onMessage({action:'status'});assert.equal(last.mask,11);assert.equal(last.liked,false);
+onMessage({action:'next',key:last.key});assert.equal(clicked.length,5);
+
+// Simulate Chrome native messaging without touching the actual browser.
+function fakePort() {
+  const sink = () => ({addListener(f){this.fire=f;}});
+  return {
+    onDisconnect:sink(),onMessage:sink(),messages:[],
+    name:'player',sender:{frameId:0,origin:'https://music.yandex.ru'},
+    postMessage(m){this.messages.push(m);},
+    disconnect(){this.closed=true;}
+  };
+}
+const native = fakePort(), a = fakePort(), b = fakePort();
+let connect, now=5000;
+vm.runInNewContext(fs.readFileSync('music-extension/worker.js','utf8'),{
+  chrome:{runtime:{connectNative:()=>native,onConnect:{addListener:f=>connect=f}}},
+  Date:{now:()=>now},setInterval(){},clearInterval(){},setTimeout(){}
+});
+const foreign=fakePort();
+foreign.sender.origin='https://invalid.example';
+connect(foreign);assert.equal(foreign.messages.length,0);
+connect(a);connect(b);
+a.onMessage.fire({key:'A',mask:15,title:'A',playing:false});
+b.onMessage.fire({key:'B',mask:15,title:'B',playing:true});
+assert.equal(native.messages.at(-1).key,'B');
+b.onMessage.fire({key:'B',mask:7,title:'B',playing:false});
+assert.equal(native.messages.at(-1).key,'B');
+native.onMessage.fire({key:'A',action:'like'});
+native.onMessage.fire({key:'B',action:'like'});
+assert.equal(b.messages.length,1);
+native.onMessage.fire({key:'B',action:'play'});
+assert.equal(b.messages.at(-1).action,'play');
+now+=4000;
+native.onMessage.fire({key:'B',action:'next'});
+assert.equal(b.messages.length,2);
+a.onMessage.fire({key:'A',mask:15,title:'A',playing:true});
+assert.equal(native.messages.at(-1).key,'A');
+a.onDisconnect.fire();b.onDisconnect.fire();
+assert(native.closed);

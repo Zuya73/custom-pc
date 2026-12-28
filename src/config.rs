@@ -39,8 +39,8 @@ pub const SCALES: [i32; 15] = [
 ];
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Settings {
-    pub panels: [Rect; 3],
-    pub locked: [bool; 3],
+    pub panels: [Rect; 4],
+    pub locked: [bool; 4],
     pub scale: i32,
     pub dock: bool,
     pub islands: bool,
@@ -53,8 +53,8 @@ pub struct Settings {
 impl Settings {
     pub fn new(area: Rect) -> Self {
         let mut s = Settings {
-            panels: [Rect::default(); 3],
-            locked: [false; 3],
+            panels: [Rect::default(); 4],
+            locked: [false; 4],
             scale: 100,
             dock: true,
             islands: true,
@@ -71,7 +71,27 @@ impl Settings {
         let Ok(bytes) = fs::read(folder().join("settings.json")) else {
             return Self::new(area);
         };
-        let Ok(mut s) = serde_json::from_slice::<Self>(&bytes) else {
+        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return Self::new(area);
+        };
+        if let Some(p) = value
+            .get_mut("panels")
+            .and_then(serde_json::Value::as_array_mut)
+            .filter(|v| v.len() == 3)
+        {
+            if let Ok(mut r) = serde_json::from_value::<Rect>(p[2].clone()) {
+                r.y = r.y.saturating_add(r.h.saturating_sub((r.h / 51).max(1)));
+                p.push(serde_json::json!(r));
+            }
+        }
+        if let Some(l) = value
+            .get_mut("locked")
+            .and_then(serde_json::Value::as_array_mut)
+            .filter(|v| v.len() == 3)
+        {
+            l.push(false.into())
+        }
+        let Ok(mut s) = serde_json::from_value::<Self>(value) else {
             return Self::new(area);
         };
         if !SCALES.contains(&s.scale)
@@ -98,7 +118,11 @@ impl Settings {
     pub fn resize(&mut self, scale: i32, area: Rect, align: bool) {
         let first = self.panels[0];
         let step = first.h - (self.scale * 3 + 50) / 100;
-        let together = align
+        let paired = self.panels.iter().enumerate().all(|(i, r)| {
+            r.x == first.x - (i / 2) as i32 * first.w && r.y == first.y + (i % 2) as i32 * step
+        });
+        let together = paired
+            || align
             || self
                 .panels
                 .iter()
@@ -116,10 +140,18 @@ impl Settings {
         if align {
             y = area.y
         }
-        y = y.min(area.bottom() - h - 2 * step).max(area.y);
+        let rows = if h + 3 * step > area.h && 2 * w <= area.w {
+            2
+        } else {
+            4
+        };
+        if rows == 2 {
+            x = x.max(area.x + w);
+        }
+        y = y.min(area.bottom() - h - (rows - 1) * step).max(area.y);
         for (i, r) in self.panels.iter_mut().enumerate() {
             let (left, top) = if together {
-                (x, y + i as i32 * step)
+                (x - (i as i32 / rows) * w, y + (i as i32 % rows) * step)
             } else {
                 (
                     if r.right() >= area.right() - 2 {
@@ -153,6 +185,17 @@ mod tests {
                 assert_eq!(r.y, i as i32 * (r.h - (3 * p + 50) / 100));
             }
         }
+    }
+    #[test]
+    fn short_display_uses_two_columns_and_returns_to_one() {
+        let a = Rect::new(0, 0, 1366, 720);
+        let mut s = Settings::new(a);
+        s.resize(150, a, false);
+        assert!(s.panels[2].right() <= s.panels[0].x);
+        assert_eq!(s.panels[0].y, s.panels[2].y);
+        s.resize(100, a, false);
+        assert!(s.panels.iter().all(|p| p.right() == a.right()));
+        assert!(s.panels[3].bottom() <= a.bottom());
     }
     #[test]
     fn separate() {

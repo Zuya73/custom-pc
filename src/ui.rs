@@ -40,7 +40,11 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
         WM_LBUTTONDOWN => Event::Down(h, cursor()),
         WM_MOUSEMOVE => Event::Move(cursor()),
-        WM_LBUTTONUP | WM_CAPTURECHANGED => Event::Up,
+        WM_LBUTTONUP => {
+            EVENTS.with(|q| q.borrow_mut().push(Event::Move(cursor())));
+            Event::Up
+        }
+        WM_CAPTURECHANGED => Event::Up,
         WM_RBUTTONUP => Event::Menu(h),
         WM_CLOSE | WM_ENDSESSION if msg == WM_CLOSE || wp != 0 => {
             PostQuitMessage(0);
@@ -105,6 +109,7 @@ fn popup(
     panel: Option<usize>,
     weather: Option<&Forecast>,
     audio: audio::State,
+    stats: crate::metrics::Snapshot,
 ) -> usize {
     unsafe {
         let menu = CreatePopupMenu();
@@ -112,10 +117,48 @@ fn popup(
             item(
                 menu,
                 0,
-                ["Часы", "Нагрузка", "Ульяновск · Яндекс Погода"][i],
+                [
+                    "Часы",
+                    "Нагрузка",
+                    "Ульяновск · Яндекс Погода",
+                    "Яндекс Музыка",
+                ][i],
                 false,
             );
             divider(menu);
+            if i == 1 {
+                use crate::metrics::gb;
+                if let [Some(a), Some(b)] = stats.dimms {
+                    item(
+                        menu,
+                        0,
+                        &format!("AIDA64 · DIMM2 {a} °C · DIMM4 {b} °C"),
+                        false,
+                    );
+                } else {
+                    item(menu, 0, "AIDA64 · нет данных DIMM", false);
+                }
+                if let Some(v) = stats.vram {
+                    item(
+                        menu,
+                        0,
+                        &format!("VRAM · занято {} из {} ГБ", gb(v.used), gb(v.total)),
+                        false,
+                    );
+                }
+                if let Some(v) = stats.installed {
+                    item(menu, 0, &format!("ОЗУ · установлено {} ГБ", gb(v)), false);
+                }
+                if let Some(v) = stats.ram {
+                    item(
+                        menu,
+                        0,
+                        &format!("Windows · занято {} из {} ГБ", gb(v.used), gb(v.total)),
+                        false,
+                    );
+                }
+                divider(menu);
+            }
             if i == 2 {
                 if let Some(f) = weather {
                     item(
@@ -143,6 +186,9 @@ fn popup(
                 item(menu, 3, "Обновить прогноз", false);
                 item(menu, 4, "Открыть Яндекс Погоду", false);
                 divider(menu);
+            }
+            if i == 3 {
+                item(menu, 8, "Открыть Яндекс Музыку", false);
             }
             item(menu, 1, "Закрепить на месте", cfg.locked[i]);
         } else {
@@ -248,45 +294,83 @@ impl Weather {
     }
 }
 
+// Keep text rasterization off the animation path. Only changed cards are blended.
+struct Fade {
+    start: Instant,
+    old: tiny_skia::Pixmap,
+    frame: tiny_skia::Pixmap,
+    old_usage: [f32; 3],
+}
+fn ease(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+#[test]
+fn animation_is_bounded_and_monotonic() {
+    assert_eq!(ease(-0.2), 0.);
+    assert_eq!(ease(0.5), 0.5);
+    assert_eq!(ease(1.1), 1.);
+    for frame in 0..100 {
+        assert!(ease(frame as f32 / 100.) <= ease((frame + 1) as f32 / 100.));
+    }
+}
+pub(crate) fn animations_enabled() -> bool {
+    let mut enabled = 1i32;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut i32).cast(),
+            0,
+        );
+    }
+    enabled != 0
+}
 struct App {
+    images: [Option<tiny_skia::Pixmap>; 4],
+    fades: [Option<Fade>; 4],
+    usage: [f32; 3],
     tray: Tray,
-    widgets: [Layer; 3],
+    widgets: [Layer; 4],
     cfg: Settings,
-    metrics: Metrics,
+    metrics: Receiver<crate::metrics::Snapshot>,
     fonts: draw::Fonts,
     weather: Weather,
+    music: crate::music::Music,
     shell: Shell,
     audio: audio::Shared,
-    stats: [Option<u32>; 3],
+    stats: crate::metrics::Snapshot,
     drag: Option<(usize, i32, i32)>,
     front: Instant,
-    last_stats: Instant,
     minute: chrono::NaiveDateTime,
     area: Rect,
 }
 impl App {
     fn new(fonts: draw::Fonts) -> Self {
-        let widgets = ["Часы", "Нагрузка", "Погода"]
+        let widgets = ["Часы", "Нагрузка", "Погода", "Яндекс Музыка"]
             .map(|s| Layer::new(&format!("Neon Tokyo Rust · {s}"), true));
         let tray = Tray::new(widgets[0].hwnd);
         let area = area();
         let cfg = Settings::load(area);
-        let mut metrics = Metrics::new();
-        let stats = metrics.sample();
+        let metrics = Metrics::worker();
+        let stats = Default::default();
         let audio = audio::start(cfg.audio, cfg.media_only);
         let mut app = Self {
+            images: Default::default(),
+            fades: Default::default(),
+            usage: [0.; 3],
             tray,
             widgets,
             cfg,
             fonts,
             metrics,
             weather: Weather::new(),
+            music: crate::music::Music::new(),
             shell: Shell::new(),
             audio,
             stats,
             drag: None,
             front: Instant::now(),
-            last_stats: Instant::now(),
             minute: draw::local(),
             area,
         };
@@ -296,17 +380,89 @@ impl App {
     }
     fn render(&mut self, i: usize) {
         let r = self.cfg.panels[i];
-        let image = self.fonts.card(
-            i,
-            r,
-            self.stats,
-            self.weather.value.as_ref(),
-            self.weather.offline,
-        );
-        self.widgets[i].upload(r, &image, 255);
+        let image = if i == 3 {
+            self.fonts.player(r, &self.music.track)
+        } else {
+            self.fonts.card_base(
+                i,
+                r,
+                self.stats,
+                self.weather.value.as_ref(),
+                self.weather.offline,
+            )
+        };
+        let target = self.stats.usage.map(|v| v.unwrap_or_default() as f32);
+        if let Some(old) = self.images[i].replace(image) {
+            let image = self.images[i].as_ref().unwrap();
+            if old.width() == image.width() && old.height() == image.height() {
+                if old.data() == image.data() && (i != 1 || self.usage == target) {
+                    return;
+                }
+                if animations_enabled() {
+                    self.fades[i] = Some(Fade {
+                        start: Instant::now(),
+                        old,
+                        frame: image.clone(),
+                        old_usage: self.usage,
+                    });
+                    return;
+                }
+            }
+        }
+        self.fades[i] = None;
+        let image = self.images[i].as_ref().unwrap();
+        if i == 1 {
+            self.usage = target;
+            let mut frame = image.clone();
+            draw::meters(&mut frame, target);
+            self.widgets[i].upload(r, &frame, 255);
+        } else {
+            self.widgets[i].upload(r, image, 255);
+        }
+    }
+    fn animate_cards(&mut self) -> bool {
+        let now = Instant::now();
+        let mut active = false;
+        for i in 0..4 {
+            let Some(f) = self.fades[i].as_mut() else {
+                continue;
+            };
+            let elapsed = now.duration_since(f.start).as_secs_f32();
+            let length = if i == 1 { 0.32 } else { 0.18 };
+            let image = self.images[i].as_ref().unwrap();
+            let mix = (ease(elapsed / 0.18) * 256.).round() as u16;
+            if mix == 256 {
+                f.frame.data_mut().copy_from_slice(image.data());
+            } else {
+                for ((dst, &a), &b) in f
+                    .frame
+                    .data_mut()
+                    .iter_mut()
+                    .zip(f.old.data())
+                    .zip(image.data())
+                {
+                    *dst = ((u16::from(a) * (256 - mix) + u16::from(b) * mix + 128) >> 8) as u8;
+                }
+            }
+            if i == 1 {
+                let progress = ease(elapsed / length);
+                for (j, v) in self.stats.usage.iter().enumerate() {
+                    self.usage[j] =
+                        f.old_usage[j] + (v.unwrap_or_default() as f32 - f.old_usage[j]) * progress;
+                }
+                draw::meters(&mut f.frame, self.usage);
+            }
+            self.widgets[i].upload(self.cfg.panels[i], &f.frame, 255);
+            if elapsed >= length {
+                self.fades[i] = None
+            } else {
+                active = true
+            }
+        }
+        active
     }
     fn repaint(&mut self) {
-        for i in 0..3 {
+        for i in 0..4 {
             self.render(i)
         }
     }
@@ -327,6 +483,7 @@ impl App {
             i,
             self.weather.value.as_ref(),
             audio_state,
+            self.stats,
         );
         let cfg = &mut self.cfg;
         match cmd {
@@ -337,11 +494,16 @@ impl App {
             }
             2 => self.show(),
             3 => self.weather.deadline = Instant::now(),
-            4 => unsafe {
+            4 | 8 => unsafe {
                 ShellExecuteW(
                     null_mut(),
                     w!("open"),
-                    wide(URL).as_ptr(),
+                    wide(if cmd == 8 {
+                        "https://music.yandex.ru/"
+                    } else {
+                        URL
+                    })
+                    .as_ptr(),
                     null(),
                     null(),
                     SW_SHOWNORMAL,
@@ -349,7 +511,7 @@ impl App {
             },
             5 => cfg.resize(cfg.scale, self.area, true),
             6 => {
-                cfg.locked = [false; 3];
+                cfg.locked = [false; 4];
                 cfg.resize(100, self.area, true)
             }
             7 => unsafe {
@@ -380,6 +542,15 @@ impl App {
             Event::Taskbar => self.tray.add(),
             Event::Down(h, p) => {
                 if let Some(i) = self.widgets.iter().position(|w| w.hwnd == h) {
+                    if i == 3 {
+                        let r = self.cfg.panels[i];
+                        if self
+                            .music
+                            .press((p.x - r.x) * 412 / r.w, (p.y - r.y) * 154 / r.h)
+                        {
+                            return;
+                        }
+                    }
                     if !self.cfg.locked[i] {
                         let r = self.cfg.panels[i];
                         self.drag = Some((i, p.x - r.x, p.y - r.y));
@@ -405,8 +576,10 @@ impl App {
                         ..self.cfg.panels[i]
                     }
                     .fit(self.area);
-                    self.cfg.panels[i] = r;
-                    self.widgets[i].place(r, HWND_TOP);
+                    if self.cfg.panels[i] != r {
+                        self.cfg.panels[i] = r;
+                        self.widgets[i].place(r, HWND_TOP);
+                    }
                 }
             }
             Event::Menu(h) => self.menu(h),
@@ -424,10 +597,12 @@ impl App {
             self.minute = now;
             self.render(0)
         }
-        if self.last_stats.elapsed() >= Duration::from_secs(2) {
-            self.stats = self.metrics.sample();
-            self.last_stats = Instant::now();
+        if let Ok(stats) = self.metrics.try_recv() {
+            self.stats = stats;
             self.render(1);
+        }
+        if self.music.tick() {
+            self.render(3)
         }
         if self.weather.tick() {
             self.render(2)
@@ -476,7 +651,8 @@ pub fn run(fonts: draw::Fonts, smoke: bool) -> bool {
                 }
                 let levels = app.audio.lock().unwrap().levels;
                 let active = app.shell.animate(&levels, app.cfg.audio);
-                let next = if active { 20 } else { 45 };
+                let animating = app.animate_cards();
+                let next = if active || animating { 16 } else { 45 };
                 if next != interval {
                     interval = next;
                     SetTimer(owner, 1, interval, None);
