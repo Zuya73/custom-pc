@@ -12,6 +12,30 @@ use windows_sys::Win32::{
     UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
 };
 
+fn spans_workspace(app: Rect, bar: Rect) -> bool {
+    app.x <= bar.x + 2 && app.right() >= bar.right() - 2 && app.y <= 2 && app.bottom() >= bar.y - 2
+}
+
+fn maximized_at_bar(active: HWND, bar: Rect) -> bool {
+    // Keep the full-width taskbar when a menu takes focus above the app.
+    unsafe {
+        let maximized = |h: HWND| {
+            !h.is_null()
+                && IsZoomed(h) != 0
+                && visible(h)
+                && bounds(h).is_some_and(|r| spans_workspace(r, bar))
+        };
+        maximized(active)
+            || [2, 1, 3].into_iter().any(|i| {
+                let point = POINT {
+                    x: bar.x + i * bar.w / 4,
+                    y: bar.y - 8,
+                };
+                maximized(GetAncestor(WindowFromPoint(point), GA_ROOT))
+            })
+    }
+}
+
 fn layout(bar: Rect, start: Option<Rect>, tray: Option<Rect>, compact: bool) -> Vec<Rect> {
     let h = bar.h - 7;
     if let (true, Some(start), Some(tray)) = (compact, start, tray) {
@@ -268,7 +292,7 @@ impl Shell {
                 layout(r, start, notify, true)[0]
             };
             self.span = Some(Rect::new(span.x, r.y - 55, span.w, 54));
-            if cfg.dock && self.shape.update(bar, r, &boxes) {
+            if cfg.dock && !maximized_at_bar(active, r) && self.shape.update(bar, r, &boxes) {
                 if self.drawn != boxes {
                     let outlines: Vec<_> = boxes
                         .iter()
@@ -317,7 +341,7 @@ impl Shell {
                     .as_millis()
                     >= 115
                 {
-                    self.tray.overlay(b, HWND_TOPMOST, || {
+                    self.tray.above(tray, b, || {
                         draw::frame(b.w, b.h, &[Rect::new(12, 12, b.w - 24, b.h - 24)], 9.)
                     });
                 }
@@ -357,6 +381,14 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn maximized_bounds_allow_invisible_resize_margins() {
+        let bar = Rect::new(0, 1392, 2560, 48);
+        assert!(spans_workspace(Rect::new(0, 0, 2560, 1392), bar));
+        assert!(spans_workspace(Rect::new(-8, -8, 2576, 1408), bar));
+        assert!(!spans_workspace(Rect::new(0, 0, 1280, 1392), bar));
+        assert!(!spans_workspace(Rect::new(2560, 0, 2560, 1392), bar));
+    }
     #[test]
     fn follows_start_after_login() {
         let bar = Rect::new(0, 1392, 2560, 48);

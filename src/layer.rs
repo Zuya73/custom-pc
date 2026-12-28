@@ -221,11 +221,24 @@ impl Layer {
                     r.y,
                     r.w,
                     r.h,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
                 ) != 0;
                 self.last = r;
                 self.z = z;
             }
+        }
+    }
+    // Insert between the overflow host and the next higher window. In particular,
+    // a third-party context menu must stay above the frame when focus changes.
+    pub fn above(&mut self, target: HWND, r: Rect, render: impl FnOnce() -> Pixmap) {
+        unsafe {
+            let mut z = GetWindow(target, GW_HWNDPREV);
+            if z == self.hwnd {
+                z = GetWindow(self.hwnd, GW_HWNDPREV);
+            } else {
+                self.z = HWND_BOTTOM;
+            }
+            self.overlay(r, if z.is_null() { HWND_TOPMOST } else { z }, render);
         }
     }
     pub fn overlay(&mut self, r: Rect, z: HWND, render: impl FnOnce() -> Pixmap) {
@@ -241,5 +254,52 @@ impl Drop for Layer {
         unsafe {
             DestroyWindow(self.hwnd);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn higher_than(upper: HWND, lower: HWND) -> bool {
+        let mut h = lower;
+        for _ in 0..1024 {
+            h = unsafe { GetWindow(h, GW_HWNDPREV) };
+            if h.is_null() {
+                break;
+            }
+            if h == upper {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn menu_stays_above_tray_frame() {
+        assert!(register(Some(DefWindowProcW)));
+        let r = Rect::new(-12000, -12000, 23, 23);
+        let mut host = Layer::new("Test overflow host", true);
+        let mut frame = Layer::new("Test frame", false);
+        let mut menu = Layer::new("Test popup", true);
+        host.overlay(r, HWND_TOPMOST, crate::draw::logo);
+        frame.above(host.hwnd, r, crate::draw::logo);
+        menu.overlay(r, HWND_TOPMOST, crate::draw::logo);
+        // Simulate the former focus handler raising the frame above the menu.
+        unsafe {
+            SetWindowPos(
+                frame.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+        frame.above(host.hwnd, r, crate::draw::logo);
+        assert!(higher_than(menu.hwnd, frame.hwnd));
+        assert!(higher_than(frame.hwnd, host.hwnd));
     }
 }
