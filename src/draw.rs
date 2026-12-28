@@ -468,58 +468,81 @@ pub fn frame(w: i32, h: i32, boxes: &[BoxPx], radius: f32) -> Pixmap {
 }
 pub fn spectrum(width: i32, levels: &[f32]) -> Pixmap {
     let mut b = Pixmap::new(width as u32, 54).unwrap();
-    let center = width as f32 / 2.;
-    let step = (center - 4.) / levels.len() as f32;
-    let grad = gradient(
-        0.,
-        0.,
-        width as f32,
-        0.,
-        &[ICE, LILAC, PINK, LILAC, PINK, LILAC, ICE],
-    );
-    for (i, v) in levels.iter().enumerate() {
-        let value = v * 0.6
-            + levels[i.saturating_sub(1)] * 0.2
-            + levels[(i + 1).min(levels.len() - 1)] * 0.2;
-        if value < 0.012 {
-            continue;
-        }
-        let len = value.powf(0.75) * 45.;
-        for sign in [-1., 1.] {
-            let x = center + sign * (i as f32 + 0.5) * step;
-            let mut p = PathBuilder::new();
-            p.move_to(x, 49.);
-            p.line_to(x, 49. - len);
-            let path = p.finish().unwrap();
-            line(
-                &mut b,
-                &path,
-                &solid([207, 100, 255, 37]),
-                (step * 1.25).min(10.),
-                Transform::identity(),
-            );
-            line(
-                &mut b,
-                &path,
-                &grad,
-                (step * 0.60).min(5.1),
-                Transform::identity(),
-            );
-            if len > 7. {
-                circle(
-                    &mut b,
-                    x,
-                    49. - len,
-                    1.15,
-                    [255, 234, 255, 130],
-                    Transform::identity(),
-                )
+    if levels.is_empty() || !levels.iter().any(|v| *v > 0.001) {
+        return b;
+    }
+    // Keep a constant visual pitch independently of the FFT band count.
+    let half = (width / 12).max(1);
+    let margin = (width - half * 12) / 2;
+    let last = levels.len() - 1;
+    let band = |i: usize| {
+        (levels[i.saturating_sub(1)] + 2. * levels[i] + levels[(i + 1).min(last)]) * 0.25
+    };
+    let palette = [ICE, LILAC, PINK, LILAC, ICE];
+    let pixels = b.data_mut();
+    for i in 0..half {
+        let u = (i as f32 + 0.5) / half as f32;
+        let pos = u * last as f32;
+        let a = pos as usize;
+        let v = band(a) + (band((a + 1).min(last)) - band(a)) * pos.fract();
+        let edge = ((1. - u) * 16.).min(1.);
+        let height = 1. + 33. * v.clamp(0., 1.).powf(0.82) * edge;
+        let top = 51. - height;
+        let t = u * 4.;
+        let j = t as usize;
+        let color: [f32; 3] = std::array::from_fn(|k| {
+            palette[j][k] as f32 * (1. - t.fract()) + palette[j + 1][k] as f32 * t.fract()
+        });
+        // Rasterize each pair of rounded bars directly into premultiplied RGBA.
+        for y in (top as i32 - 3)..54 {
+            let dy = (top - y as f32).max(y as f32 - 51.).max(0.);
+            let light = 1. - 0.28 * ((y as f32 - top) / height).clamp(0., 1.);
+            for dx in -2i32..=2 {
+                let d = ((dx * dx) as f32 + dy * dy).sqrt();
+                let alpha =
+                    ((2. - d).clamp(0., 1.) + 0.09 * (3. - d).clamp(0., 1.)).min(1.) * light;
+                let rgba = [
+                    (color[0] * alpha) as u8,
+                    (color[1] * alpha) as u8,
+                    (color[2] * alpha) as u8,
+                    (255. * alpha) as u8,
+                ];
+                let x = margin + (half + i) * 6 + 3 + dx;
+                for col in [x, width - 1 - x] {
+                    if (0..width).contains(&col) {
+                        let off = ((y * width + col) * 4) as usize;
+                        pixels[off..off + 4].copy_from_slice(&rgba);
+                    }
+                }
             }
         }
     }
     b
 }
 
+#[test]
+fn wide_spectrum() {
+    assert!(spectrum(2560, &[0.; 68]).data().iter().all(|v| *v == 0));
+    let mut bands = [0.6; 68];
+    bands[0] = 0.;
+    let image = spectrum(2560, &bands);
+    let row = &image.data()[51 * 2560 * 4..52 * 2560 * 4];
+    let count = row
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[3] > 120)
+        .count();
+    assert_eq!(count, 426 * 3);
+    for (a, b) in row
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(row.as_chunks::<4>().0.iter().rev())
+    {
+        assert_eq!(a, b);
+    }
+}
 impl Fonts {
     pub fn player(&self, r: BoxPx, m: &crate::music::Track) -> Pixmap {
         let mut b = Pixmap::new(r.w as u32, r.h as u32).unwrap();

@@ -648,7 +648,17 @@ impl App {
         match self.cfg.panel_mode {
             PanelMode::Classic => self.shell.tick(&self.cfg),
             PanelMode::Custom => {
-                let span = self.dock.tick(self.weather.value.as_ref());
+                let card = self.widgets[2].hwnd;
+                let shown = visible(card)
+                    && bounds(card).is_some_and(|r| unsafe {
+                        WindowFromPoint(POINT {
+                            x: r.x + r.w / 2,
+                            y: r.y + r.h / 2,
+                        }) == card
+                    });
+                let span = self
+                    .dock
+                    .tick(self.weather.value.as_ref().filter(|_| !shown));
                 self.shell.clean(span);
             }
             PanelMode::Stock => self.shell.clean(None),

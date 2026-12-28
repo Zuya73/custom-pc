@@ -384,7 +384,7 @@ pub fn background(
         t,
         None,
     );
-    if width >= 920 {
+    if width >= 920 && weather.is_some() {
         let p = round(8., 5., 190., 38., 16.);
         fill(
             &mut b,

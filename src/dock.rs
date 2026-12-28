@@ -33,6 +33,7 @@ struct Layout {
     dock: i32,
     count: usize,
     tray: i32,
+    show_weather: bool,
 }
 impl Layout {
     fn limit(w: i32) -> usize {
@@ -45,6 +46,7 @@ impl Layout {
             count,
             dock: (bar.w - 108 - count as i32 * 44) / 2,
             tray: bar.w - 260,
+            show_weather: false,
         }
     }
     fn hit(&self, p: POINT) -> Option<Hit> {
@@ -52,7 +54,7 @@ impl Layout {
         if p.y < self.bar.y || p.y >= self.bar.bottom() || x < 0 || x >= self.bar.w {
             return None;
         }
-        if self.bar.w >= 920 && x < 200 {
+        if self.show_weather && self.bar.w >= 920 && x < 200 {
             return Some(Hit::Weather);
         }
         if x >= self.tray && x < self.tray + 254 {
@@ -439,6 +441,7 @@ impl Dock {
             self.layout = next;
             self.dirty = true;
         }
+        self.layout.show_weather = self.weather.is_some();
         if let Some(until) = self.native_until {
             let left = bounds(child(shell, "TrayNotifyWnd"))
                 .map_or(bar.w - 300, |r| r.x - 8)
@@ -626,6 +629,13 @@ fn live_dock() {
     d.animate(&fonts);
     let l = d.layout;
     assert_eq!(span.w, l.bar.w);
+    assert_eq!(
+        l.hit(POINT {
+            x: 75,
+            y: l.bar.y + 22
+        }),
+        None
+    );
     let point = |x| POINT { x, y: l.bar.y + 22 };
     assert!(visible(d.bar.hwnd));
     d.click(d.bar.hwnd, point(l.dock + 32), &fonts);
