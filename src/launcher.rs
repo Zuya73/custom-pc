@@ -549,25 +549,6 @@ impl Launcher {
             124
         };
         if self.query.is_empty() {
-            let name = std::env::var("USERNAME").unwrap_or_default();
-            let x = if apps.is_empty() { 49 } else { 163 };
-            let avatar = PathBuilder::from_circle(x as f32, 105., 16.).unwrap();
-            fill(
-                &mut b,
-                &avatar,
-                &gradient(x as f32 - 15., 90., 30., 30., &[ICE, LILAC, PINK]),
-                T,
-            );
-            text(
-                &mut b,
-                &fonts.semibold,
-                &initials(&name),
-                (x as f32, 105.),
-                13.,
-                0.,
-                [30, 12, 43, 255],
-            );
-            label(&mut b, fonts, &name, (x + 25, 105, 159), 14., PALE);
             let rect = [361, 87, 159, 36];
             let hot = hit(Hit::Center, rect);
             tile(&mut b, rect, hot, false);
@@ -757,19 +738,6 @@ impl Launcher {
         b
     }
 }
-fn initials(name: &str) -> String {
-    let chars = name
-        .split(|c: char| !c.is_alphanumeric())
-        .filter_map(|s| s.chars().next())
-        .flat_map(char::to_uppercase)
-        .take(2)
-        .collect::<String>();
-    if chars.is_empty() {
-        "N".into()
-    } else {
-        chars
-    }
-}
 fn power_icon(b: &mut Pixmap, x: f32, y: f32, c: Ink) {
     let mut path = PathBuilder::new();
     path.move_to(x - 5., y - 7.);
@@ -909,12 +877,6 @@ fn pager(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn avatar_initials() {
-        assert_eq!(initials("неон.токио"), "НТ");
-        assert_eq!(initials("Alex"), "A");
-        assert_eq!(initials("..."), "N");
-    }
     #[test]
     #[ignore = "requires local Windows fonts"]
     fn preview_power() {
