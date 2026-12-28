@@ -1,5 +1,5 @@
 const tabs = new Map();
-const actions = ['prev', 'play', 'next', 'like'];
+const actions = ['prev', 'play', 'next', 'like','shuffle','repeat','seek'];
 let native = null, timer, selected, last = '', sent = 0;
 
 function stop() {
@@ -21,7 +21,12 @@ function publish() {
   selected = best?.[0];
   if (!best) return;
   const state = best[1].state;
-  const json = JSON.stringify(state);
+  let json = JSON.stringify(state);
+  if(state.art && new TextEncoder().encode(json).length>4096){
+    delete state.art;
+    json=JSON.stringify(state);
+  }
+  if(json.length>1000 && new TextEncoder().encode(json).length>4096)return;
   if (json !== last || now - sent >= 1200) {
     native.postMessage(state);
     last = json;

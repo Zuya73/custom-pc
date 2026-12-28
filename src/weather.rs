@@ -30,6 +30,25 @@ pub struct Forecast {
     pub condition: String,
     pub night: bool,
     pub days: [Day; 3],
+    #[serde(default)]
+    pub details: Details,
+}
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+pub struct Details {
+    pub feels: Option<i32>,
+    pub wind: Option<String>,
+    pub pressure: Option<i32>,
+    pub humidity: Option<i32>,
+    pub daylight: Option<(String, String)>,
+    pub hours: Vec<(u8, i32, Option<u8>)>,
+    #[serde(default)]
+    pub periods: [Vec<Period>; 3],
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Period {
+    pub temp: i32,
+    pub feels: Option<i32>,
+    pub condition: String,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Day {
@@ -99,13 +118,33 @@ fn parse(page: &str, at: NaiveDateTime) -> Option<Forecast> {
         .replace("&nbsp;", " ")
         .replace('\u{a0}', " ")
         .replace("&minus;", "−");
-    let fact=Regex::new(r"(?i)Ульяновск,\s*погода сейчас:\s*([^.<]{1,65})\.[^<]{0,400}?температура воздуха\s*([−+\-]?\d+)°").ok()?.captures(&html)?;
+    let fact=Regex::new(r"(?i)Ульяновск,\s*погода сейчас:\s*([^.<,]{1,65}?)(?:[.,]|\s+закончится)[^<]{0,400}?температура воздуха\s*([−+\-]?\d+)°").ok()?.captures(&html)?;
     let temp = num(&fact[2])?;
-    let condition = fact[1].trim().to_owned();
+    let condition = fact[1]
+        .trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{200c}')
+        .to_owned();
+    let current = html[fact.get(0)?.start()..].split('<').next()?;
+    let field = |pattern: &str| {
+        Regex::new(pattern)
+            .ok()?
+            .captures(current)?
+            .get(1)
+            .map(|v| v.as_str())
+    };
+    let mut details = Details {
+        feels: field(r"(?i)ощущается как\s*([+−\-]?\d+)°").and_then(num),
+        wind: field(r"(?i)скорость ветра\s*(\d{1,2}(?:[.,]\d)?)\s*м/с").map(String::from),
+        pressure: field(r"(?i)давление\s*(\d{3})\s*мм").and_then(|v| v.parse().ok()),
+        humidity: field(r"(?i)влажность\s*(\d{1,3})%")
+            .and_then(|v| v.parse().ok())
+            .filter(|v| *v <= 100),
+        ..Details::default()
+    };
     let night = Regex::new(r"Восход (\d\d:\d\d), Закат (\d\d:\d\d)")
         .ok()?
         .captures(&html)
         .map(|p| {
+            details.daylight = Some((p[1].to_owned(), p[2].to_owned()));
             let t = at.format("%H:%M").to_string();
             t.as_str() < &p[1] || t.as_str() > &p[2]
         })
@@ -119,7 +158,7 @@ fn parse(page: &str, at: NaiveDateTime) -> Option<Forecast> {
     }; 3];
     days[0].include(temp, &condition);
     // Yandex's summary percentages are humidity. Use the actual precipitation descriptions.
-    let parts=Regex::new(r"(?i)(?:утром(?: температура воздуха)?|днём|вечером|ночью)\s*([+\-−]?\d+)°[^<]*?ощущается как [^,<]*,\s*([^<]{1,90}?), скорость ветра").ok()?;
+    let parts=Regex::new(r"(?i)(?:утром(?: температура воздуха)?|днём|вечером|ночью)\s*([+\-−]?\d+)°[^<]*?ощущается как ([^,<]*),\s*([^<]{1,90}?), скорость ветра").ok()?;
     for (i, d) in days.iter_mut().enumerate() {
         let date = at + Duration::days(i as i64);
         let pattern = format!(
@@ -131,7 +170,13 @@ fn parse(page: &str, at: NaiveDateTime) -> Option<Forecast> {
         let section = html[offset..].split("</p>").next()?;
         let mut count = 0;
         for v in parts.captures_iter(section) {
-            d.include(num(&v[1])?, &v[2]);
+            let temp = num(&v[1])?;
+            d.include(temp, &v[3]);
+            details.periods[i].push(Period {
+                temp,
+                feels: num(v[2].trim().trim_end_matches('°')),
+                condition: v[3].trim().to_owned(),
+            });
             count += 1;
         }
         if count != 4 {
@@ -154,7 +199,7 @@ fn parse(page: &str, at: NaiveDateTime) -> Option<Forecast> {
     let mut last = 0;
     let mut day = 0;
     for cap in
-        Regex::new(r"(?i)<p[^>]*>\s*(\d{2}):00:\s*([+\-−]?\d+)°,\s*([^<]{1,80}?), Ощущается как")
+        Regex::new(r"(?i)<p[^>]*>\s*(\d{2}):00:\s*([+\-−]?\d+)°,\s*([^<]{1,80}?), Ощущается как[^<]*?(?:Вероятность осадков (\d{1,3})%|</p>)")
             .ok()?
             .captures_iter(&html)
     {
@@ -166,13 +211,18 @@ fn parse(page: &str, at: NaiveDateTime) -> Option<Forecast> {
             break;
         }
         last = hour;
-        days[day].include(num(&cap[2])?, &cap[3]);
+        let degrees=num(&cap[2])?;
+        if details.hours.len()<6 && hour<24 && (day>0 || hour>=at.hour() as i32){
+            details.hours.push((hour as u8,degrees,cap.get(4).and_then(|s|s.as_str().parse().ok()).filter(|v|*v<=100)));
+        }
+        days[day].include(degrees, &cap[3]);
     }
     Some(Forecast {
         at,
         temp,
         condition,
         night,
+        details,
         days,
     })
 }
@@ -269,6 +319,18 @@ mod tests {
             }
             page += "</p>";
         }
+        let enriched=page.replace("Ясно. Температура воздуха −4°","Слабый снег закончится ночью, около 2:40, Температура воздуха -8°, ощущается как −13°. Скорость ветра 3 м/с, южный. Давление 762 мм рт. ст.. Влажность 68%. Восход 09:07, Закат 16:28");
+        let extra = parse(
+            &(enriched + "<p>21:00: -8°, снег, Ощущается как -13°. Вероятность осадков 90%</p>"),
+            at,
+        )
+        .unwrap();
+        assert_eq!(extra.details.feels, Some(-13));
+        assert_eq!(extra.details.hours[0], (21, -8, Some(90)));
+        assert_eq!(extra.details.pressure, Some(762));
+        assert_eq!(extra.details.periods[2][1].feels, Some(-2));
+        assert_eq!(extra.details.periods[1][0].temp, -5);
+        assert_eq!(extra.condition, "Слабый снег");
         let f = parse(&page, at).unwrap();
         assert_eq!(
             (f.days[2].low, f.days[2].high, f.days[2].wet()),

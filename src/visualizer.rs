@@ -1,0 +1,170 @@
+use crate::config::Settings;
+use crate::draw::{ICE, LILAC, PINK};
+use tiny_skia::Pixmap;
+pub fn spectrum(width: i32, levels: &[f32], cfg: &Settings, phase: f32) -> Pixmap {
+    let mut b = Pixmap::new(width as u32, 54).unwrap();
+    if levels.is_empty() || !levels.iter().any(|v| *v > 0.001) {
+        return b;
+    }
+    // Keep a constant visual pitch independently of the FFT band count.
+    let half = (width / 12).max(1);
+    let margin = (width - half * 12) / 2;
+    let last = levels.len() - 1;
+    let band = |i: usize| {
+        (levels[i.saturating_sub(1)] + 2. * levels[i] + levels[(i + 1).min(last)]) * 0.25
+    };
+    let palette = [ICE, LILAC, PINK, LILAC, ICE].map(crate::palette::map);
+    let style = cfg.spectrum_style;
+    let height_limit = 0.46 * cfg.spectrum_height.clamp(30, 100) as f32;
+    let gain = cfg.sensitivity.clamp(50, 200) as f32 / 100.;
+    let pixels = b.data_mut();
+    let count = if style == 2 { half * 2 } else { half };
+    for i in 0..count {
+        let u = (i as f32 + 0.5) / count as f32;
+        let pos = u * last as f32;
+        let a = pos as usize;
+        let v = band(a) + (band((a + 1).min(last)) - band(a)) * pos.fract();
+        let edge = ((1. - u) * 16.).min(1.) * if style == 2 { (u * 16.).min(1.) } else { 1. };
+        let height = 1. + height_limit * (v * gain).clamp(0., 1.).powf(0.82) * edge;
+        let top = 51. - height;
+        let t = u * 4.;
+        let j = t as usize;
+        let color: [f32; 3] = std::array::from_fn(|k| {
+            palette[j][k] as f32 * (1. - t.fract()) + palette[j + 1][k] as f32 * t.fract()
+        });
+        let x = margin + (if style == 2 { i } else { half + i }) * 6 + 3;
+        let mut paint = |col: i32, y: i32, alpha: f32| {
+            if !(0..width).contains(&col) || !(0..54).contains(&y) {
+                return;
+            }
+            let a = alpha.clamp(0., 1.);
+            let rgba = [
+                (color[0] * a) as u8,
+                (color[1] * a) as u8,
+                (color[2] * a) as u8,
+                (255. * a) as u8,
+            ];
+            let off = ((y * width + col) * 4) as usize;
+            pixels[off..off + 4].copy_from_slice(&rgba);
+        };
+        if style == 1 || style == 4 {
+            let next = (((i as f32 + 1.5) / half as f32) * last as f32).min(last as f32);
+            let j = next as usize;
+            let v = band(j) + (band((j + 1).min(last)) - band(j)) * next.fract();
+            let end = 50. - height_limit * (v * gain).clamp(0., 1.).powf(0.82) * edge;
+            for dx in 0..6 {
+                let col = x + dx - 3;
+                let ridge = top + (end - top) * dx as f32 / 6.;
+                for y in (ridge as i32 - 5)..54 {
+                    let d = y as f32 - ridge;
+                    let a = if style == 1 {
+                        (1.7 - d.abs()).clamp(0., 1.) + 0.23 * (1. - d.abs() / height).max(0.)
+                    } else {
+                        let t = ((d + 5.) / (height + 7.)).clamp(0., 1.);
+                        t * t * 0.88 + 0.15 * (1. - d.abs() / 5.).max(0.)
+                    };
+                    paint(col, y, a);
+                    paint(width - 1 - col, y, a);
+                }
+            }
+            continue;
+        }
+        if style == 3 {
+            for k in 0..3 {
+                let t = (phase * 0.55 + (i * 37 % 97) as f32 / 97. + k as f32 / 3.).fract();
+                let y = 51. - height * t;
+                for dy in -2..=2 {
+                    for dx in -2..=2 {
+                        let a = (1.9 - ((dx * dx + dy * dy) as f32).sqrt()).clamp(0., 1.)
+                            * (1. - 0.68 * t);
+                        let row = y as i32 + dy;
+                        paint(x + dx, row, a);
+                        paint(width - 1 - x - dx, row, a);
+                    }
+                }
+            }
+            continue;
+        }
+        // Rasterize each pair of rounded bars directly into premultiplied RGBA.
+        for y in (top as i32 - 3)..54 {
+            let dy = (top - y as f32).max(y as f32 - 51.).max(0.);
+            let light = 1. - 0.28 * ((y as f32 - top) / height).clamp(0., 1.);
+            for dx in -2i32..=2 {
+                let d = ((dx * dx) as f32 + dy * dy).sqrt();
+                let alpha =
+                    ((2. - d).clamp(0., 1.) + 0.09 * (3. - d).clamp(0., 1.)).min(1.) * light;
+                paint(x + dx, y, alpha);
+                if style != 2 {
+                    paint(width - 1 - x - dx, y, alpha);
+                }
+            }
+        }
+    }
+    b
+}
+
+#[test]
+fn wide_spectrum() {
+    assert!(
+        spectrum(2560, &[0.; 68], &Settings::new(Default::default()), 0.)
+            .data()
+            .iter()
+            .all(|v| *v == 0)
+    );
+    let mut bands = [0.6; 68];
+    bands[0] = 0.;
+    let image = spectrum(2560, &bands, &Settings::new(Default::default()), 0.);
+    let row = &image.data()[51 * 2560 * 4..52 * 2560 * 4];
+    let count = row
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[3] > 120)
+        .count();
+    assert_eq!(count, 426 * 3);
+    for (a, b) in row
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(row.as_chunks::<4>().0.iter().rev())
+    {
+        assert_eq!(a, b);
+    }
+}
+
+#[test]
+fn styles_are_distinct_and_premultiplied() {
+    let mut cfg = Settings::new(crate::config::Rect::new(0, 0, 1920, 1080));
+    let mut preview = Pixmap::new(900, 5 * 62).unwrap();
+    preview.fill(tiny_skia::Color::from_rgba8(23, 14, 34, 255));
+    let bands: [f32; 68] = std::array::from_fn(|i| {
+        0.41 + 0.28 * (i as f32 * 0.52).cos() + 0.16 * (i as f32 * 0.18).sin()
+    });
+    let mut images = Vec::new();
+    for mode in 0..5 {
+        cfg.spectrum_style = mode;
+        let image = spectrum(900, &bands, &cfg, 0.5);
+        assert!(image
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p[..3].iter().all(|v| *v <= p[3])));
+        assert!(image.data().iter().any(|v| *v > 100));
+        assert!(!images.contains(&image));
+        preview.draw_pixmap(
+            0,
+            i32::from(mode) * 62,
+            image.as_ref(),
+            &Default::default(),
+            tiny_skia::Transform::identity(),
+            None,
+        );
+        images.push(image);
+    }
+    if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
+        preview
+            .save_png(std::path::PathBuf::from(dir).join("styles.png"))
+            .unwrap();
+    }
+}

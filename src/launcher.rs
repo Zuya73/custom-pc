@@ -119,6 +119,13 @@ fn index() -> Receiver<Update> {
             folded: "параметры".into(),
             path: PathBuf::from("ms-settings:"),
         });
+        for (name, path) in crate::search::settings() {
+            entries.push(Entry {
+                name: name.into(),
+                folded: name.to_lowercase(),
+                path: path.into(),
+            });
+        }
         entries.sort_by(|a, b| a.folded.cmp(&b.folded));
         entries.dedup_by(|a, b| a.folded == b.folded);
         let paths: Vec<_> = entries
@@ -193,6 +200,10 @@ enum Hit {
     Pins(i32),
     Page(i32),
     Quick(usize),
+    Center,
+    Power,
+    PowerAction(usize),
+    Dismiss,
 }
 pub struct Launcher {
     entries: Vec<Entry>,
@@ -208,6 +219,8 @@ pub struct Launcher {
     loading: bool,
     focus: bool,
     failed: bool,
+    recent: Vec<PathBuf>,
+    power: Option<usize>,
 }
 impl Launcher {
     pub fn new() -> Self {
@@ -225,6 +238,8 @@ impl Launcher {
             loading: true,
             focus: false,
             failed: false,
+            recent: Vec::new(),
+            power: None,
         }
     }
     pub fn show(&mut self, search: bool) {
@@ -234,6 +249,7 @@ impl Launcher {
             self.loading = true;
         }
         self.hits.clear();
+        self.power = None;
         self.query.clear();
         self.pins = 0;
         self.focus = search;
@@ -247,7 +263,16 @@ impl Launcher {
             .enumerate()
             .filter_map(|(i, e)| rank(&e.folded, &q).map(|r| (r, i)))
             .collect();
-        matches.sort_unstable();
+        matches.sort_by_key(|&(priority, idx)| {
+            let recent = if q.is_empty() {
+                self.recent
+                    .iter()
+                    .position(|p| *p == self.entries[idx].path)
+            } else {
+                None
+            };
+            (priority, recent.unwrap_or(usize::MAX), idx)
+        });
         self.results = matches.into_iter().map(|(_, i)| i).collect();
         self.selected = 0;
         self.failed = false;
@@ -290,11 +315,28 @@ impl Launcher {
         let Some(&j) = self.results.get(i) else {
             return false;
         };
-        self.failed = !open(&self.entries[j].path);
+        let path = &self.entries[j].path;
+        self.failed = !open(path);
+        if !self.failed {
+            self.recent.retain(|p| p != path);
+            self.recent.insert(0, path.clone());
+            self.recent.truncate(4);
+        }
         self.dirty = true;
         !self.failed
     }
     pub fn key(&mut self, vk: u32) -> bool {
+        if let Some(i) = self.power {
+            self.dirty = true;
+            match vk {
+                0x1b => self.power = None,
+                0x26 => self.power = Some((i + 2) % 3),
+                0x28 => self.power = Some((i + 1) % 3),
+                0x0d => return self.invoke_power(i),
+                _ => {}
+            }
+            return false;
+        }
         let last = self.results.len().saturating_sub(1);
         self.failed = false;
         match vk {
@@ -318,22 +360,56 @@ impl Launcher {
         false
     }
     pub fn character(&mut self, ch: char) {
-        if !ch.is_control() && self.query.chars().count() < 96 {
+        if self.power.is_none() && !ch.is_control() && self.query.chars().count() < 96 {
             self.focus = true;
             self.query.push(ch);
             self.filter();
         }
     }
-    pub fn click(&mut self, x: i32, y: i32, apps: &[App]) -> bool {
-        self.dirty = true;
-        let hit = self
-            .hits
+    fn hit(&self, x: i32, y: i32) -> Option<Hit> {
+        self.hits
             .iter()
             .rev()
             .find(|(_, r)| within(*r, (x, y)))
-            .map(|(h, _)| *h);
+            .map(|(h, _)| *h)
+    }
+    pub fn entry(&self, x: i32, y: i32) -> Option<&Path> {
+        if let Some(Hit::Item(i)) = self.hit(x, y) {
+            return Some(&self.entries[*self.results.get(i)?].path);
+        }
+        None
+    }
+    pub fn pin(&self, x: i32, y: i32) -> Option<usize> {
+        if let Some(Hit::Pin(i)) = self.hit(x, y) {
+            Some(i)
+        } else {
+            None
+        }
+    }
+    fn invoke_power(&mut self, i: usize) -> bool {
+        let valid = self.power.take().is_some() && i < 3;
+        #[cfg(not(test))]
+        if valid {
+            crate::ui::power_action(28 + i);
+        }
+        valid
+    }
+    pub fn click(&mut self, x: i32, y: i32, apps: &[App]) -> bool {
+        self.dirty = true;
+        let hit = self.hit(x, y);
         self.failed = false;
         match hit {
+            Some(Hit::Dismiss) => self.power = None,
+            Some(Hit::Power) => self.power = Some(0),
+            Some(Hit::PowerAction(i)) => return self.invoke_power(i),
+            Some(Hit::Center) => {
+                crate::ui::open_center();
+                return true;
+            }
+            Some(Hit::Quick(0)) if !self.query.trim().is_empty() => {
+                crate::search::files(&self.query);
+                return true;
+            }
             Some(Hit::Search) => self.focus = true,
             Some(Hit::Close) => return true,
             Some(Hit::Clear) => {
@@ -407,7 +483,14 @@ impl Launcher {
         );
         stroke(&mut b, &[(53., 51.), (58., 56.)], PINK);
         if self.query.is_empty() {
-            label(&mut b, fonts, "Поиск приложений", (73, 47, 520), 16., MUTED);
+            label(
+                &mut b,
+                fonts,
+                "Поиск приложений, файлов и настроек",
+                (73, 47, 520),
+                16.,
+                MUTED,
+            );
             let ink = if hit(Hit::Close, [626, 27, 45, 41]) {
                 PINK
             } else {
@@ -434,7 +517,8 @@ impl Launcher {
             stroke(&mut b, &[(645., 52.), (655., 42.)], c);
         }
         let top = if self.query.is_empty() && !apps.is_empty() {
-            label(&mut b, fonts, "На панели", (32, 106, 420), 16., WHITE);
+            label(&mut b, fonts, "На панели", (32, 106, 140), 16., WHITE);
+
             self.pins = self.pins.min(apps.len().saturating_sub(1) / 6);
             let pages = apps.len().div_ceil(6);
             if pages > 1 {
@@ -460,10 +544,43 @@ impl Launcher {
             }
             268
         } else if self.query.is_empty() {
-            150
+            157
         } else {
             124
         };
+        if self.query.is_empty() {
+            let name = std::env::var("USERNAME").unwrap_or_default();
+            let x = if apps.is_empty() { 49 } else { 163 };
+            let avatar = PathBuilder::from_circle(x as f32, 105., 16.).unwrap();
+            fill(
+                &mut b,
+                &avatar,
+                &gradient(x as f32 - 15., 90., 30., 30., &[ICE, LILAC, PINK]),
+                T,
+            );
+            text(
+                &mut b,
+                &fonts.semibold,
+                &initials(&name),
+                (x as f32, 105.),
+                13.,
+                0.,
+                [30, 12, 43, 255],
+            );
+            label(&mut b, fonts, &name, (x + 25, 105, 159), 14., PALE);
+            let rect = [361, 87, 159, 36];
+            let hot = hit(Hit::Center, rect);
+            tile(&mut b, rect, hot, false);
+            text(
+                &mut b,
+                &fonts.semibold,
+                "Настройки Neon",
+                (440., 105.),
+                14.,
+                0.,
+                if hot { WHITE } else { LILAC },
+            );
+        }
         let page = self.selected / n;
         let pages = self.results.len().div_ceil(n);
         let heading = if self.failed {
@@ -509,8 +626,22 @@ impl Launcher {
             let rect = [x, y, 318, 48];
             let hot = hit(Hit::Item(k), rect);
             let selected = k == self.selected;
-            if hot || selected {
+            let recent = self.query.is_empty() && self.recent.contains(&item.path);
+            if hot || selected || recent {
                 tile(&mut b, rect, hot, selected)
+            }
+            if recent {
+                let cx = (x + 237) as f32;
+                let cy = (y + 24) as f32;
+                line(
+                    &mut b,
+                    &PathBuilder::from_circle(cx, cy, 6.).unwrap(),
+                    &solid(ICE),
+                    1.3,
+                    T,
+                );
+                stroke(&mut b, &[(cx, cy - 3.), (cx, cy), (cx + 2., cy + 1.)], ICE);
+                label(&mut b, fonts, "Недавно", (x + 248, y + 24, 65), 12., ICE);
             }
             icon(
                 &mut b,
@@ -524,22 +655,27 @@ impl Launcher {
                 &mut b,
                 fonts,
                 &item.name,
-                (x + 56, y + 24, 250),
+                (x + 56, y + 24, if recent { 165 } else { 250 }),
                 15.,
                 if hot || selected { WHITE } else { PALE },
             );
         }
         fill(&mut b, &round(28., 610., 648., 1., 0.5), &edge(648., 1.), T);
         for (i, &name) in QUICK.iter().enumerate() {
-            let x = 30 + i as i32 * 163;
-            let rect = [x, 624, 155, 44];
+            let name = if i == 0 && !self.query.trim().is_empty() {
+                "Поиск файлов"
+            } else {
+                name
+            };
+            let x = 30 + i as i32 * 149;
+            let rect = [x, 624, 142, 44];
             let hot = hit(Hit::Quick(i), rect);
             tile(&mut b, rect, hot, false);
             text(
                 &mut b,
                 &fonts.semibold,
                 name,
-                ((x + 77) as f32, 646.),
+                ((x + 71) as f32, 646.),
                 14.,
                 0.,
                 if hot {
@@ -549,8 +685,98 @@ impl Launcher {
                 },
             );
         }
+        let r = [628, 624, 46, 44];
+        let hot = hit(Hit::Power, r);
+        tile(&mut b, r, hot || self.power.is_some(), false);
+        power_icon(&mut b, 651., 646., if hot { WHITE } else { PINK });
+        if let Some(active) = self.power {
+            hit(Hit::Dismiss, [0, 0, W, H]);
+            fill(&mut b, &body, &solid([9, 5, 21, 130]), T);
+            let pop = round(420., 451., 254., 163., 16.);
+            fill(
+                &mut b,
+                &pop,
+                &gradient(
+                    420.,
+                    451.,
+                    254.,
+                    163.,
+                    &[[55, 34, 78, 255], [23, 14, 39, 255]],
+                ),
+                T,
+            );
+            line(&mut b, &pop, &edge(W as f32, H as f32), 1.3, T);
+            for (i, name) in ["Заблокировать", "Перезагрузить", "Завершить работу"]
+                .iter()
+                .enumerate()
+            {
+                let y = 461 + i as i32 * 48;
+                let r = [430, y, 234, 44];
+                let over = hit(Hit::PowerAction(i), r);
+                if over || i == active {
+                    tile(&mut b, r, over, i == active)
+                }
+                let cy = (y + 22) as f32;
+                match i {
+                    0 => {
+                        line(
+                            &mut b,
+                            &round(453., cy - 9., 10., 14., 5.),
+                            &solid(ICE),
+                            1.8,
+                            T,
+                        );
+                        fill(&mut b, &round(450., cy - 2., 16., 11., 3.), &solid(ICE), T);
+                    }
+                    1 => {
+                        line(
+                            &mut b,
+                            &PathBuilder::from_circle(458., cy, 8.).unwrap(),
+                            &solid(LILAC),
+                            1.8,
+                            T,
+                        );
+                        stroke(
+                            &mut b,
+                            &[(460., cy - 5.), (466., cy - 4.), (466., cy - 10.)],
+                            LILAC,
+                        )
+                    }
+                    _ => power_icon(&mut b, 458., cy, PINK),
+                }
+                label(
+                    &mut b,
+                    fonts,
+                    name,
+                    (483, y + 22, 173),
+                    15.,
+                    if over { WHITE } else { PALE },
+                );
+            }
+        }
         b
     }
+}
+fn initials(name: &str) -> String {
+    let chars = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter_map(|s| s.chars().next())
+        .flat_map(char::to_uppercase)
+        .take(2)
+        .collect::<String>();
+    if chars.is_empty() {
+        "N".into()
+    } else {
+        chars
+    }
+}
+fn power_icon(b: &mut Pixmap, x: f32, y: f32, c: Ink) {
+    let mut path = PathBuilder::new();
+    path.move_to(x - 5., y - 7.);
+    path.cubic_to(x - 13., y - 2., x - 8., y + 10., x, y + 10.);
+    path.cubic_to(x + 8., y + 10., x + 13., y - 2., x + 5., y - 7.);
+    line(b, &path.finish().unwrap(), &solid(c), 2., T);
+    stroke(b, &[(x, y - 10.), (x, y + 1.)], c)
 }
 fn within([x, y, w, h]: [i32; 4], (a, b): (i32, i32)) -> bool {
     a >= x && a < x + w && b >= y && b < y + h
@@ -575,7 +801,14 @@ fn short(f: &Fonts, s: &str, max: f32, size: f32) -> String {
     out.push('…');
     out
 }
-fn label(b: &mut Pixmap, f: &Fonts, s: &str, (x, y, max): (i32, i32, i32), size: f32, c: Ink) {
+pub(crate) fn label(
+    b: &mut Pixmap,
+    f: &Fonts,
+    s: &str,
+    (x, y, max): (i32, i32, i32),
+    size: f32,
+    c: Ink,
+) {
     let display = s.replace(|ch: char| f.semibold.lookup_glyph_index(ch) == 0, " ");
     let s = short(f, &display, max as f32, size);
     text(
@@ -676,6 +909,43 @@ fn pager(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn avatar_initials() {
+        assert_eq!(initials("неон.токио"), "НТ");
+        assert_eq!(initials("Alex"), "A");
+        assert_eq!(initials("..."), "N");
+    }
+    #[test]
+    #[ignore = "requires local Windows fonts"]
+    fn preview_power() {
+        let f = Fonts::load().unwrap();
+        let mut menu = Launcher::new();
+        menu.show(false);
+        menu.entries.push(Entry {
+            name: "Neon Tokyo".into(),
+            folded: "neon tokyo".into(),
+            path: "neon.lnk".into(),
+        });
+        menu.recent.push("neon.lnk".into());
+        menu.filter();
+        let recent = menu.draw(&f, &[], None);
+        assert!(!menu.click(650, 646, &[]));
+        let popup = menu.draw(&f, &[], None);
+        for i in 0..3 {
+            assert!(menu.hit(490, 483 + 48 * i) == Some(Hit::PowerAction(i as usize)));
+        }
+        assert!(menu.entry(75, 168).is_none());
+        assert!(!menu.key(27));
+        assert!(menu.power.is_none());
+        if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
+            recent
+                .save_png(PathBuf::from(&dir).join("recent.png"))
+                .unwrap();
+            popup
+                .save_png(PathBuf::from(&dir).join("power.png"))
+                .unwrap();
+        }
+    }
     #[test]
     fn search_order() {
         assert_eq!(rank("telegram", "telegram"), Some(0));

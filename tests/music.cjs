@@ -56,3 +56,37 @@ a.onMessage.fire({key:'A',mask:15,title:'A',playing:true});
 assert.equal(native.messages.at(-1).key,'A');
 a.onDisconnect.fire();b.onDisconnect.fire();
 assert(native.closed);
+
+// Exercise optional controls and seek without modifying a real account.
+class Range{
+ constructor(){this.min='0';this.max='180';this.value='45';this.events=[];}
+ set value(v){this.position=Number(v)}
+ get value(){return this.position}
+ dispatchEvent(e){this.events.push(e.type);}
+}
+const range=new Range();
+buttons.push(...['Перемешать','Повтор трека'].map(title=>({
+  title,getAttribute(){return null},querySelector(){},getClientRects(){return [1]},click(){clicked.push(title)}
+})));
+root.querySelector=s=>s.includes('range')?range:s.includes('Cover')?{complete:true,naturalWidth:14,src:'local'}:null;
+const pixels=new Uint8ClampedArray(14*14*4).fill(100);
+vm.runInNewContext(fs.readFileSync('music-extension/player.js','utf8'),{
+  chrome:{runtime:{connect:()=>port}},document:{querySelector:()=>root,createElement:()=>({
+    getContext:()=>({drawImage(){},getImageData(){return {data:pixels}}})
+  })},navigator:{mediaSession:{metadata:{title:'test',artist:'artist'}}},
+  Event:class{constructor(type){this.type=type}},HTMLInputElement:Range
+});
+onMessage({action:'status'});
+assert.equal(last.progress,250);
+assert.equal(last.mask,123);
+assert.equal(last.art.length,1176);
+assert.equal(last.accent.join(','),'100,100,100');
+for(const action of ['shuffle','repeat'])onMessage({action,key:last.key});
+assert.deepEqual(clicked.slice(-2),['Перемешать','Повтор трека']);
+onMessage({action:'seek',key:'other',fraction:750});
+onMessage({action:'seek',key:last.key,fraction:1100});
+assert.equal(range.value,45);
+onMessage({action:'seek',key:last.key,fraction:750});
+assert.equal(range.value,135);
+assert.deepEqual(range.events,['input','change']);
+assert.equal(last.progress,750);

@@ -13,7 +13,8 @@ pub(crate) const ICE: Ink = [149, 173, 255, 255];
 pub(crate) const LILAC: Ink = [179, 142, 255, 255];
 pub(crate) const PINK: Ink = [255, 87, 187, 255];
 pub(crate) const PALE: Ink = [231, 212, 255, 255];
-pub(crate) fn color([r, g, b, a]: Ink) -> Color {
+pub(crate) fn color(c: Ink) -> Color {
+    let [r, g, b, a] = crate::palette::map(c);
     Color::from_rgba8(r, g, b, a)
 }
 pub(crate) fn solid(c: Ink) -> Paint<'static> {
@@ -170,6 +171,11 @@ impl Fonts {
             };
             text(b, font, txt, (x * s, y * s), size * s, spacing * s, c);
         };
+        let page = card_page(i);
+        if page > 0 {
+            self.extra_card(&mut b, i, page, stats, data);
+            return b;
+        }
         match i {
             0 => {
                 let now = local();
@@ -232,7 +238,16 @@ impl Fonts {
                             15.
                         };
                         label(&mut b, detail, 174., y - 6., size, PALE);
-                        label(&mut b, &temp, 279., y - 6., 16., ink);
+                        let hot = [stats.cpu_c, stats.gpu_c, stats.ram_c][j]
+                            .is_some_and(|v| v >= [90, 85, 65][j]);
+                        label(
+                            &mut b,
+                            &temp,
+                            279.,
+                            y - 6.,
+                            16.,
+                            if hot { [255, 124, 96, 255] } else { ink },
+                        );
                     } else {
                         label(&mut b, detail, 210., y - 6., 16., PALE);
                     }
@@ -247,14 +262,16 @@ impl Fonts {
             _ => {
                 if let Some(f) = data {
                     let c = f.condition.to_lowercase();
+                    let phase = WEATHER_FRAME.get() as f32 * std::f32::consts::TAU / 16.;
+                    let shift = phase.sin() * 2.;
                     let clear = c.contains("ясно") || c.contains("малообл");
                     if clear {
                         circle(&mut b, 43., 33., 12., PALE, t);
                         if f.night {
-                            circle(&mut b, 48., 28., 10., [40, 22, 57, 255], t);
+                            circle(&mut b, 48. + shift, 28., 10., [40, 22, 57, 255], t);
                         } else {
                             for i in 0..8 {
-                                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                                let a = i as f32 * std::f32::consts::FRAC_PI_4 + phase / 8.;
                                 circle(
                                     &mut b,
                                     43. + 16. * a.cos(),
@@ -272,10 +289,28 @@ impl Fonts {
                         cloud.cubic_to(36., 15., 49., 18., 53., 29.);
                         cloud.cubic_to(64., 29., 64., 42., 54., 42.);
                         cloud.close();
-                        line(&mut b, &cloud.finish().unwrap(), &solid(LILAC), 2.4, t);
+                        line(
+                            &mut b,
+                            &cloud.finish().unwrap(),
+                            &solid(LILAC),
+                            2.4,
+                            t.pre_translate(shift, 0.),
+                        );
                         if c.contains("дожд") || c.contains("снег") {
-                            for x in [35., 43., 51.] {
-                                circle(&mut b, x, 48., 1.65, ICE, t)
+                            for (i, x) in [35., 43., 51.].into_iter().enumerate() {
+                                let p =
+                                    (phase * 0.5 / std::f32::consts::PI + i as f32 / 3.).fract();
+                                let y = 45. + 9. * p;
+                                let intensity = (std::f32::consts::PI * p).sin();
+                                let ink = [ICE[0], ICE[1], ICE[2], (100. + intensity * 155.) as u8];
+                                if c.contains("дожд") {
+                                    let mut drop = PathBuilder::new();
+                                    drop.move_to(x + 1., y - 1.5);
+                                    drop.line_to(x - 1., y + 1.5);
+                                    line(&mut b, &drop.finish().unwrap(), &solid(ink), 1.6, t);
+                                } else {
+                                    circle(&mut b, x + shift, y, 1. + intensity, ink, t);
+                                }
                             }
                         }
                     }
@@ -370,6 +405,9 @@ fn temp(n: i32) -> String {
 }
 
 pub(crate) fn meters(b: &mut Pixmap, values: [f32; 3]) {
+    if card_page(1) != 0 {
+        return;
+    }
     let t = Transform::from_scale(b.width() as f32 / 412., b.height() as f32 / 154.);
     for (j, v) in values.into_iter().enumerate() {
         if v <= 0. {
@@ -466,83 +504,6 @@ pub fn frame(w: i32, h: i32, boxes: &[BoxPx], radius: f32) -> Pixmap {
     }
     b
 }
-pub fn spectrum(width: i32, levels: &[f32]) -> Pixmap {
-    let mut b = Pixmap::new(width as u32, 54).unwrap();
-    if levels.is_empty() || !levels.iter().any(|v| *v > 0.001) {
-        return b;
-    }
-    // Keep a constant visual pitch independently of the FFT band count.
-    let half = (width / 12).max(1);
-    let margin = (width - half * 12) / 2;
-    let last = levels.len() - 1;
-    let band = |i: usize| {
-        (levels[i.saturating_sub(1)] + 2. * levels[i] + levels[(i + 1).min(last)]) * 0.25
-    };
-    let palette = [ICE, LILAC, PINK, LILAC, ICE];
-    let pixels = b.data_mut();
-    for i in 0..half {
-        let u = (i as f32 + 0.5) / half as f32;
-        let pos = u * last as f32;
-        let a = pos as usize;
-        let v = band(a) + (band((a + 1).min(last)) - band(a)) * pos.fract();
-        let edge = ((1. - u) * 16.).min(1.);
-        let height = 1. + 33. * v.clamp(0., 1.).powf(0.82) * edge;
-        let top = 51. - height;
-        let t = u * 4.;
-        let j = t as usize;
-        let color: [f32; 3] = std::array::from_fn(|k| {
-            palette[j][k] as f32 * (1. - t.fract()) + palette[j + 1][k] as f32 * t.fract()
-        });
-        // Rasterize each pair of rounded bars directly into premultiplied RGBA.
-        for y in (top as i32 - 3)..54 {
-            let dy = (top - y as f32).max(y as f32 - 51.).max(0.);
-            let light = 1. - 0.28 * ((y as f32 - top) / height).clamp(0., 1.);
-            for dx in -2i32..=2 {
-                let d = ((dx * dx) as f32 + dy * dy).sqrt();
-                let alpha =
-                    ((2. - d).clamp(0., 1.) + 0.09 * (3. - d).clamp(0., 1.)).min(1.) * light;
-                let rgba = [
-                    (color[0] * alpha) as u8,
-                    (color[1] * alpha) as u8,
-                    (color[2] * alpha) as u8,
-                    (255. * alpha) as u8,
-                ];
-                let x = margin + (half + i) * 6 + 3 + dx;
-                for col in [x, width - 1 - x] {
-                    if (0..width).contains(&col) {
-                        let off = ((y * width + col) * 4) as usize;
-                        pixels[off..off + 4].copy_from_slice(&rgba);
-                    }
-                }
-            }
-        }
-    }
-    b
-}
-
-#[test]
-fn wide_spectrum() {
-    assert!(spectrum(2560, &[0.; 68]).data().iter().all(|v| *v == 0));
-    let mut bands = [0.6; 68];
-    bands[0] = 0.;
-    let image = spectrum(2560, &bands);
-    let row = &image.data()[51 * 2560 * 4..52 * 2560 * 4];
-    let count = row
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .filter(|px| px[3] > 120)
-        .count();
-    assert_eq!(count, 426 * 3);
-    for (a, b) in row
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(row.as_chunks::<4>().0.iter().rev())
-    {
-        assert_eq!(a, b);
-    }
-}
 impl Fonts {
     pub fn player(&self, r: BoxPx, m: &crate::music::Track) -> Pixmap {
         let mut b = Pixmap::new(r.w as u32, r.h as u32).unwrap();
@@ -557,21 +518,31 @@ impl Fonts {
             t,
         );
         line(&mut b, &bg, &edge(412., 154.), 1.5, t);
+        if let Some(colors) = cover_colors(&m.art) {
+            fill(&mut b, &bg, &gradient(5., 5., 402., 100., &colors), t);
+            line(&mut b, &bg, &edge(412., 154.), 1.5, t);
+        }
         let mut label = |txt: &str, y: f32, size: f32, c: Ink| {
+            let mut pages = Vec::new();
             let mut v = String::new();
             let mut width = 0.;
             for ch in txt.chars().filter(|ch| !ch.is_control()) {
-                width += self.semibold.metrics(ch, size * s).advance_width;
-                if width > 332. * s {
+                let advance = self.semibold.metrics(ch, size * s).advance_width;
+                if width + advance > 316. * s {
                     v.push('…');
-                    break;
+                    pages.push(v);
+                    v = String::from("…");
+                    width = size * s;
                 }
                 v.push(ch);
+                width += advance;
             }
+            pages.push(v);
+            let v = &pages[m.page % pages.len()];
             text(
                 &mut b,
                 &self.semibold,
-                &v,
+                v,
                 (206. * s, y * s),
                 size * s,
                 0.,
@@ -601,12 +572,33 @@ impl Fonts {
             15.,
             PALE,
         );
-        for (i, x) in [105., 172., 239., 306.].into_iter().enumerate() {
-            let y = 112.;
+        if let Some(p) = m.progress.filter(|_| m.mask & 64 != 0) {
+            let width = 340. * f32::from(p.min(1000)) / 1000.;
+            fill(
+                &mut b,
+                &round(36., 84., 340., 3., 1.5),
+                &solid([196, 168, 240, 75]),
+                t,
+            );
+            if width > 0. {
+                fill(
+                    &mut b,
+                    &round(36., 84., width.max(3.), 3., 1.5),
+                    &gradient(36., 0., 340., 0., &[ICE, LILAC, PINK]),
+                    t,
+                );
+            }
+            circle(&mut b, 36. + width, 85.5, 3.2, WHITE, t);
+        }
+        for (i, x) in [105., 172., 239., 306., 44., 368.].into_iter().enumerate() {
+            let y = 117.;
             let enabled = m.mask & (1 << i) != 0;
+            if !enabled && i >= 4 {
+                continue;
+            }
             let c = if !enabled {
                 [121, 103, 145, 255]
-            } else if i == 3 {
+            } else if i == 3 || (i == 4 && m.shuffle) || (i == 5 && m.repeat) {
                 PINK
             } else {
                 WHITE
@@ -623,7 +615,24 @@ impl Fonts {
                 circle(&mut b, x, y, 20., [104, 81, 134, 75], t);
             }
             let mut p = PathBuilder::new();
-            if i == 3 {
+            if i >= 4 {
+                for sign in [-1., 1.] {
+                    let start = if i == 4 { -1. } else { -sign };
+                    let end = if i == 4 { 1. } else { sign };
+                    let h = y + sign * 6.;
+                    p.move_to(x + start * 9., if i == 4 { y - sign * 6. } else { y });
+                    if i == 4 {
+                        p.cubic_to(x, y - sign * 6., x, h, x + 7., h);
+                    } else {
+                        p.quad_to(x + start * 9., h, x + start * 4., h);
+                    }
+                    p.line_to(x + end * 9., h);
+                    p.move_to(x + end * 6., h - 3.);
+                    p.line_to(x + end * 9., h);
+                    p.line_to(x + end * 6., h + 3.);
+                }
+                line(&mut b, &p.finish().unwrap(), &solid(c), 1.8, t);
+            } else if i == 3 {
                 p.move_to(x, y + 9.);
                 p.cubic_to(x - 19., y - 3., x - 6., y - 15., x, y - 6.);
                 p.cubic_to(x + 6., y - 15., x + 19., y - 3., x, y + 9.);
@@ -658,4 +667,450 @@ impl Fonts {
         }
         b
     }
+}
+
+thread_local! {
+    static CARD_PAGES: std::cell::Cell<[usize;3]>=const{std::cell::Cell::new([0;3])};
+}
+fn card_page(i: usize) -> usize {
+    CARD_PAGES.get().get(i).copied().unwrap_or_default()
+}
+pub(crate) mod events;
+pub(crate) fn clock_click(x: i32, y: i32) {
+    if card_page(0) == 2 && (208..=390).contains(&x) && (107..=142).contains(&y) {
+        events::toggle_timer();
+    } else {
+        cycle_card(0);
+    }
+}
+pub(crate) fn cycle_card(i: usize) {
+    let mut pages = CARD_PAGES.get();
+    if let Some(page) = pages.get_mut(i) {
+        *page = (*page + 1) % [3, 4, 2][i];
+        CARD_PAGES.set(pages)
+    }
+}
+impl Fonts {
+    fn extra_card(
+        &self,
+        b: &mut Pixmap,
+        i: usize,
+        page: usize,
+        stats: crate::metrics::Snapshot,
+        weather: Option<&Forecast>,
+    ) {
+        let s = b.width() as f32 / 412.;
+        let t = Transform::from_scale(s, b.height() as f32 / 154.);
+        let label = |b: &mut Pixmap, txt: &str, x: f32, y: f32, size: f32, c: Ink| {
+            text(b, &self.semibold, txt, (x * s, y * s), size * s, 0., c)
+        };
+        let unit =
+            |v: Option<i32>, u: &str| v.map_or_else(|| "—".to_string(), |n| format!("{n}{u}"));
+        let multi = |values: &[Option<i32>], suffix: &str| {
+            let v = values
+                .iter()
+                .map(|n| unit(*n, ""))
+                .collect::<Vec<_>>()
+                .join("   ");
+            format!("{v} {suffix}")
+        };
+        let row = |b: &mut Pixmap, n: usize, title: &str, detail: &str| {
+            let y = 31. + 30. * n as f32;
+            label(b, title, 84., y, 14., [ICE, LILAC, PALE, PINK][n]);
+            label(b, detail, 266., y, 15., WHITE);
+        };
+        match (i, page) {
+            (0, 2) => events::draw(self, b, t),
+            (0, _) => {
+                let d = local();
+                let offset = d.with_day(1).unwrap().weekday().num_days_from_monday();
+                label(
+                    b,
+                    &[
+                        "Январь",
+                        "Февраль",
+                        "Март",
+                        "Апрель",
+                        "Май",
+                        "Июнь",
+                        "Июль",
+                        "Август",
+                        "Сентябрь",
+                        "Октябрь",
+                        "Ноябрь",
+                        "Декабрь",
+                    ][d.month0() as usize]
+                        .to_uppercase(),
+                    80.,
+                    46.,
+                    18.,
+                    LILAC,
+                );
+                label(b, &d.year().to_string(), 80., 78., 28., WHITE);
+                label(b, &d.format("%H:%M").to_string(), 80., 111., 17., PINK);
+                for (n, name) in DAYS.iter().enumerate() {
+                    label(
+                        b,
+                        name,
+                        165. + n as f32 * 36.,
+                        23.,
+                        12.,
+                        if n > 4 { PINK } else { ICE },
+                    );
+                }
+                for day in 1..=31 {
+                    let Some(date) = d.with_day(day) else { break };
+                    let n = offset + day - 1;
+                    let x = 165. + (n % 7) as f32 * 36.;
+                    let y = 42. + (n / 7) as f32 * 18.;
+                    if events::has_date(date.date()) {
+                        circle(b, x + 14., y - 6., 2., PINK, t);
+                    }
+                    if day == d.day() {
+                        fill(
+                            b,
+                            &round(x - 14., y - 8., 28., 17., 8.),
+                            &solid([162, 58, 139, 255]),
+                            t,
+                        );
+                    }
+                    label(
+                        b,
+                        &day.to_string(),
+                        x,
+                        y,
+                        13.,
+                        if day != d.day() && n % 7 > 4 {
+                            LILAC
+                        } else {
+                            WHITE
+                        },
+                    );
+                }
+            }
+            (1, 1) => {
+                for j in 0..3 {
+                    let y = 35. + 42. * j as f32;
+                    let ink = [ICE, LILAC, PINK][j];
+                    label(b, ["CPU", "GPU", "RAM"][j], 52., y, 17., ink);
+                    label(
+                        b,
+                        &unit(stats.usage[j].map(|v| v as i32), "%"),
+                        357.,
+                        y,
+                        18.,
+                        WHITE,
+                    );
+                    fill(
+                        b,
+                        &round(92., y - 16., 220., 32., 8.),
+                        &solid([100, 75, 129, 55]),
+                        t,
+                    );
+                    for (n, value) in stats.history.iter().enumerate() {
+                        if let Some(v) = value[j] {
+                            let h = 2. + v as f32 * 0.22;
+                            fill(
+                                b,
+                                &round(98. + n as f32 * 7., y + 12. - h, 4., h, 2.),
+                                &solid(ink),
+                                t,
+                            );
+                        }
+                    }
+                }
+            }
+            (1, 2) => {
+                row(
+                    b,
+                    0,
+                    "CPU  /  GPU",
+                    &multi(&stats.power.map(|v| v.map(|n| n as i32)), "Вт"),
+                );
+                row(
+                    b,
+                    1,
+                    "Плата  /  RAM",
+                    &multi(&[stats.board, stats.dimms[0], stats.dimms[1]], "°C"),
+                );
+                row(b, 2, "Диски", &multi(&stats.drives, "°C"));
+                row(
+                    b,
+                    3,
+                    "Вентиляторы",
+                    &multi(&stats.fans.map(|v| v.map(|n| n as i32)), "об/м"),
+                );
+            }
+            (1, 3) => {
+                label(b, "Свободно", 72., 27., 16., PALE);
+                label(
+                    b,
+                    &format!(
+                        "Работает  {} ч {:02} мин",
+                        stats.uptime / 60,
+                        stats.uptime % 60
+                    ),
+                    292.,
+                    27.,
+                    15.,
+                    LILAC,
+                );
+                for (n, volume) in stats.volumes.iter().enumerate() {
+                    let x = 113. + (n % 2) as f32 * 186.;
+                    let y = 60. + (n / 2) as f32 * 28.;
+                    if let Some((letter, free, total)) = volume {
+                        label(
+                            b,
+                            &format!("{letter}   {free} / {total} ГБ"),
+                            x,
+                            y,
+                            16.,
+                            if *free < *total / 10 { PINK } else { WHITE },
+                        );
+                    }
+                }
+                let transfer = stats.network.map_or_else(
+                    || "Сеть  —".to_string(),
+                    |(a, b)| format!("Приём  {a:.1}     Отдача  {b:.1}   КБ/с").replace('.', ","),
+                );
+                label(b, &transfer, 206., 124., 15., ICE);
+            }
+            _ => {
+                let Some(f) = weather else {
+                    label(b, "Нет данных о погоде", 206., 76., 16., PALE);
+                    return;
+                };
+                let d = &f.details;
+                if let Some(day) = page
+                    .checked_sub(2)
+                    .filter(|n| *n < 3 && d.periods[*n].len() == 4)
+                {
+                    let date = f.at + Duration::days(day as i64);
+                    let weekday = DAYS[date.weekday().num_days_from_monday() as usize];
+                    label(
+                        b,
+                        &format!("{weekday}   {}", date.format("%d.%m")),
+                        68.,
+                        27.,
+                        16.,
+                        WHITE,
+                    );
+                    label(b, "Ощущается", 197., 27., 14., LILAC);
+                    label(b, "Ульяновск", 326., 27., 14., PINK);
+                    for (n, item) in d.periods[day].iter().enumerate() {
+                        let y = 53. + n as f32 * 25.;
+                        label(b, ["Утро", "День", "Вечер", "Ночь"][n], 55., y, 14., PALE);
+                        label(b, &temp(item.temp), 119., y, 16., WHITE);
+                        label(b, &unit(item.feels, "°"), 197., y, 15., ICE);
+                        let desc = if item.condition.chars().count() > 17 {
+                            format!("{}…", item.condition.chars().take(16).collect::<String>())
+                        } else {
+                            item.condition.clone()
+                        };
+                        label(
+                            b,
+                            &desc,
+                            319.,
+                            y,
+                            if desc.chars().count() > 13 { 12. } else { 14. },
+                            PALE,
+                        );
+                    }
+                    return;
+                }
+                label(
+                    b,
+                    &format!("Ощущается  {}", unit(d.feels, "°")),
+                    96.,
+                    26.,
+                    16.,
+                    WHITE,
+                );
+                label(
+                    b,
+                    &d.daylight.as_ref().map_or_else(
+                        || "Ульяновск".into(),
+                        |(rise, set)| format!("День   {rise} – {set}"),
+                    ),
+                    298.,
+                    26.,
+                    15.,
+                    LILAC,
+                );
+                label(
+                    b,
+                    &format!(
+                        "Ветер {} м/с     Влажность {}     {} мм",
+                        d.wind.as_deref().unwrap_or("—"),
+                        unit(d.humidity, "%"),
+                        unit(d.pressure, "")
+                    ),
+                    206.,
+                    51.,
+                    14.,
+                    PALE,
+                );
+                if d.hours.is_empty() {
+                    label(
+                        b,
+                        "При следующем обновлении прогноза",
+                        206.,
+                        99.,
+                        15.,
+                        LILAC,
+                    );
+                }
+                for (n, (h, v, rain)) in d.hours.iter().take(6).enumerate() {
+                    let x = 51. + n as f32 * 62.;
+                    label(b, &format!("{h:02}:00"), x, 79., 13., LILAC);
+                    label(b, &temp(*v), x, 103., 18., WHITE);
+                    label(b, &unit(rain.map(i32::from), "%"), x, 127., 13., ICE);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn card_pages_wrap() {
+    for (i, count) in [3, 4, 2].into_iter().enumerate() {
+        for n in 0..count {
+            assert_eq!(card_page(i), n);
+            cycle_card(i);
+        }
+        assert_eq!(card_page(i), 0);
+    }
+}
+
+// Downsample the 14×14 artwork into seven softly blended vertical bands.
+fn cover_colors(art: &str) -> Option<[Ink; 7]> {
+    if art.len() != 14 * 14 * 6 || !art.is_ascii() {
+        return None;
+    }
+    let mut totals = [[0u32; 3]; 7];
+    for i in 0..196 {
+        for (k, channel) in totals[(i % 14) / 2].iter_mut().enumerate() {
+            let p = i * 6 + k * 2;
+            *channel += u32::from(u8::from_str_radix(&art[p..p + 2], 16).ok()?);
+        }
+    }
+    Some(totals.map(|c| [(c[0] / 28) as u8, (c[1] / 28) as u8, (c[2] / 28) as u8, 74]))
+}
+#[test]
+fn artwork_gradient() {
+    assert_eq!(
+        cover_colors(&"ff00aa".repeat(196)).unwrap()[3],
+        [255, 0, 170, 74]
+    );
+    assert!(cover_colors(&"🙃".repeat(294)).is_none());
+}
+
+#[test]
+#[ignore = "uses Windows fonts and a live Yandex forecast"]
+fn live_widget_pages() {
+    if std::env::var_os("NEON_WIDGET_CHECK").is_none() {
+        return;
+    }
+    let fonts = Fonts::load().unwrap();
+    let mut stats = crate::metrics::Metrics::new().sample();
+    stats.history[29] = stats.usage.map(|n| n.map(|v| v as u8));
+    let forecast = Forecast::fetch().unwrap();
+    assert!(forecast.details.feels.is_some());
+    assert_eq!(forecast.details.hours.len(), 6);
+    for (j, x) in [84, 206, 328].into_iter().enumerate() {
+        weather_click(x, 95, Some(&forecast));
+        assert_eq!(card_page(2), j + 2);
+        let _card = fonts.card(2, BoxPx::new(0, 0, 412, 154), stats, Some(&forecast), false);
+        weather_click(x, 95, Some(&forecast));
+        assert_eq!(card_page(2), 0);
+    }
+    let r = BoxPx::new(0, 0, 412, 154);
+    let mut image = Pixmap::new(824, 462).unwrap();
+    for (n, i) in [0, 1, 1, 1, 2].into_iter().enumerate() {
+        cycle_card(i);
+        let card = fonts.card(i, r, stats, Some(&forecast), false);
+        image.draw_pixmap(
+            (n % 2) as i32 * 412,
+            (n / 2) as i32 * 154,
+            card.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+    }
+    let track = crate::music::Track {
+        title: "Длинное название для проверки перелистывания".into(),
+        artist: "Предпросмотр".into(),
+        mask: 127,
+        liked: true,
+        playing: true,
+        progress: Some(427),
+        shuffle: true,
+        ..Default::default()
+    };
+    let card = fonts.player(r, &track);
+    image.draw_pixmap(
+        412,
+        308,
+        card.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+    if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
+        image
+            .save_png(std::path::PathBuf::from(dir).join("widgets-preview.png"))
+            .unwrap();
+    }
+}
+
+thread_local! {
+    static WEATHER_FRAME:std::cell::Cell<u8>=const{std::cell::Cell::new(0)};
+    static WEATHER_NEXT:std::cell::Cell<Option<std::time::Instant>>=const{std::cell::Cell::new(None)};
+}
+
+pub(crate) fn weather_animate(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    if card_page(2) != 0 {
+        return false;
+    }
+    let now = std::time::Instant::now();
+    if WEATHER_NEXT.get().is_some_and(|at| now < at) {
+        return false;
+    }
+    WEATHER_NEXT.set(Some(now + std::time::Duration::from_millis(240)));
+    let pos = crate::layer::cursor();
+    let inside = crate::layer::bounds(hwnd)
+        .is_some_and(|r| pos.x >= r.x && pos.x < r.right() && pos.y >= r.y && pos.y < r.bottom());
+    if !inside
+        || unsafe { windows_sys::Win32::UI::WindowsAndMessaging::WindowFromPoint(pos) } != hwnd
+        || !crate::ui::animations_enabled()
+    {
+        return false;
+    }
+    WEATHER_FRAME.set((WEATHER_FRAME.get() + 1) % 16);
+    true
+}
+
+pub(crate) fn weather_click(x: i32, y: i32, forecast: Option<&Forecast>) {
+    let Some(f) = forecast else { return };
+    let mut pages = CARD_PAGES.get();
+    pages[2] = if pages[2] != 0 {
+        0
+    } else if (60..144).contains(&y) && (22..390).contains(&x) {
+        let n = if x < 145 {
+            0
+        } else if x < 267 {
+            1
+        } else {
+            2
+        };
+        if f.details.periods[n].len() == 4 {
+            2 + n
+        } else {
+            1
+        }
+    } else {
+        1
+    };
+    CARD_PAGES.set(pages)
 }

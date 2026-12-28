@@ -44,8 +44,46 @@ pub enum PanelMode {
     Stock,
     Classic,
 }
-#[derive(Serialize, Deserialize, Clone)]
+const fn enabled() -> bool {
+    true
+}
+const fn sixty() -> u32 {
+    60
+}
+const fn full() -> u8 {
+    100
+}
+const fn decay() -> u16 {
+    128
+}
+
+pub const FRAME_RATES: [u32; 3] = [30, 60, 90];
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Settings {
+    #[serde(default = "enabled")]
+    pub animations: bool,
+    #[serde(default = "enabled")]
+    pub notifications: bool,
+    #[serde(default = "sixty")]
+    pub fps: u32,
+    #[serde(default)]
+    pub spectrum_style: u8,
+    #[serde(default = "full")]
+    pub spectrum_height: u8,
+    #[serde(default = "full")]
+    pub spectrum_opacity: u8,
+    #[serde(default = "full")]
+    pub sensitivity: u8,
+    #[serde(default = "decay")]
+    pub spectrum_decay: u16,
+    #[serde(default)]
+    pub accent: u8,
+    #[serde(default = "enabled")]
+    pub show_weather: bool,
+    #[serde(default)]
+    pub hidden: [bool; 4],
+    #[serde(default)]
+    pub win_key: bool,
     #[serde(default)]
     pub panel_mode: PanelMode,
     pub panels: [Rect; 4],
@@ -62,6 +100,18 @@ pub struct Settings {
 impl Settings {
     pub fn new(area: Rect) -> Self {
         let mut s = Settings {
+            animations: enabled(),
+            notifications: true,
+            fps: sixty(),
+            spectrum_style: 0,
+            spectrum_height: full(),
+            spectrum_opacity: full(),
+            sensitivity: full(),
+            spectrum_decay: decay(),
+            accent: 0,
+            show_weather: enabled(),
+            hidden: [false; 4],
+            win_key: false,
             panel_mode: PanelMode::Custom,
             panels: [Rect::default(); 4],
             locked: [false; 4],
@@ -77,13 +127,17 @@ impl Settings {
         s.resize(100, area, true);
         s
     }
+    pub fn load_desktop(area: Rect) -> Self {
+        Self::load(area)
+    }
     pub fn load(area: Rect) -> Self {
         let Ok(bytes) = fs::read(folder().join("settings.json")) else {
             return Self::new(area);
         };
-        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            return Self::new(area);
-        };
+        Self::decode(&bytes, area).unwrap_or_else(|| Self::new(area))
+    }
+    fn decode(bytes: &[u8], area: Rect) -> Option<Self> {
+        let mut value = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
         if let Some(p) = value
             .get_mut("panels")
             .and_then(serde_json::Value::as_array_mut)
@@ -101,9 +155,7 @@ impl Settings {
         {
             l.push(false.into())
         }
-        let Ok(mut s) = serde_json::from_value::<Self>(value) else {
-            return Self::new(area);
-        };
+        let mut s = serde_json::from_value::<Self>(value).ok()?;
         if !SCALES.contains(&s.scale)
             || s.panels.iter().any(|r| {
                 r.x.unsigned_abs() > 100_000
@@ -114,30 +166,80 @@ impl Settings {
                     || r.h > 2000
             })
         {
-            return Self::new(area);
+            return None;
         }
-        s.resize(s.scale, area, false);
-        s
+        s.normalize(area);
+        Some(s)
+    }
+    fn normalize(&mut self, area: Rect) {
+        if !FRAME_RATES.contains(&self.fps) {
+            self.fps = sixty()
+        }
+        self.spectrum_height = self.spectrum_height.clamp(30, 100);
+        self.spectrum_opacity = self.spectrum_opacity.clamp(20, 100);
+        self.sensitivity = self.sensitivity.clamp(50, 200);
+        self.spectrum_decay = self.spectrum_decay.clamp(60, 300);
+        if self.accent > 4 {
+            self.accent = 0
+        }
+        if self.spectrum_style > 4 {
+            self.spectrum_style = 0
+        }
+        self.resize(self.scale, area, false);
     }
     pub fn save(&self) -> std::io::Result<()> {
+        self.write_file("settings")
+    }
+    pub fn save_profile(&self, slot: usize) -> std::io::Result<()> {
+        self.write_file(&format!("profile-{slot}"))
+    }
+    pub fn profile(slot: usize, area: Rect) -> Option<Self> {
+        Self::decode(
+            &fs::read(folder().join(format!("profile-{slot}.json"))).ok()?,
+            area,
+        )
+    }
+    fn write_file(&self, name: &str) -> std::io::Result<()> {
         let path = folder();
         fs::create_dir_all(&path)?;
-        fs::write(path.join("settings.tmp"), serde_json::to_vec_pretty(self)?)?;
-        fs::rename(path.join("settings.tmp"), path.join("settings.json"))
+        fs::write(
+            path.join(format!("{name}.tmp")),
+            serde_json::to_vec_pretty(self)?,
+        )?;
+        fs::rename(
+            path.join(format!("{name}.tmp")),
+            path.join(format!("{name}.json")),
+        )
     }
     pub fn resize(&mut self, scale: i32, area: Rect, align: bool) {
+        let areas = if align || self.panels.iter().all(|r| r.fit(area) == *r) {
+            [area; 4]
+        } else {
+            self.panels.map(|r| {
+                if r.fit(area) == r {
+                    area
+                } else {
+                    crate::layer::work_for(r)
+                }
+            })
+        };
+        self.resize_in(scale, areas, align)
+    }
+    fn resize_in(&mut self, scale: i32, areas: [Rect; 4], align: bool) {
+        let area = areas[0];
         let first = self.panels[0];
         let step = first.h - (self.scale * 3 + 50) / 100;
         let paired = self.panels.iter().enumerate().all(|(i, r)| {
             r.x == first.x - (i / 2) as i32 * first.w && r.y == first.y + (i % 2) as i32 * step
         });
-        let together = paired
-            || align
-            || self
-                .panels
-                .iter()
-                .enumerate()
-                .all(|(i, r)| r.x == first.x && r.y == first.y + i as i32 * step);
+        let together = areas.iter().all(|a| *a == area)
+            && (paired
+                || align
+                || self
+                    .panels
+                    .iter()
+                    .enumerate()
+                    .all(|(i, r)| r.x == first.x && r.y == first.y + i as i32 * step));
         self.scale = scale;
         let w = (412 * scale + 50) / 100;
         let h = (154 * scale + 50) / 100;
@@ -160,6 +262,7 @@ impl Settings {
         }
         y = y.min(area.bottom() - h - (rows - 1) * step).max(area.y);
         for (i, r) in self.panels.iter_mut().enumerate() {
+            let area = areas[i];
             let (left, top) = if together {
                 (x - (i as i32 / rows) * w, y + (i as i32 % rows) * step)
             } else {
@@ -214,5 +317,40 @@ mod tests {
         s.panels[1].x = 77;
         s.resize(115, a, false);
         assert_eq!(s.panels[1].x, 77);
+    }
+}
+#[cfg(test)]
+mod desktop_tests {
+    use super::*;
+    #[test]
+    fn secondary_coordinates_survive_scaling() {
+        let a = Rect::new(0, 0, 1920, 1080);
+        let b = Rect::new(-1600, 0, 1600, 900);
+        let mut s = Settings::new(a);
+        s.panels[1] = Rect::new(-412, 32, 412, 154);
+        s.resize_in(120, [a, b, a, a], false);
+        assert_eq!(s.panels[1].right(), 0);
+        assert_eq!(s.panels[1].y, 32);
+        assert_eq!(s.panels[2].right(), 1920);
+        s.resize(100, a, true);
+        assert!(s.panels.iter().all(|r| r.right() == 1920));
+    }
+    #[test]
+    fn migration_preserves_legacy_positions_and_bounds_values() {
+        let a = Rect::new(0, 0, 1920, 1080);
+        let s = Settings::new(a);
+        let mut json = serde_json::to_value(&s).unwrap();
+        let obj = json.as_object_mut().unwrap();
+        for field in ["hidden", "spectrum_height", "show_weather", "animations"] {
+            obj.remove(field);
+        }
+        obj.insert("spectrum_style".into(), 200.into());
+        obj.insert("spectrum_decay".into(), 0.into());
+        let saved = Settings::decode(&serde_json::to_vec(&json).unwrap(), a).unwrap();
+        assert_eq!(saved.panels, s.panels);
+        assert_eq!(saved.spectrum_style, 0);
+        assert_eq!(saved.spectrum_decay, 60);
+        assert_eq!(saved.spectrum_height, 100);
+        assert!(saved.show_weather && saved.animations);
     }
 }

@@ -301,6 +301,34 @@ impl Layer {
     pub fn above(&mut self, target: HWND, r: Rect, render: impl FnOnce() -> Pixmap) {
         self.above_with_alpha(target, r, 255, render)
     }
+    pub fn above_taskbar(&mut self, host: HWND, r: Rect) {
+        // upload() has already filled the backing DIB. Never replace it with a
+        // transparent placeholder during initial placement or a size change.
+        if self
+            .surface
+            .as_ref()
+            .is_none_or(|s| s.size != (r.w as u32, r.h as u32))
+        {
+            return;
+        }
+        unsafe {
+            if crate::tray_guard::active() && self.shown {
+                crate::tray_guard::repair(self.hwnd, host);
+                return;
+            }
+            let z = GetWindow(host, GW_HWNDPREV);
+            if z == self.hwnd && self.shown && visible(self.hwnd) && bounds(self.hwnd) == Some(r) {
+                return;
+            }
+            let z = if z == self.hwnd {
+                GetWindow(self.hwnd, GW_HWNDPREV)
+            } else {
+                z
+            };
+            self.z = HWND_BOTTOM;
+            self.place(r, if z.is_null() { HWND_TOPMOST } else { z });
+        }
+    }
     pub fn above_with_alpha(
         &mut self,
         target: HWND,
@@ -370,6 +398,25 @@ impl Drop for Layer {
         unsafe {
             DestroyWindow(self.hwnd);
         }
+    }
+}
+
+pub fn work_for(r: Rect) -> Rect {
+    unsafe {
+        let rect = RECT {
+            left: r.x,
+            top: r.y,
+            right: r.right(),
+            bottom: r.bottom(),
+        };
+        let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = mem::zeroed();
+        info.cbSize = mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return area();
+        }
+        let w = info.rcWork;
+        Rect::new(w.left, w.top, w.right - w.left, w.bottom - w.top)
     }
 }
 

@@ -18,6 +18,14 @@ pub struct Snapshot {
     pub vram: Option<Memory>,
     pub ram: Option<Memory>,
     pub installed: Option<u64>,
+    pub board: Option<i32>,
+    pub drives: [Option<i32>; 4],
+    pub power: [Option<u32>; 2],
+    pub fans: [Option<u32>; 4],
+    pub volumes: [Option<(char, u32, u32)>; 4],
+    pub network: Option<(f64, f64)>,
+    pub uptime: u64,
+    pub history: [[Option<u8>; 3]; 30],
 }
 
 use std::time::{Duration, Instant};
@@ -148,6 +156,27 @@ fn parse(xml: &str) -> Snapshot {
             total: ((a + b) * 1048576.) as u64,
         })
     };
+    let value = |key: &str, max: f64| {
+        get(key)
+            .filter(|v| (0.0..=max).contains(v))
+            .map(|v| v.round() as u32)
+    };
+    let mut volumes = [None; 4];
+    for (slot, volume) in volumes.iter_mut().zip(('A'..='Z').filter_map(|letter| {
+        let free = value(&format!("SDRV{letter}FREESPC"), 1e8)?;
+        let used = value(&format!("SDRV{letter}USEDSPC"), 1e8)?;
+        Some((letter, free, used + free))
+    })) {
+        *slot = Some(volume);
+    }
+    // Select the busiest adapter rather than counting a VPN and its uplink twice.
+    let network = (1..=16)
+        .filter_map(|i| {
+            let down = get(&format!("SNIC{i}DLRATE"))?;
+            let up = get(&format!("SNIC{i}ULRATE"))?;
+            (down >= 0. && up >= 0.).then_some((down, up))
+        })
+        .max_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
     let dimms = [temp("TDIMMTS2"), temp("TDIMMTS4")];
     Snapshot {
         cpu_c: temp("TCPU").or_else(|| temp("TCPUDIO")),
@@ -160,7 +189,13 @@ fn parse(xml: &str) -> Snapshot {
             .map(|v| v / 1000.),
         vram: memory("SUSEDVMEM", "SFREEVMEM"),
         ram: memory("SUSEDMEM", "SFREEMEM"),
-        installed: None,
+        board: temp("TMOBO"),
+        drives: ["THDD1", "THDD2", "THDD3", "THDD4"].map(temp),
+        fans: ["FCHA1", "FCHA2", "FCHA4", "FCHA6"].map(|k| value(k, 30000.)),
+        power: ["PCPUPKG", "PGPU1"].map(|k| value(k, 3000.)),
+        network,
+        volumes,
+        ..Snapshot::default()
     }
 }
 pub struct Metrics {
@@ -180,7 +215,10 @@ impl Metrics {
         }
     }
     pub fn sample(&mut self) -> Snapshot {
-        self.update(xml().as_deref(), Instant::now())
+        let mut sample = self.update(xml().as_deref(), Instant::now());
+        sample.uptime =
+            unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } / 60000;
+        sample
     }
     fn update(&mut self, data: Option<&str>, now: Instant) -> Snapshot {
         // Only use the optional exported clock as a heartbeat. Real CPU
@@ -226,8 +264,20 @@ impl Metrics {
                 launch_once();
             }
             let started = Instant::now();
+            let mut history = [[None; 3]; 30];
+            let mut next = started;
             loop {
-                let s = metrics.sample();
+                let mut s = metrics.sample();
+                let now = Instant::now();
+                if now >= next {
+                    let elapsed = 1 + (now - next).as_secs() / 2;
+                    let shift = (elapsed as usize).min(history.len());
+                    history.rotate_left(shift);
+                    history[30 - shift..].fill([None; 3]);
+                    history[29] = s.usage.map(|n| n.map(|v| v as u8));
+                    next = now + Duration::from_secs(2);
+                }
+                s.history = history;
                 if tx.send(s).is_err() {
                     break;
                 }
@@ -284,4 +334,12 @@ fn sensors() {
     ));
     assert_eq!(b.ram_c, Some(43));
     assert_eq!(b.usage[0], Some(0));
+}
+#[test]
+fn secondary_sensors() {
+    let s=parse("<id>TMOBO</id><value>45</value><id>PCPUPKG</id><value>50,9</value><id>SDRVCFREESPC</id><value>50</value><id>SDRVCUSEDSPC</id><value>120</value><id>SNIC1DLRATE</id><value>5</value><id>SNIC1ULRATE</id><value>2</value><id>SNIC3DLRATE</id><value>7</value><id>SNIC3ULRATE</id><value>1</value>");
+    assert_eq!(s.board, Some(45));
+    assert_eq!(s.power, [Some(51), None]);
+    assert_eq!(s.volumes[0], Some(('C', 50, 170)));
+    assert_eq!(s.network, Some((7., 1.)));
 }

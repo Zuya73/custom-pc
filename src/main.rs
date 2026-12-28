@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod audio;
 mod config;
+mod connections;
+mod context_menu;
 mod dock;
 mod dock_apps;
 mod dock_draw;
@@ -11,9 +13,16 @@ mod link;
 mod metrics;
 mod music;
 
+mod notice;
+mod palette;
+mod search;
+mod settings_ui;
 mod shell;
+mod tray_guard;
 mod ui;
+mod visualizer;
 mod weather;
+mod winkey;
 fn preview() {
     let mut meter = metrics::Metrics::new();
     let fonts = draw::Fonts::load().unwrap();
@@ -68,6 +77,15 @@ fn main() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let arg = std::env::args().nth(1).unwrap_or_default();
+    if arg == "--settings" {
+        unsafe {
+            let clock = FindWindowW(layer::CLASS, w!("Neon Tokyo Rust · Часы"));
+            if !clock.is_null() {
+                PostMessageW(clock, ui::OPEN_CENTER, 0, 0);
+                return;
+            }
+        }
+    }
     if matches!(arg.as_str(), "--stock" | "--custom") {
         let custom = arg == "--custom";
         unsafe {
@@ -79,7 +97,7 @@ fn main() {
                 return;
             }
         }
-        let mut cfg = config::Settings::load(layer::area());
+        let mut cfg = config::Settings::load_desktop(layer::area());
         cfg.panel_mode = if custom {
             config::PanelMode::Custom
         } else {

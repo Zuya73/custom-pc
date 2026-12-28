@@ -40,13 +40,24 @@ fn main() -> io::Result<()> {
             let Ok(v) = serde_json::from_slice::<Value>(&b) else {
                 continue;
             };
-            if v["key"].as_str().map(link::command_tag) != Some(c & !7) {
-                continue;
-            }
-            let Some(action) = ["prev", "play", "next", "like"].get((c & 7) as usize) else {
+            let fraction = (c >> 3) & 1023;
+            let Some(key) = v["key"].as_str() else {
                 continue;
             };
-            let m = json!({"action":action,"key":v["key"]}).to_string();
+            let valid = if c & 7 == 6 {
+                c == link::seek_command(key, fraction)
+            } else {
+                link::command_tag(key) == c & !7
+            };
+            if !valid {
+                continue;
+            }
+            let Some(action) =
+                ["prev", "play", "next", "like", "shuffle", "repeat", "seek"].get((c & 7) as usize)
+            else {
+                continue;
+            };
+            let m = json!({"action":action,"key":v["key"],"fraction":if c&7==6{Some(fraction)}else{None}}).to_string();
             let mut out = io::stdout().lock();
             if out
                 .write_all(&(m.len() as u32).to_le_bytes())

@@ -147,12 +147,18 @@ pub fn dock(
         highlight(&mut b, x, 38., if app.active { 0.63 + 0.37 * k } else { k });
         let y = 23. - (2. * k).round();
         if let Some(icon) = &app.icon {
+            let size = 32. + (k * 3.).round();
+            let scale = Transform::from_scale(size / 32., size / 32.)
+                .post_translate((x - size / 2.).round(), (y - size / 2.).round());
             b.draw_pixmap(
-                x as i32 - 16,
-                y as i32 - 16,
+                0,
+                0,
                 icon.as_ref(),
-                &PixmapPaint::default(),
-                t,
+                &PixmapPaint {
+                    quality: tiny_skia::FilterQuality::Bicubic,
+                    ..Default::default()
+                },
+                scale,
                 None,
             )
         } else {
@@ -182,22 +188,57 @@ pub fn dock(
         if app.running || app.active {
             indicator(&mut b, x, app.active)
         }
+        // A neutral lavender count represents grouped windows, not unread items.
+        let count = app.group_count();
+        if count > 1 {
+            let value = if count > 9 {
+                "9+".to_string()
+            } else {
+                count.to_string()
+            };
+            let cx = x + 11.;
+            let cy = 11.;
+            let bubble = round(cx - 8., cy - 7., 16., 14., 7.);
+            line(&mut b, &bubble, &solid([26, 16, 40, 255]), 3., t);
+            fill(&mut b, &bubble, &solid(PALE), t);
+            text(
+                &mut b,
+                &fonts.semibold,
+                &value,
+                (cx, cy),
+                10.,
+                0.,
+                [35, 19, 55, 255],
+            );
+        }
     }
     b
 }
 
-pub fn tray(fonts: &Fonts, hover: Option<usize>, progress: f32) -> Pixmap {
+pub fn tray(fonts: &Fonts, hover: Option<usize>, progress: f32, language: &str) -> Pixmap {
     let mut b = plate(254);
     let t = Transform::identity();
     fill(
         &mut b,
-        &round(169., 11., 1., 26., 0.5),
+        &round(177., 11., 1., 26., 0.5),
         &solid([191, 150, 230, 76]),
         t,
     );
-    for (i, x) in [26., 68., 108., 150., 206.].into_iter().enumerate() {
+    for (i, x) in [20., 55., 90., 125., 214., 160.].into_iter().enumerate() {
         let k = hover_value(hover, progress, i);
         highlight(&mut b, x, if i == 4 { 70. } else { 34. }, k);
+        if i == 5 {
+            text(
+                &mut b,
+                &fonts.semibold,
+                language,
+                (x, 24. - k),
+                12.,
+                0.,
+                PALE,
+            );
+            continue;
+        }
         if i == 4 {
             let now = local();
             text(

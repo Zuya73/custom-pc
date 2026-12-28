@@ -471,18 +471,22 @@ impl Shell {
             }
         }
     }
-    pub fn animate(&mut self, target: &Levels, enabled: bool) -> bool {
+    pub fn animate(&mut self, target: &Levels, cfg: &Settings, phase: f32) -> bool {
         let fading = self.start.fade() | self.tray.fade() | self.logo.fade();
         let dt = self.previous.elapsed().as_secs_f32().min(0.085);
         self.previous = Instant::now();
-        let Some(r) = self.span.filter(|r| enabled && r.w > 320) else {
+        let Some(r) = self.span.filter(|r| cfg.audio && r.w > 320) else {
             self.bars.hide();
             self.levels.fill(0.);
             return fading;
         };
         let mut peak = 0f32;
         for (v, x) in self.levels.iter_mut().zip(target) {
-            let k = if *x > *v { 0.041 } else { 0.128 };
+            let k = if *x > *v {
+                0.041
+            } else {
+                cfg.spectrum_decay.clamp(60, 300) as f32 / 1000.
+            };
             *v += (*x - *v) * (1. - (-dt / k).exp());
             peak = peak.max(*v);
         }
@@ -492,8 +496,8 @@ impl Shell {
         }
         self.bars.upload(
             r,
-            &draw::spectrum(r.w, &self.levels),
-            (peak * 1600.).min(241.) as u8,
+            &crate::visualizer::spectrum(r.w, &self.levels, cfg, phase),
+            ((peak * 1600.).min(255.) * cfg.spectrum_opacity.min(100) as f32 / 100.) as u8,
         );
         self.bars.place(r, HWND_BOTTOM);
         true

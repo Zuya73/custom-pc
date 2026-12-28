@@ -69,3 +69,17 @@ pub fn command_tag(key: &str) -> u32 {
     }) << 3)
         | 8
 }
+// Existing commands use three low bits. Seek reserves ten more bits
+// for the fraction, preserving the existing shared memory layout.
+pub fn seek_command(key: &str, fraction: u32) -> u32 {
+    (command_tag(key) & !0x1fff) | (fraction.min(1000) << 3) | 6
+}
+#[test]
+fn seek_round_trip() {
+    for n in [0, 1, 500, 1000, 1234] {
+        let c = seek_command("track", n);
+        assert_eq!(c & 7, 6);
+        assert_eq!((c >> 3) & 1023, n.min(1000));
+        assert_ne!(c, seek_command("other", n));
+    }
+}

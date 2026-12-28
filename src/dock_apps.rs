@@ -35,8 +35,10 @@ pub struct App {
     pub active: bool,
     pub running: bool,
     link: Option<PathBuf>,
+    target: Option<PathBuf>,
     window: usize,
     pid: u32,
+    siblings: Vec<usize>,
 }
 
 fn wide_path(path: &Path) -> Vec<u16> {
@@ -212,8 +214,81 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
     1
 }
 
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone, PartialEq, Eq)]
+#[serde(default)]
+struct Preferences {
+    added: Vec<PathBuf>,
+    hidden: Vec<PathBuf>,
+    order: Vec<PathBuf>,
+}
+impl Preferences {
+    fn load() -> Self {
+        std::fs::read(crate::config::folder().join("dock.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+    fn save(&self) {
+        let dir = crate::config::folder();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(b) = serde_json::to_vec_pretty(self) {
+            let tmp = dir.join("dock.tmp");
+            if std::fs::write(&tmp, b).is_ok() {
+                let _ = std::fs::rename(tmp, dir.join("dock.json"));
+            }
+        }
+    }
+    fn toggle(&mut self, path: &Path, unpin: bool) {
+        self.added.retain(|p| p != path);
+        self.hidden.retain(|p| p != path);
+        if unpin {
+            self.hidden.push(path.into());
+        } else {
+            self.added.push(path.into());
+        }
+    }
+    fn sort(&self, apps: &mut [App]) {
+        apps.sort_by_key(|app| {
+            app.key()
+                .and_then(|path| self.order.iter().position(|p| p == path))
+                .unwrap_or(usize::MAX)
+        });
+    }
+}
+impl App {
+    fn key(&self) -> Option<&PathBuf> {
+        self.link.as_ref().or(self.target.as_ref())
+    }
+    pub fn event_name(&self) -> Option<(usize, String)> {
+        if !self.running {
+            return None;
+        }
+        let name = self.key()?.file_stem()?.to_string_lossy().to_string();
+        Some((self.window, name))
+    }
+    pub fn group_count(&self) -> usize {
+        self.siblings.len()
+    }
+    pub fn source(&self) -> Option<HWND> {
+        valid(self).then_some(self.window as HWND)
+    }
+}
+// Use the measured process id, never a partial match on executable or title.
+// The taskbar still keeps individually addressable windows. A context menu can
+// also reach siblings that did not fit on a small display.
+fn sibling_windows(ids: &[Id]) -> HashMap<u32, Vec<usize>> {
+    let mut groups = HashMap::<u32, Vec<usize>>::new();
+    for &(hwnd, pid) in ids {
+        if hwnd != 0 && pid != 0 {
+            groups.entry(pid).or_default().push(hwnd);
+        }
+    }
+    groups.retain(|_, group| group.len() > 1);
+    groups
+}
 type Pin = (PathBuf, Option<PathBuf>, Option<Pixmap>);
 struct Cache {
+    prefs: Preferences,
     pinned: Vec<Pin>,
     refresh: Instant,
     order: Vec<Id>,
@@ -230,19 +305,28 @@ impl Cache {
         };
         let path = PathBuf::from(dir)
             .join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
-        let Ok(entries) = std::fs::read_dir(path) else {
-            return;
-        };
-        let mut links: Vec<_> = entries
+        let mut links: Vec<_> = std::fs::read_dir(path)
+            .into_iter()
+            .flatten()
             .flatten()
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|s| s.eq_ignore_ascii_case("lnk")))
             .collect();
+        links.retain(|p| !self.prefs.hidden.contains(p));
         links.sort();
+        for p in &self.prefs.added {
+            if p.is_absolute() && p.is_file() && !links.contains(p) {
+                links.push(p.clone())
+            }
+        }
         self.pinned.retain(|(p, _, _)| links.contains(p));
         for p in links {
             if !self.pinned.iter().any(|(path, _, _)| path == &p) {
-                let target = shortcut(&p);
+                let target = if p.extension().is_some_and(|s| s.eq_ignore_ascii_case("exe")) {
+                    Some(p.clone())
+                } else {
+                    shortcut(&p)
+                };
                 let icon = file_icon(&p);
                 self.pinned.push((p, target, icon));
             }
@@ -268,6 +352,7 @@ impl Cache {
         let front = unsafe { GetForegroundWindow() };
         let root = unsafe { GetAncestor(front, GA_ROOTOWNER) };
         let mut apps = Vec::new();
+        let groups = sibling_windows(&self.order);
         let mut unused = self.order.clone();
         for (link, target, image) in &self.pinned {
             let name = link
@@ -301,7 +386,9 @@ impl Cache {
                 running: window != 0,
                 window,
                 pid,
+                siblings: groups.get(&pid).cloned().unwrap_or_default(),
                 link: Some(link.clone()),
+                target: target.clone(),
             });
         }
         for id in unused {
@@ -318,9 +405,12 @@ impl Cache {
                 running: true,
                 window: id.0,
                 pid: id.1,
+                siblings: groups.get(&id.1).cloned().unwrap_or_default(),
                 link: None,
+                target: self.windows[&id].0.clone(),
             });
         }
+        self.prefs.sort(&mut apps);
         if apps.len() > limit {
             // Preserve a slot for the active window on small displays.
             if limit > 0 {
@@ -338,7 +428,8 @@ impl Cache {
     }
 }
 pub struct Apps {
-    request: SyncSender<usize>,
+    prefs: Preferences,
+    request: SyncSender<(usize, Preferences)>,
     ready: Receiver<Vec<App>>,
     list: Vec<App>,
 }
@@ -350,11 +441,16 @@ impl Apps {
             let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
             let mut cache = Cache {
                 pinned: Vec::new(),
+                prefs: Preferences::default(),
                 refresh: Instant::now(),
                 order: Vec::new(),
                 windows: HashMap::new(),
             };
-            while let Ok(limit) = rx.recv() {
+            while let Ok((limit, prefs)) = rx.recv() {
+                if prefs != cache.prefs {
+                    cache.prefs = prefs;
+                    cache.refresh = Instant::now();
+                }
                 if tx.send(cache.scan(limit)).is_err() {
                     break;
                 }
@@ -365,14 +461,16 @@ impl Apps {
         });
         Self {
             request,
+            prefs: Preferences::load(),
             ready,
             list: Vec::new(),
         }
     }
     pub fn tick(&mut self, limit: usize) -> bool {
-        let _ = self.request.try_send(limit);
+        let _ = self.request.try_send((limit, self.prefs.clone()));
         if let Ok(mut next) = self.ready.try_recv() {
             next.truncate(limit);
+            self.prefs.sort(&mut next);
             if next != self.list {
                 self.list = next;
                 return true;
@@ -380,16 +478,71 @@ impl Apps {
         }
         false
     }
+    pub fn reorder(&mut self, from: usize, to: usize) {
+        if from != to && from < self.list.len() && to < self.list.len() {
+            let app = self.list.remove(from);
+            self.list.insert(to, app);
+        }
+    }
+    pub fn save_order(&mut self) {
+        self.prefs.order = self.list.iter().filter_map(|a| a.key().cloned()).collect();
+        self.prefs.save();
+    }
+    pub fn toggle_pin(&mut self, path: &Path, unpin: bool) {
+        self.prefs.toggle(path, unpin);
+        self.prefs.save();
+    }
+    pub fn pin_entry(&mut self, path: &Path, owner: HWND) {
+        if !path.is_absolute() {
+            return;
+        }
+        // Explorer copies a pinned shortcut into TaskBar. Recognize the copy
+        // without modifying the original Explorer shortcut.
+        let linked = self
+            .list
+            .iter()
+            .filter_map(|app| app.link.as_deref())
+            .find(|link| {
+                *link == path
+                    || (link.file_name() == path.file_name()
+                        && path
+                            .extension()
+                            .is_some_and(|s| s.eq_ignore_ascii_case("lnk"))
+                        && path.metadata().is_ok_and(|m| m.len() <= 1024 * 1024)
+                        && link.metadata().is_ok_and(|m| m.len() <= 1024 * 1024)
+                        && std::fs::read(path).is_ok_and(|bytes| {
+                            std::fs::read(link).is_ok_and(|other| bytes == other)
+                        }))
+            })
+            .map(Path::to_owned);
+        let pinned = linked.is_some() || self.prefs.added.iter().any(|p| p == path);
+        unsafe {
+            let menu = CreatePopupMenu();
+            if menu.is_null() {
+                return;
+            }
+            AppendMenuW(menu, MF_STRING, 1, wide(pin_text(pinned)).as_ptr());
+            let p = cursor();
+            let cmd = crate::context_menu::track(menu, p, owner);
+
+            if cmd == 1 {
+                self.toggle_pin(linked.as_deref().unwrap_or(path), pinned);
+            }
+        }
+    }
     pub fn list(&self) -> &[App] {
         &self.list
     }
 }
 fn valid(app: &App) -> bool {
+    belongs_to(app.window, app.pid)
+}
+fn belongs_to(window: usize, owner: u32) -> bool {
     let mut pid = 0;
     unsafe {
-        GetWindowThreadProcessId(app.window as HWND, &mut pid);
+        GetWindowThreadProcessId(window as HWND, &mut pid);
     }
-    pid != 0 && pid == app.pid
+    pid != 0 && pid == owner
 }
 fn open(app: &App) {
     if let Some(path) = &app.link {
@@ -405,8 +558,7 @@ fn open(app: &App) {
         }
     }
 }
-fn focus(app: &App) {
-    let h = app.window as HWND;
+fn focus(h: HWND) {
     unsafe {
         if IsIconic(h) != 0 {
             ShowWindowAsync(h, SW_RESTORE);
@@ -429,20 +581,60 @@ pub fn activate(app: &App) {
         if GetForegroundWindow() == h && IsIconic(h) == 0 {
             ShowWindowAsync(h, SW_MINIMIZE);
         } else {
-            focus(app)
+            focus(app.window as HWND)
         }
     }
 }
-pub fn context(app: &App, owner: HWND) {
+fn pin_text(pinned: bool) -> &'static str {
+    if pinned {
+        "Открепить от панели Neon"
+    } else {
+        "Закрепить на панели Neon"
+    }
+}
+pub fn context(app: &App, owner: HWND) -> Option<(PathBuf, bool)> {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
-            return;
+            return None;
         }
         let running = valid(app);
         if running {
             AppendMenuW(menu, MF_STRING, 1, wide("Перейти к окну").as_ptr());
             AppendMenuW(menu, MF_STRING, 2, wide("Закрыть окно").as_ptr());
+        }
+        if app.siblings.len() > 1 {
+            let group = CreatePopupMenu();
+            if !group.is_null() {
+                for (i, &id) in app.siblings.iter().enumerate() {
+                    if !belongs_to(id, app.pid) {
+                        continue;
+                    }
+                    let suffix = if IsIconic(id as HWND) != 0 {
+                        " · свёрнуто"
+                    } else if id == GetForegroundWindow() as usize {
+                        " · активно"
+                    } else {
+                        ""
+                    };
+                    let flags = MF_STRING | if id == app.window { MF_CHECKED } else { 0 };
+                    AppendMenuW(
+                        group,
+                        flags,
+                        100 + i,
+                        wide(&format!("Окно {}{}", i + 1, suffix)).as_ptr(),
+                    );
+                }
+                if AppendMenuW(
+                    menu,
+                    MF_POPUP,
+                    group as usize,
+                    wide(&format!("Окна процесса ({})", app.siblings.len())).as_ptr(),
+                ) == 0
+                {
+                    DestroyMenu(group);
+                }
+            }
         }
         if app.link.is_some() {
             AppendMenuW(
@@ -457,26 +649,125 @@ pub fn context(app: &App, owner: HWND) {
                 .as_ptr(),
             );
         }
+        if app.key().is_some() {
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                4,
+                wide(pin_text(app.link.is_some())).as_ptr(),
+            );
+        }
         let p = cursor();
         SetForegroundWindow(owner);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON,
-            p.x,
-            p.y,
-            0,
-            owner,
-            null(),
-        );
-        DestroyMenu(menu);
+        let cmd = crate::context_menu::track(menu, p, owner);
+
         PostMessageW(owner, WM_NULL, 0, 0);
         match cmd {
-            1 if valid(app) => focus(app),
+            1 if valid(app) => focus(app.window as HWND),
             2 if valid(app) => {
                 PostMessageW(app.window as HWND, WM_CLOSE, 0, 0);
             }
             3 => open(app),
+            4 => return Some((app.key()?.clone(), app.link.is_some())),
+            100.. => {
+                if let Some(&id) = app.siblings.get((cmd - 100) as usize) {
+                    if belongs_to(id, app.pid) {
+                        focus(id as HWND);
+                    }
+                }
+            }
             _ => {}
         }
+        None
+    }
+}
+
+#[test]
+fn same_process_windows_keep_stable_order() {
+    let groups = sibling_windows(&[(1, 12), (2, 0), (3, 12), (4, 7), (0, 12), (5, 0)]);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[&12], vec![1, 3]);
+}
+#[test]
+fn pin_preferences_round_trip() {
+    let a = PathBuf::from("a.exe");
+    let b = PathBuf::from("b.exe");
+    let app = |p: &PathBuf| App {
+        name: String::new(),
+        window: 0,
+        pid: 0,
+        icon: None,
+        active: false,
+        running: false,
+        siblings: Vec::new(),
+        link: Some(p.clone()),
+        target: None,
+    };
+    let mut prefs = Preferences::default();
+    prefs.toggle(&a, false);
+    prefs.toggle(&a, false);
+    assert_eq!(prefs.added.len(), 1);
+    prefs.toggle(&a, true);
+    assert!(prefs.added.is_empty());
+    assert_eq!(prefs.hidden.len(), 1);
+    prefs.toggle(&a, false);
+    assert!(prefs.hidden.is_empty());
+    prefs.order = vec![b.clone(), a.clone()];
+    let decoded: Preferences =
+        serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+    let mut apps = vec![app(&a), app(&b)];
+    decoded.sort(&mut apps);
+    assert_eq!(apps[0].key(), Some(&b));
+    assert_eq!(apps[1].key(), Some(&a));
+}
+
+#[test]
+#[ignore = "read-only check of taskbar accessibility capabilities"]
+fn taskbar_capabilities() -> windows::core::Result<()> {
+    use windows::Win32::UI::Accessibility::*;
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        let probe = || -> windows::core::Result<()> {
+            let u: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+            let shell = crate::layer::find("Shell_TrayWnd");
+            let root = u.ElementFromHandle(windows::Win32::Foundation::HWND(shell))?;
+            let items = root.FindAll(TreeScope_Descendants, &u.CreateTrueCondition()?)?;
+            let (mut buttons, mut handles, mut ranges, mut progress) = (0, 0, 0, 0);
+            for i in 0..items.Length()? {
+                let el = items.GetElement(i)?;
+                if el.CurrentControlType()? == UIA_ProgressBarControlTypeId {
+                    progress += 1;
+                }
+                if el
+                    .CurrentAutomationId()
+                    .unwrap_or_default()
+                    .to_string()
+                    .to_lowercase()
+                    .starts_with("appid:")
+                {
+                    buttons += 1;
+                    if el
+                        .CurrentNativeWindowHandle()
+                        .is_ok_and(|h| !h.0.is_null() && h.0 != shell)
+                    {
+                        handles += 1;
+                    }
+                    if el
+                        .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(
+                            UIA_RangeValuePatternId,
+                        )
+                        .is_ok()
+                    {
+                        ranges += 1;
+                    }
+                }
+            }
+            println!("app buttons={buttons}, native handles={handles}, range patterns={ranges}, progress bars={progress}");
+            Ok(())
+        };
+        let res = probe();
+        CoUninitialize();
+        res
     }
 }
