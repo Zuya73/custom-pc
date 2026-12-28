@@ -9,7 +9,7 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
     System::Threading::*,
-    UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+    UI::{Accessibility::*, HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
 };
 
 fn spans_workspace(app: Rect, bar: Rect) -> bool {
@@ -178,7 +178,7 @@ pub fn desktop(h: HWND) -> bool {
                 String::from_utf16_lossy(&name[..n as usize]) == "WorkerW"
             })
 }
-fn fullscreen(h: HWND) -> bool {
+pub(crate) fn fullscreen(h: HWND) -> bool {
     let screen = screen();
     !h.is_null()
         && !desktop(h)
@@ -189,7 +189,93 @@ fn fullscreen(h: HWND) -> bool {
 fn button(start: Rect) -> Rect {
     Rect::new(start.x + 12, start.y + 13, 23, 23)
 }
+// Explorer moves its hidden Start anchor in one step even when XAML slides
+// the visible button. Keep the system button alone during that transition.
+#[derive(Default)]
+struct Anchor {
+    rect: Option<Rect>,
+    changed: Option<Instant>,
+}
+impl Anchor {
+    fn ready(&mut self, r: Option<Rect>, now: Instant, motion: bool) -> bool {
+        if self.rect != r {
+            self.rect = r;
+            self.changed = Some(now);
+        }
+        r.is_some()
+            && (!motion
+                || self
+                    .changed
+                    .is_some_and(|t| now.duration_since(t).as_millis() >= 200))
+    }
+}
+thread_local! {
+    static WATCH:std::cell::Cell<(HWND,HWND)>=const{std::cell::Cell::new((null_mut(),null_mut()))};
+}
+unsafe extern "system" fn moved(
+    _: HWINEVENTHOOK,
+    _: u32,
+    h: HWND,
+    obj: i32,
+    child: i32,
+    _: u32,
+    _: u32,
+) {
+    let (anchor, owner) = WATCH.get();
+    if !anchor.is_null() && h == anchor && obj == 0 && child == 0 {
+        PostMessageW(owner, crate::ui::START_MOVED, 0, 0);
+    }
+}
+struct Watch {
+    hook: HWINEVENTHOOK,
+    thread: u32,
+}
+impl Watch {
+    fn bind(&mut self, start: HWND, owner: HWND) {
+        WATCH.set((start, owner));
+        let thread = if start.is_null() {
+            0
+        } else {
+            unsafe { GetWindowThreadProcessId(start, null_mut()) }
+        };
+        if thread == self.thread {
+            return;
+        }
+        self.clear();
+        self.thread = thread;
+        if thread != 0 {
+            unsafe {
+                self.hook = SetWinEventHook(
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    null_mut(),
+                    Some(moved),
+                    0,
+                    thread,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+            }
+        }
+    }
+    fn clear(&mut self) {
+        if !self.hook.is_null() {
+            unsafe {
+                UnhookWinEvent(self.hook);
+            }
+            self.hook = null_mut();
+        }
+    }
+}
+impl Drop for Watch {
+    fn drop(&mut self) {
+        WATCH.set((null_mut(), null_mut()));
+        self.clear();
+    }
+}
 pub struct Shell {
+    watch: Watch,
+    anchor: Anchor,
+    fast_until: Instant,
     shape: Shape,
     frame: Layer,
     logo: Layer,
@@ -208,6 +294,12 @@ pub struct Shell {
 impl Shell {
     pub fn new() -> Self {
         Self {
+            watch: Watch {
+                hook: null_mut(),
+                thread: 0,
+            },
+            anchor: Anchor::default(),
+            fast_until: Instant::now(),
             shape: Shape {
                 hwnd: null_mut(),
                 boxes: vec![],
@@ -256,11 +348,28 @@ impl Shell {
             }
         }
     }
+    pub fn clean(&mut self, span: Option<Rect>) {
+        self.shape.restore();
+        self.watch.bind(null_mut(), self.logo.hwnd);
+        self.logo.hide();
+        self.frame.hide();
+        self.tray.hide();
+        self.start.hide();
+        self.menu = null_mut();
+        self.last_active = null_mut();
+        self.span = span;
+    }
+    pub fn tracking(&self) -> bool {
+        Instant::now() < self.fast_until
+    }
     pub fn tick(&mut self, cfg: &Settings) {
         unsafe {
             let active = GetForegroundWindow();
             let bar = find("Shell_TrayWnd");
             self.span = None;
+            if active != self.last_active {
+                self.fast_until = Instant::now() + std::time::Duration::from_millis(450);
+            }
             self.menu_light(active, cfg.start);
             let Some(r) = bounds(bar).filter(|r| {
                 visible(bar)
@@ -283,7 +392,20 @@ impl Shell {
                 self.start.hide();
                 return;
             }
-            let start = bounds(child(bar, "Start"));
+            let handle = child(bar, "Start");
+            self.watch.bind(handle, self.logo.hwnd);
+            let start = bounds(handle);
+            if start != self.anchor.rect {
+                self.fast_until = Instant::now() + std::time::Duration::from_millis(350);
+            }
+            let ready = self.anchor.ready(
+                start,
+                Instant::now(),
+                self.tracking() && crate::ui::animations_enabled(),
+            );
+            if !ready {
+                self.logo.hide();
+            }
             let notify = bounds(child(bar, "TrayNotifyWnd"));
             let boxes = layout(r, start, notify, cfg.islands);
             let span = if cfg.dock {
@@ -312,6 +434,7 @@ impl Shell {
             }
             if let Some(s) = start.filter(|s| {
                 cfg.logo
+                    && ready
                     && (40..=50).contains(&s.w)
                     && s.y == r.y
                     && s.x >= r.x
@@ -319,7 +442,7 @@ impl Shell {
             }) {
                 // Explorer raises the taskbar when Start opens or focus changes.
                 // Its rectangle may stay unchanged even when the logo is now behind it.
-                self.logo.above(bar, button(s), draw::logo)
+                self.logo.reveal_above(bar, button(s), draw::logo)
             } else {
                 self.logo.hide()
             }
@@ -349,7 +472,7 @@ impl Shell {
         }
     }
     pub fn animate(&mut self, target: &Levels, enabled: bool) -> bool {
-        let fading = self.start.fade() | self.tray.fade();
+        let fading = self.start.fade() | self.tray.fade() | self.logo.fade();
         let dt = self.previous.elapsed().as_secs_f32().min(0.085);
         self.previous = Instant::now();
         let Some(r) = self.span.filter(|r| enabled && r.w > 320) else {
@@ -386,6 +509,23 @@ mod tests {
         assert!(spans_workspace(Rect::new(-8, -8, 2576, 1408), bar));
         assert!(!spans_workspace(Rect::new(0, 0, 1280, 1392), bar));
         assert!(!spans_workspace(Rect::new(2560, 0, 2560, 1392), bar));
+    }
+    #[test]
+    fn suppress_duplicate_while_explorer_recenters() {
+        let mut a = Anchor::default();
+        let t = Instant::now();
+        let at = |ms| t + std::time::Duration::from_millis(ms);
+        let old = Some(Rect::new(815, 1392, 45, 48));
+        let new = Some(Rect::new(793, 1392, 45, 48));
+        assert!(!a.ready(old, t, true));
+        assert!(a.ready(old, at(210), true));
+        assert!(!a.ready(new, at(230), true));
+        assert!(!a.ready(new, at(350), true));
+        assert!(!a.ready(old, at(370), true));
+        assert!(!a.ready(old, at(480), true));
+        assert!(a.ready(old, at(575), true));
+        assert!(a.ready(new, at(580), false));
+        assert!(!a.ready(None, at(590), false));
     }
     #[test]
     fn follows_start_after_login() {

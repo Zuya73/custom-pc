@@ -1,6 +1,6 @@
 use crate::{
     audio,
-    config::{Rect, Settings, SCALES},
+    config::{PanelMode, Rect, Settings, SCALES},
     draw,
     layer::*,
     metrics::Metrics,
@@ -23,8 +23,15 @@ use windows_sys::{
     },
 };
 
+pub(crate) const START_MOVED: u32 = WM_APP + 11;
+pub(crate) const SWITCH_PANEL: u32 = WM_APP + 12;
 const TRAY: u32 = WM_APP + 10;
 enum Event {
+    Click(HWND, POINT),
+    Key(HWND, u32),
+    Char(HWND, char),
+    Mode(PanelMode),
+    Launcher,
     Down(HWND, POINT),
     Up,
     Move(POINT),
@@ -38,14 +45,29 @@ thread_local! { static EVENTS:RefCell<Vec<Event>>=const{RefCell::new(Vec::new())
 unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let event = match msg {
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
+        WM_KEYDOWN => Event::Key(h, wp as u32),
+        WM_CHAR => Event::Char(h, char::from_u32(wp as u32).unwrap_or_default()),
+        WM_MOUSEWHEEL => Event::Key(h, if ((wp >> 16) as i16) > 0 { 0x21 } else { 0x22 }),
+        WM_HOTKEY if wp == 41 => Event::Mode(PanelMode::Stock),
+        WM_HOTKEY if wp == 42 => Event::Launcher,
+        SWITCH_PANEL => Event::Mode(if wp == 1 {
+            PanelMode::Custom
+        } else {
+            PanelMode::Stock
+        }),
         WM_LBUTTONDOWN => Event::Down(h, cursor()),
         WM_MOUSEMOVE => Event::Move(cursor()),
         WM_LBUTTONUP => {
-            EVENTS.with(|q| q.borrow_mut().push(Event::Move(cursor())));
+            EVENTS.with(|q| {
+                let mut events = q.borrow_mut();
+                events.push(Event::Click(h, cursor()));
+                events.push(Event::Move(cursor()));
+            });
             Event::Up
         }
         WM_CAPTURECHANGED => Event::Up,
         WM_RBUTTONUP => Event::Menu(h),
+        WM_CLOSE if GetWindowLongPtrW(h, GWLP_USERDATA) == 1 => Event::Key(h, 27),
         WM_CLOSE | WM_ENDSESSION if msg == WM_CLOSE || wp != 0 => {
             PostQuitMessage(0);
             return 0;
@@ -113,6 +135,31 @@ fn popup(
 ) -> usize {
     unsafe {
         let menu = CreatePopupMenu();
+        if panel.is_none() {
+            item(menu, 20, "Диспетчер задач", false);
+            item(menu, 21, "Параметры Windows", false);
+            item(menu, 22, "Проводник", false);
+            divider(menu);
+        }
+        item(
+            menu,
+            17,
+            "Панель Neon Tokyo",
+            cfg.panel_mode == PanelMode::Custom,
+        );
+        item(
+            menu,
+            18,
+            "Штатная панель Windows\tCtrl+Alt+F12",
+            cfg.panel_mode == PanelMode::Stock,
+        );
+        item(
+            menu,
+            19,
+            "Панель Windows с обводкой",
+            cfg.panel_mode == PanelMode::Classic,
+        );
+        divider(menu);
         if let Some(i) = panel {
             item(
                 menu,
@@ -203,7 +250,9 @@ fn popup(
                 (15, "Эквалайзер над панелью", cfg.audio),
                 (16, "Только при воспроизведении медиа", cfg.media_only),
             ] {
-                item(menu, id, name, on)
+                if id >= 15 || cfg.panel_mode == PanelMode::Classic {
+                    item(menu, id, name, on)
+                }
             }
             if cfg.audio {
                 let status = match (audio.ready, audio.error) {
@@ -338,6 +387,7 @@ struct App {
     weather: Weather,
     music: crate::music::Music,
     shell: Shell,
+    dock: crate::dock::Dock,
     audio: audio::Shared,
     stats: crate::metrics::Snapshot,
     drag: Option<(usize, i32, i32)>,
@@ -367,6 +417,7 @@ impl App {
             weather: Weather::new(),
             music: crate::music::Music::new(),
             shell: Shell::new(),
+            dock: crate::dock::Dock::new(),
             audio,
             stats,
             drag: None,
@@ -518,6 +569,32 @@ impl App {
                 PostQuitMessage(0);
                 return;
             },
+            17..=19 => {
+                self.mode(match cmd {
+                    17 => PanelMode::Custom,
+                    18 => PanelMode::Stock,
+                    _ => PanelMode::Classic,
+                });
+                return;
+            }
+            20..=22 => {
+                unsafe {
+                    let target = match cmd {
+                        20 => w!("taskmgr.exe"),
+                        21 => w!("ms-settings:"),
+                        _ => w!("explorer.exe"),
+                    };
+                    ShellExecuteW(
+                        null_mut(),
+                        w!("open"),
+                        target,
+                        null(),
+                        null(),
+                        SW_SHOWNORMAL,
+                    );
+                }
+                return;
+            }
             10 => cfg.dock = !cfg.dock,
             11 => cfg.islands = !cfg.islands,
             12 => cfg.start = !cfg.start,
@@ -536,8 +613,58 @@ impl App {
         self.save();
         self.repaint();
     }
+    fn panel_keys(&self) {
+        let owner = self.widgets[0].hwnd;
+        unsafe {
+            UnregisterHotKey(owner, 41);
+            UnregisterHotKey(owner, 42);
+            if self.cfg.panel_mode != PanelMode::Stock {
+                RegisterHotKey(
+                    owner,
+                    41,
+                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                    VK_F12 as u32,
+                );
+            }
+            if self.cfg.panel_mode == PanelMode::Custom {
+                RegisterHotKey(
+                    owner,
+                    42,
+                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                    VK_SPACE as u32,
+                );
+            }
+        }
+    }
+    fn mode(&mut self, mode: PanelMode) {
+        self.cfg.panel_mode = mode;
+        self.panel_keys();
+        self.dock.hide();
+        self.shell.clean(None);
+        self.save();
+        self.panel_tick();
+    }
+    fn panel_tick(&mut self) {
+        match self.cfg.panel_mode {
+            PanelMode::Classic => self.shell.tick(&self.cfg),
+            PanelMode::Custom => {
+                let span = self.dock.tick(self.weather.value.as_ref());
+                self.shell.clean(span);
+            }
+            PanelMode::Stock => self.shell.clean(None),
+        }
+    }
     fn handle(&mut self, e: Event) {
         match e {
+            Event::Click(h, p) => self.dock.click(h, p, &self.fonts),
+            Event::Key(h, k) => self.dock.key(h, k),
+            Event::Char(h, c) => self.dock.character(h, c),
+            Event::Mode(m) => self.mode(m),
+            Event::Launcher => {
+                if self.cfg.panel_mode == PanelMode::Custom {
+                    self.dock.toggle(false, &self.fonts)
+                }
+            }
             Event::Show => self.show(),
             Event::Taskbar => self.tray.add(),
             Event::Down(h, p) => {
@@ -582,7 +709,11 @@ impl App {
                     }
                 }
             }
-            Event::Menu(h) => self.menu(h),
+            Event::Menu(h) => {
+                if !self.dock.context(h) {
+                    self.menu(h)
+                }
+            }
         }
     }
     fn tick(&mut self) {
@@ -617,7 +748,7 @@ impl App {
                 if front { HWND_TOP } else { HWND_BOTTOM },
             );
         }
-        self.shell.tick(&self.cfg);
+        self.panel_tick();
     }
 }
 pub fn run(fonts: draw::Fonts, smoke: bool) -> bool {
@@ -630,6 +761,7 @@ pub fn run(fonts: draw::Fonts, smoke: bool) -> bool {
         let mut last = None;
         let mut interval = 45;
         let owner = app.widgets[0].hwnd;
+        app.panel_keys();
         if SetTimer(owner, 1, interval, None) == 0 {
             return false;
         }
@@ -644,15 +776,24 @@ pub fn run(fonts: draw::Fonts, smoke: bool) -> bool {
             for event in EVENTS.with(|q| mem::take(&mut *q.borrow_mut())) {
                 app.handle(event)
             }
+            if msg.message == START_MOVED && app.cfg.panel_mode == PanelMode::Classic {
+                app.shell.tick(&app.cfg);
+            }
             if msg.message == WM_TIMER {
                 if last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(40)) {
                     app.tick();
                     last = Some(Instant::now());
+                } else if app.cfg.panel_mode == PanelMode::Classic && app.shell.tracking() {
+                    app.shell.tick(&app.cfg);
                 }
                 let levels = app.audio.lock().unwrap().levels;
                 let active = app.shell.animate(&levels, app.cfg.audio);
-                let animating = app.animate_cards();
-                let next = if active || animating { 16 } else { 45 };
+                let animating = app.animate_cards() | app.dock.animate(&app.fonts);
+                let next = if active || animating || app.shell.tracking() {
+                    16
+                } else {
+                    45
+                };
                 if next != interval {
                     interval = next;
                     SetTimer(owner, 1, interval, None);
@@ -662,6 +803,8 @@ pub fn run(fonts: draw::Fonts, smoke: bool) -> bool {
                 }
             }
         }
+        UnregisterHotKey(owner, 41);
+        UnregisterHotKey(owner, 42);
         KillTimer(owner, 1);
         if smoke {
             let ok = app.audio.lock().unwrap().ready && app.widgets.iter().all(|w| visible(w.hwnd));

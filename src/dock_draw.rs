@@ -1,0 +1,488 @@
+use crate::{
+    dock_apps::App,
+    draw::{
+        edge, fill, gradient, line, local, round, solid, text, Fonts, ICE, LILAC, PALE, PINK, WHITE,
+    },
+};
+use tiny_skia::{PathBuilder, Pixmap, PixmapPaint, Transform};
+
+fn plate(width: u32) -> Pixmap {
+    let mut b = Pixmap::new(width, 48).unwrap();
+    let w = width as f32;
+    let t = Transform::identity();
+    let p = round(2., 2., w - 4., 44., 16.);
+    line(&mut b, &p, &solid([187, 108, 239, 53]), 4., t);
+    fill(
+        &mut b,
+        &p,
+        &gradient(
+            0.,
+            0.,
+            w,
+            48.,
+            &[
+                [39, 23, 55, 246],
+                [26, 16, 40, 246],
+                [35, 18, 44, 246],
+                [18, 13, 31, 246],
+            ],
+        ),
+        t,
+    );
+    fill(
+        &mut b,
+        &p,
+        &gradient(
+            0.,
+            2.,
+            0.,
+            44.,
+            &[[233, 199, 255, 12], [0, 0, 0, 0], [7, 4, 19, 55]],
+        ),
+        t,
+    );
+    line(&mut b, &p, &edge(w, 48.), 1.6, t);
+    b
+}
+
+fn highlight(b: &mut Pixmap, x: f32, w: f32, k: f32) {
+    if k <= 0. {
+        return;
+    }
+    let t = Transform::identity();
+    let path = round(x - w / 2., 6., w, 36., 11.);
+    fill(
+        b,
+        &path,
+        &gradient(
+            x,
+            6.,
+            0.,
+            36.,
+            &[
+                [199, 171, 255, (59. * k) as u8],
+                [203, 108, 222, (26. * k) as u8],
+            ],
+        ),
+        t,
+    );
+    line(b, &path, &solid([232, 193, 255, (48. * k) as u8]), 1., t);
+}
+fn indicator(b: &mut Pixmap, x: f32, active: bool) {
+    let t = Transform::identity();
+    if active {
+        fill(
+            b,
+            &round(x - 12., 39., 24., 5., 2.5),
+            &solid([233, 92, 213, 45]),
+            t,
+        );
+        fill(
+            b,
+            &round(x - 10., 40., 20., 3., 1.5),
+            &gradient(x - 10., 40., 20., 0., &[ICE, LILAC, PINK]),
+            t,
+        )
+    } else {
+        fill(
+            b,
+            &round(x - 3., 40., 6., 2.5, 1.25),
+            &solid([210, 193, 243, 185]),
+            t,
+        )
+    }
+}
+fn hover_value(hover: Option<usize>, progress: f32, i: usize) -> f32 {
+    if hover == Some(i) {
+        progress.clamp(0., 1.)
+    } else {
+        0.
+    }
+}
+pub fn dock(
+    fonts: &Fonts,
+    apps: &[App],
+    hover: Option<usize>,
+    progress: f32,
+    open: bool,
+) -> Pixmap {
+    let mut b = plate(108 + 44 * apps.len() as u32);
+    let t = Transform::identity();
+    let k = hover_value(hover, progress, 0);
+    highlight(&mut b, 32., 38., if open { 1. } else { k });
+    let win = Transform::from_translate(0., -2. * k);
+    let paint = gradient(
+        20.,
+        12.,
+        24.,
+        24.,
+        &[[222, 199, 255, 255], LILAC, [230, 120, 238, 255], PINK],
+    );
+    for x in [18., 33.] {
+        for y in [9., 24.] {
+            fill(&mut b, &round(x, y, 13., 13., 0.9), &paint, win)
+        }
+    }
+    if open {
+        indicator(&mut b, 32., true)
+    }
+    let k = hover_value(hover, progress, 1);
+    highlight(&mut b, 76., 38., k);
+    let lift = Transform::from_translate(0., -2. * k);
+    let ink = solid(PALE);
+    line(
+        &mut b,
+        &PathBuilder::from_circle(74., 22., 7.).unwrap(),
+        &ink,
+        2.,
+        lift,
+    );
+    let mut handle = PathBuilder::new();
+    handle.move_to(79., 27.);
+    handle.line_to(85., 33.);
+    line(&mut b, &handle.finish().unwrap(), &ink, 2.4, lift);
+    for (i, app) in apps.iter().enumerate() {
+        let x = 120. + 44. * i as f32;
+        let k = hover_value(hover, progress, i + 2);
+        highlight(&mut b, x, 38., if app.active { 0.63 + 0.37 * k } else { k });
+        let y = 23. - (2. * k).round();
+        if let Some(icon) = &app.icon {
+            b.draw_pixmap(
+                x as i32 - 16,
+                y as i32 - 16,
+                icon.as_ref(),
+                &PixmapPaint::default(),
+                t,
+                None,
+            )
+        } else {
+            fill(
+                &mut b,
+                &round(x - 12., y - 12., 24., 24., 7.),
+                &gradient(
+                    x - 12.,
+                    y - 12.,
+                    24.,
+                    24.,
+                    &[[95, 77, 165, 255], [154, 53, 133, 255]],
+                ),
+                t,
+            );
+            let initial = app
+                .name
+                .trim()
+                .chars()
+                .next()
+                .unwrap_or('·')
+                .to_uppercase()
+                .take(1)
+                .collect::<String>();
+            text(&mut b, &fonts.semibold, &initial, (x, y), 14., 0., WHITE)
+        }
+        if app.running || app.active {
+            indicator(&mut b, x, app.active)
+        }
+    }
+    b
+}
+
+pub fn tray(fonts: &Fonts, hover: Option<usize>, progress: f32) -> Pixmap {
+    let mut b = plate(254);
+    let t = Transform::identity();
+    fill(
+        &mut b,
+        &round(169., 11., 1., 26., 0.5),
+        &solid([191, 150, 230, 76]),
+        t,
+    );
+    for (i, x) in [26., 68., 108., 150., 206.].into_iter().enumerate() {
+        let k = hover_value(hover, progress, i);
+        highlight(&mut b, x, if i == 4 { 70. } else { 34. }, k);
+        if i == 4 {
+            let now = local();
+            text(
+                &mut b,
+                &fonts.semibold,
+                &now.format("%H:%M").to_string(),
+                (x, 16. - k),
+                14.,
+                0.3,
+                WHITE,
+            );
+            text(
+                &mut b,
+                &fonts.semibold,
+                &now.format("%d.%m.%Y").to_string(),
+                (x, 32. - k),
+                11.,
+                0.1,
+                PALE,
+            );
+            continue;
+        }
+        let tr = Transform::from_translate(x, 24. - 2. * k);
+        let ink = solid(if k > 0.5 { WHITE } else { PALE });
+        let mut p = PathBuilder::new();
+        match i {
+            0 => {
+                p.move_to(-5., 2.);
+                p.line_to(0., -3.);
+                p.line_to(5., 2.);
+            }
+            1 => {
+                line(&mut b, &round(-8., -7., 16., 11., 2.), &ink, 1.55, tr);
+                p.move_to(0., 4.);
+                p.line_to(0., 7.);
+                p.move_to(-4., 7.);
+                p.line_to(4., 7.);
+            }
+            2 => {
+                p.move_to(-8., -3.);
+                p.line_to(-5., -3.);
+                p.line_to(-1., -7.);
+                p.line_to(-1., 7.);
+                p.line_to(-5., 3.);
+                p.line_to(-8., 3.);
+                p.close();
+                p.move_to(2., -3.);
+                p.cubic_to(4., -1.6, 4., 1.6, 2., 3.);
+                p.move_to(5., -6.);
+                p.cubic_to(9., -3., 9., 3., 5., 6.);
+            }
+            _ => {
+                p.move_to(-7., 5.);
+                p.cubic_to(-3., 0., -8., -7., 0., -7.);
+                p.cubic_to(8., -7., 3., 0., 7., 5.);
+                p.close();
+                p.move_to(-1.7, 7.5);
+                p.quad_to(0., 9., 1.7, 7.5);
+                p.move_to(0., -8.5);
+                p.line_to(0., -7.);
+            }
+        }
+        line(
+            &mut b,
+            &p.finish().unwrap(),
+            &ink,
+            if i == 0 { 1.9 } else { 1.55 },
+            tr,
+        );
+    }
+    b
+}
+
+fn sky_icon(b: &mut Pixmap, condition: &str) {
+    use crate::draw::circle;
+    let t = Transform::identity();
+    let c = condition.to_lowercase();
+    let snow = c.contains("снег") || c.contains("метел");
+    let rain = c.contains("дожд") || c.contains("лив") || c.contains("морос");
+    let storm = c.contains("гроз");
+    let clear = c.contains("ясно") || c.contains("малообл") || c.contains("проясн");
+    if clear {
+        let (x, y) = if c.contains("ясно") {
+            (31., 24.)
+        } else {
+            (35., 20.)
+        };
+        let sun = [255, 197, 121, 255];
+        circle(b, x, y, 6., sun, t);
+        for i in 0..8 {
+            let a = i as f32 * std::f32::consts::FRAC_PI_4;
+            circle(b, x + a.cos() * 9.7, y + a.sin() * 9.7, 1.3, sun, t);
+        }
+        if c.contains("ясно") {
+            return;
+        }
+    }
+    let wet = rain || snow || storm;
+    let y = if wet { 28. } else { 31. };
+    let mut p = PathBuilder::new();
+    p.move_to(24., y);
+    p.cubic_to(16., y, 17., y - 10., 24., y - 10.);
+    p.cubic_to(26., y - 19., 38., y - 17., 38., y - 10.);
+    p.cubic_to(46., y - 10., 46., y, 38., y);
+    p.close();
+    fill(
+        b,
+        &p.finish().unwrap(),
+        &gradient(25., y - 14., 7., 14., &[PALE, ICE]),
+        t,
+    );
+    if storm {
+        let mut p = PathBuilder::new();
+        p.move_to(31., 26.);
+        p.line_to(35., 26.);
+        p.line_to(32., 30.);
+        p.line_to(35., 30.);
+        p.line_to(28., 38.);
+        p.line_to(30., 32.);
+        p.line_to(27., 32.);
+        p.close();
+        fill(b, &p.finish().unwrap(), &solid([255, 205, 120, 255]), t);
+    } else if wet {
+        for x in [25., 31., 37.] {
+            if snow {
+                circle(b, x, 32.5, 1.35, WHITE, t)
+            } else {
+                let mut p = PathBuilder::new();
+                p.move_to(x + 0.8, 31.);
+                p.line_to(x - 0.8, 34.);
+                line(
+                    b,
+                    &p.finish().unwrap(),
+                    &solid([124, 213, 255, 255]),
+                    1.8,
+                    t,
+                );
+            }
+        }
+    }
+}
+
+pub fn background(
+    width: i32,
+    fonts: &Fonts,
+    weather: Option<(i32, &str)>,
+    highlight: bool,
+) -> Pixmap {
+    let w = width.max(1) as u32;
+    let mut b = Pixmap::new(w, 48).unwrap();
+    let t = Transform::identity();
+    b.fill(tiny_skia::Color::from_rgba8(17, 11, 26, 255));
+    b.fill_rect(
+        tiny_skia::Rect::from_xywh(0., 0., w as f32, 48.).unwrap(),
+        &gradient(
+            0.,
+            0.,
+            w as f32,
+            0.,
+            &[
+                [28, 18, 40, 255],
+                [18, 11, 29, 255],
+                [34, 18, 41, 255],
+                [17, 12, 28, 255],
+            ],
+        ),
+        t,
+        None,
+    );
+    b.fill_rect(
+        tiny_skia::Rect::from_xywh(0., 0., w as f32, 1.).unwrap(),
+        &gradient(
+            0.,
+            0.,
+            w as f32,
+            0.,
+            &[
+                [108, 74, 148, 255],
+                [64, 42, 90, 255],
+                [129, 55, 109, 255],
+                [84, 59, 114, 255],
+            ],
+        ),
+        t,
+        None,
+    );
+    if width >= 920 {
+        let p = round(8., 5., 190., 38., 16.);
+        fill(
+            &mut b,
+            &p,
+            &gradient(8., 5., 190., 38., &[[52, 35, 74, 255], [34, 21, 49, 255]]),
+            t,
+        );
+        if highlight {
+            fill(&mut b, &p, &solid([214, 164, 255, 32]), t);
+        }
+        line(
+            &mut b,
+            &p,
+            &if highlight {
+                edge(198., 38.)
+            } else {
+                solid([126, 89, 167, 175])
+            },
+            1.2,
+            t,
+        );
+        sky_icon(&mut b, weather.map_or("", |(_, description)| description));
+        if let Some((temp, _)) = weather {
+            let degrees = format!(
+                "{}{}°",
+                if temp < 0 { "−" } else { "" },
+                temp.unsigned_abs()
+            );
+            text(
+                &mut b,
+                &fonts.semibold,
+                &degrees,
+                (71., 24.),
+                17.,
+                0.,
+                WHITE,
+            );
+            text(
+                &mut b,
+                &fonts.semibold,
+                "Ульяновск",
+                (144., 24.),
+                14.,
+                0.1,
+                PALE,
+            );
+        } else {
+            text(
+                &mut b,
+                &fonts.semibold,
+                "Ульяновск",
+                (115., 17.),
+                13.,
+                0.,
+                WHITE,
+            );
+            text(
+                &mut b,
+                &fonts.semibold,
+                "Нет данных",
+                (115., 31.),
+                11.,
+                0.,
+                PALE,
+            );
+        }
+    }
+    b
+}
+
+pub fn tip(fonts: &Fonts, label: &str) -> Pixmap {
+    let font = &fonts.semibold;
+    let size = 13.;
+    let mut title = String::new();
+    let mut width = 0.;
+    let ellipsis = font.metrics('…', size).advance_width;
+    for ch in label.trim().chars().filter(|c| !c.is_control()) {
+        let advance = font.metrics(ch, size).advance_width;
+        if width + advance + ellipsis > 292. || title.len() > 768 {
+            title.push('…');
+            width += ellipsis;
+            break;
+        }
+        title.push(ch);
+        width += advance;
+    }
+    let w = (width.ceil() + 28.).clamp(48., 320.);
+    let mut b = Pixmap::new(w as u32, 36).unwrap();
+    let t = Transform::identity();
+    let p = round(2., 2., w - 4., 32., 11.);
+    line(&mut b, &p, &solid([15, 4, 25, 118]), 4., t);
+    fill(
+        &mut b,
+        &p,
+        &gradient(0., 0., w, 36., &[[47, 29, 67, 255], [20, 12, 33, 255]]),
+        t,
+    );
+    line(&mut b, &p, &edge(w, 36.), 1.2, t);
+    text(&mut b, font, &title, (w * 0.5, 18.), size, 0., WHITE);
+    b
+}

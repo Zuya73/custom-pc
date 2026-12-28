@@ -1,0 +1,687 @@
+//! Local Start menu. Never interpret a search string as an executable or a URI.
+use crate::{
+    dock_apps::{self, App},
+    draw::{
+        circle, edge, fill, gradient, line, round, solid, text, Fonts, Ink, ICE, LILAC, PALE, PINK,
+        WHITE,
+    },
+    layer::wide,
+};
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    fs,
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::MetadataExt,
+    },
+    path::{Path, PathBuf},
+    ptr::{null, null_mut},
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::{Duration, Instant},
+};
+use tiny_skia::{PathBuilder, Pixmap, PixmapPaint, Transform};
+use windows_sys::Win32::UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL};
+
+pub const W: i32 = 704;
+pub const H: i32 = 688;
+const QUICK: [&str; 4] = [
+    "Документы",
+    "Параметры",
+    "Диспетчер задач",
+    "Все приложения",
+];
+const T: Transform = Transform {
+    sx: 1.,
+    sy: 1.,
+    kx: 0.,
+    ky: 0.,
+    tx: 0.,
+    ty: 0.,
+};
+const MUTED: Ink = [187, 170, 213, 255];
+
+struct Entry {
+    name: String,
+    folded: String,
+    path: PathBuf,
+}
+fn folder(csidl: u32) -> Option<PathBuf> {
+    let mut buf = [0u16; 260];
+    let hr = unsafe { SHGetFolderPathW(null_mut(), csidl as i32, null_mut(), 0, buf.as_mut_ptr()) };
+    let n = buf.iter().position(|&x| x == 0)?;
+    (hr == 0 && n != 0).then(|| PathBuf::from(OsString::from_wide(&buf[..n])))
+}
+fn scan(dir: &Path, depth: u8, out: &mut Vec<Entry>) {
+    let Ok(items) = fs::read_dir(dir) else { return };
+    for f in items.flatten() {
+        let Ok(meta) = f.metadata() else { continue };
+        if meta.file_attributes() & 0x406 != 0 {
+            continue;
+        } // skip hidden/system files and reparse points
+        let path = f.path();
+        if meta.is_dir() {
+            if depth < 8
+                && !path
+                    .file_name()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("Startup"))
+            {
+                scan(&path, depth + 1, out);
+            }
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "lnk" | "appref-ms" | "exe") {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let folded = name.to_lowercase();
+        if folded.starts_with("uninstall") || folded.starts_with("удалить ") {
+            continue;
+        }
+        out.push(Entry {
+            name: name.to_owned(),
+            folded,
+            path,
+        });
+    }
+}
+enum Update {
+    Index(Vec<Entry>),
+    Icon(PathBuf, Pixmap),
+}
+fn index() -> Receiver<Update> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut entries = Vec::new();
+        for id in [CSIDL_PROGRAMS, CSIDL_COMMON_PROGRAMS] {
+            if let Some(dir) = folder(id) {
+                scan(&dir, 0, &mut entries);
+            }
+        }
+        // Some system actions do not have a Start Menu shortcut.
+        if let Some(system) = folder(CSIDL_SYSTEM) {
+            entries.push(Entry {
+                name: "Диспетчер задач".into(),
+                folded: "диспетчер задач".into(),
+                path: system.join("Taskmgr.exe"),
+            });
+        }
+        entries.push(Entry {
+            name: "Параметры".into(),
+            folded: "параметры".into(),
+            path: PathBuf::from("ms-settings:"),
+        });
+        entries.sort_by(|a, b| a.folded.cmp(&b.folded));
+        entries.dedup_by(|a, b| a.folded == b.folded);
+        let paths: Vec<_> = entries
+            .iter()
+            .filter(|e| e.path.is_absolute())
+            .map(|e| e.path.clone())
+            .collect();
+        if tx.send(Update::Index(entries)).is_err() {
+            return;
+        }
+        use windows::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+        };
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        for path in paths {
+            if let Some(icon) = dock_apps::file_icon(&path) {
+                if tx.send(Update::Icon(path, icon)).is_err() {
+                    break;
+                }
+            }
+        }
+        if com {
+            unsafe { CoUninitialize() }
+        }
+    });
+    rx
+}
+fn open(path: &Path) -> bool {
+    let target: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        ShellExecuteW(
+            null_mut(),
+            wide("open").as_ptr(),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        ) as usize
+            > 32
+    }
+}
+fn quick(i: usize) -> bool {
+    match i {
+        0 => folder(CSIDL_PERSONAL).is_some_and(|p| open(&p)),
+        1 => open(Path::new("ms-settings:")),
+        2 => folder(CSIDL_SYSTEM).is_some_and(|p| open(&p.join("Taskmgr.exe"))),
+        3 => open(Path::new("shell:AppsFolder")),
+        _ => false,
+    }
+}
+fn rank(name: &str, query: &str) -> Option<u8> {
+    if name == query {
+        Some(0)
+    } else if name.starts_with(query) {
+        Some(1)
+    } else if name.split_whitespace().any(|w| w.starts_with(query)) {
+        Some(2)
+    } else if query.split_whitespace().all(|w| name.contains(w)) {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hit {
+    Search,
+    Close,
+    Clear,
+    Pin(usize),
+    Item(usize),
+    Pins(i32),
+    Page(i32),
+    Quick(usize),
+}
+pub struct Launcher {
+    entries: Vec<Entry>,
+    icons: HashMap<PathBuf, Pixmap>,
+    updates: Receiver<Update>,
+    scanned: Instant,
+    results: Vec<usize>,
+    query: String,
+    selected: usize,
+    pins: usize,
+    hits: Vec<(Hit, [i32; 4])>,
+    dirty: bool,
+    loading: bool,
+    focus: bool,
+    failed: bool,
+}
+impl Launcher {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            icons: HashMap::new(),
+            updates: index(),
+            scanned: Instant::now(),
+            results: Vec::new(),
+            query: String::new(),
+            selected: 0,
+            pins: 0,
+            hits: Vec::new(),
+            dirty: true,
+            loading: true,
+            focus: false,
+            failed: false,
+        }
+    }
+    pub fn show(&mut self, search: bool) {
+        if self.scanned.elapsed() > Duration::from_secs(120) {
+            self.updates = index();
+            self.scanned = Instant::now();
+            self.loading = true;
+        }
+        self.hits.clear();
+        self.query.clear();
+        self.pins = 0;
+        self.focus = search;
+        self.filter();
+    }
+    fn filter(&mut self) {
+        let q = self.query.trim().to_lowercase();
+        let mut matches: Vec<_> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| rank(&e.folded, &q).map(|r| (r, i)))
+            .collect();
+        matches.sort_unstable();
+        self.results = matches.into_iter().map(|(_, i)| i).collect();
+        self.selected = 0;
+        self.failed = false;
+        self.dirty = true;
+    }
+    fn per_page(&self) -> usize {
+        if self.query.is_empty() {
+            12
+        } else {
+            18
+        }
+    }
+    fn page(&mut self, delta: i32) {
+        let n = self.per_page();
+        let pages = self.results.len().div_ceil(n).max(1);
+        self.selected = (self.selected / n)
+            .saturating_add_signed(delta as isize)
+            .min(pages - 1)
+            * n;
+        self.dirty = true;
+    }
+    pub fn tick(&mut self) -> bool {
+        while let Ok(update) = self.updates.try_recv() {
+            match update {
+                Update::Index(entries) => {
+                    self.entries = entries;
+                    self.icons.clear();
+                    self.loading = false;
+                    self.filter();
+                }
+                Update::Icon(path, icon) => {
+                    self.icons.insert(path, icon);
+                    self.dirty = true;
+                }
+            }
+        }
+        std::mem::take(&mut self.dirty)
+    }
+    fn launch(&mut self, i: usize) -> bool {
+        let Some(&j) = self.results.get(i) else {
+            return false;
+        };
+        self.failed = !open(&self.entries[j].path);
+        self.dirty = true;
+        !self.failed
+    }
+    pub fn key(&mut self, vk: u32) -> bool {
+        let last = self.results.len().saturating_sub(1);
+        self.failed = false;
+        match vk {
+            0x1b => return true,
+            0x0d => return self.launch(self.selected),
+            8 => {
+                self.query.pop();
+                self.filter()
+            }
+            0x21 => self.page(-1),
+            0x22 => self.page(1),
+            0x24 => self.selected = 0,
+            0x23 => self.selected = last,
+            0x25 => self.selected = self.selected.saturating_sub(1),
+            0x27 => self.selected = (self.selected + 1).min(last),
+            0x26 => self.selected = self.selected.saturating_sub(2),
+            0x28 => self.selected = (self.selected + 2).min(last),
+            _ => return false,
+        }
+        self.dirty = true;
+        false
+    }
+    pub fn character(&mut self, ch: char) {
+        if !ch.is_control() && self.query.chars().count() < 96 {
+            self.focus = true;
+            self.query.push(ch);
+            self.filter();
+        }
+    }
+    pub fn click(&mut self, x: i32, y: i32, apps: &[App]) -> bool {
+        self.dirty = true;
+        let hit = self
+            .hits
+            .iter()
+            .rev()
+            .find(|(_, r)| within(*r, (x, y)))
+            .map(|(h, _)| *h);
+        self.failed = false;
+        match hit {
+            Some(Hit::Search) => self.focus = true,
+            Some(Hit::Close) => return true,
+            Some(Hit::Clear) => {
+                self.query.clear();
+                self.filter()
+            }
+            Some(Hit::Pin(i)) => {
+                if let Some(app) = apps.get(i) {
+                    dock_apps::activate(app);
+                    return true;
+                }
+            }
+            Some(Hit::Pins(delta)) => {
+                self.pins = self
+                    .pins
+                    .saturating_add_signed(delta as isize)
+                    .min(apps.len().saturating_sub(1) / 6)
+            }
+            Some(Hit::Page(delta)) => self.page(delta),
+            Some(Hit::Item(i)) => return self.launch(i),
+            Some(Hit::Quick(i)) => {
+                self.failed = !quick(i);
+                return !self.failed;
+            }
+            None => {}
+        }
+        false
+    }
+    pub fn draw(&mut self, fonts: &Fonts, apps: &[App], cursor: Option<(i32, i32)>) -> Pixmap {
+        let mut b = Pixmap::new(W as u32, H as u32).unwrap();
+        let body = round(4., 4., W as f32 - 8., H as f32 - 8., 23.);
+        fill(
+            &mut b,
+            &body,
+            &gradient(
+                20.,
+                0.,
+                352.,
+                680.,
+                &[[46, 27, 65, 253], [26, 18, 44, 253], [17, 13, 31, 253]],
+            ),
+            T,
+        );
+        line(&mut b, &body, &edge(W as f32, H as f32), 1.6, T);
+        self.hits.clear();
+        let n = self.per_page();
+        let mut hit = |kind, rect| {
+            self.hits.push((kind, rect));
+            cursor.is_some_and(|p| within(rect, p))
+        };
+        let hover = hit(Hit::Search, [28, 24, 648, 47]);
+        let search = round(28., 24., 648., 47., 15.);
+        fill(&mut b, &search, &solid([17, 12, 32, 235]), T);
+        line(
+            &mut b,
+            &search,
+            &solid(if self.focus || hover {
+                LILAC
+            } else {
+                [106, 79, 141, 255]
+            }),
+            1.2,
+            T,
+        );
+        line(
+            &mut b,
+            &PathBuilder::from_circle(48., 46., 7.).unwrap(),
+            &solid(PINK),
+            2.,
+            T,
+        );
+        stroke(&mut b, &[(53., 51.), (58., 56.)], PINK);
+        if self.query.is_empty() {
+            label(&mut b, fonts, "Поиск приложений", (73, 47, 520), 16., MUTED);
+            let ink = if hit(Hit::Close, [626, 27, 45, 41]) {
+                PINK
+            } else {
+                LILAC
+            };
+            text(&mut b, &fonts.semibold, "Esc", (647., 47.), 13., 0., ink);
+            if self.focus {
+                stroke(&mut b, &[(69., 39.), (69., 55.)], PINK)
+            }
+        } else {
+            let mut visible = self.query.as_str();
+            while width(fonts, visible, 16.) > 536. {
+                visible = &visible[visible.chars().next().unwrap().len_utf8()..]
+            }
+            label(&mut b, fonts, visible, (73, 47, 552), 16., WHITE);
+            let x = 76. + width(fonts, visible, 16.);
+            stroke(&mut b, &[(x, 38.), (x, 56.)], PINK);
+            let c = if hit(Hit::Clear, [628, 28, 44, 39]) {
+                PINK
+            } else {
+                PALE
+            };
+            stroke(&mut b, &[(645., 42.), (655., 52.)], c);
+            stroke(&mut b, &[(645., 52.), (655., 42.)], c);
+        }
+        let top = if self.query.is_empty() && !apps.is_empty() {
+            label(&mut b, fonts, "На панели", (32, 106, 420), 16., WHITE);
+            self.pins = self.pins.min(apps.len().saturating_sub(1) / 6);
+            let pages = apps.len().div_ceil(6);
+            if pages > 1 {
+                pager(&mut b, fonts, 106, self.pins, pages, |d, r| {
+                    hit(Hit::Pins(d), r)
+                })
+            }
+            for (j, a) in apps.iter().enumerate().skip(self.pins * 6).take(6) {
+                let x = 30 + (j % 6) as i32 * 108;
+                let hot = hit(Hit::Pin(j), [x, 128, 104, 87]);
+                tile(&mut b, [x, 128, 104, 87], hot, false);
+                icon(&mut b, fonts, a.icon.as_ref(), &a.name, x + 52, 157);
+                let name = short(fonts, &a.name, 94., 13.);
+                text(
+                    &mut b,
+                    &fonts.semibold,
+                    &name,
+                    ((x + 52) as f32, 193.),
+                    13.,
+                    0.,
+                    if hot { WHITE } else { PALE },
+                );
+            }
+            268
+        } else if self.query.is_empty() {
+            150
+        } else {
+            124
+        };
+        let page = self.selected / n;
+        let pages = self.results.len().div_ceil(n);
+        let heading = if self.failed {
+            "Не удалось открыть приложение"
+        } else if self.query.is_empty() {
+            "Приложения"
+        } else {
+            "Результаты поиска"
+        };
+        label(
+            &mut b,
+            fonts,
+            heading,
+            (32, top - 25, 480),
+            16.,
+            if self.failed { PINK } else { WHITE },
+        );
+        if pages > 1 {
+            pager(&mut b, fonts, top - 25, page, pages, |d, r| {
+                hit(Hit::Page(d), r)
+            })
+        }
+        if self.results.is_empty() {
+            text(
+                &mut b,
+                &fonts.semibold,
+                if self.loading {
+                    "Загрузка приложений…"
+                } else {
+                    "Ничего не найдено"
+                },
+                (352., (top + 110) as f32),
+                17.,
+                0.,
+                MUTED,
+            );
+        }
+        for (k, &idx) in self.results.iter().enumerate().skip(page * n).take(n) {
+            let j = k % n;
+            let x = 30 + (j % 2) as i32 * 326;
+            let y = top + (j / 2) as i32 * 53;
+            let item = &self.entries[idx];
+            let rect = [x, y, 318, 48];
+            let hot = hit(Hit::Item(k), rect);
+            let selected = k == self.selected;
+            if hot || selected {
+                tile(&mut b, rect, hot, selected)
+            }
+            icon(
+                &mut b,
+                fonts,
+                self.icons.get(&item.path),
+                &item.name,
+                x + 28,
+                y + 24,
+            );
+            label(
+                &mut b,
+                fonts,
+                &item.name,
+                (x + 56, y + 24, 250),
+                15.,
+                if hot || selected { WHITE } else { PALE },
+            );
+        }
+        fill(&mut b, &round(28., 610., 648., 1., 0.5), &edge(648., 1.), T);
+        for (i, &name) in QUICK.iter().enumerate() {
+            let x = 30 + i as i32 * 163;
+            let rect = [x, 624, 155, 44];
+            let hot = hit(Hit::Quick(i), rect);
+            tile(&mut b, rect, hot, false);
+            text(
+                &mut b,
+                &fonts.semibold,
+                name,
+                ((x + 77) as f32, 646.),
+                14.,
+                0.,
+                if hot {
+                    WHITE
+                } else {
+                    [ICE, LILAC, PALE, PINK][i]
+                },
+            );
+        }
+        b
+    }
+}
+fn within([x, y, w, h]: [i32; 4], (a, b): (i32, i32)) -> bool {
+    a >= x && a < x + w && b >= y && b < y + h
+}
+fn width(f: &Fonts, s: &str, size: f32) -> f32 {
+    s.chars()
+        .map(|ch| f.semibold.metrics(ch, size).advance_width)
+        .sum()
+}
+fn short(f: &Fonts, s: &str, max: f32, size: f32) -> String {
+    if width(f, s, size) <= max {
+        return s.to_owned();
+    }
+    let mut left = max - width(f, "…", size);
+    let mut out: String = s
+        .chars()
+        .take_while(|&ch| {
+            left -= f.semibold.metrics(ch, size).advance_width;
+            left >= 0.
+        })
+        .collect();
+    out.push('…');
+    out
+}
+fn label(b: &mut Pixmap, f: &Fonts, s: &str, (x, y, max): (i32, i32, i32), size: f32, c: Ink) {
+    let display = s.replace(|ch: char| f.semibold.lookup_glyph_index(ch) == 0, " ");
+    let s = short(f, &display, max as f32, size);
+    text(
+        b,
+        &f.semibold,
+        &s,
+        (x as f32 + width(f, &s, size) * 0.5, y as f32),
+        size,
+        0.,
+        c,
+    )
+}
+fn icon(b: &mut Pixmap, f: &Fonts, img: Option<&Pixmap>, name: &str, x: i32, y: i32) {
+    if let Some(img) = img {
+        let t = Transform::from_scale(32. / img.width() as f32, 32. / img.height() as f32)
+            .post_translate((x - 16) as f32, (y - 16) as f32);
+        b.draw_pixmap(0, 0, img.as_ref(), &PixmapPaint::default(), t, None)
+    } else {
+        fill(
+            b,
+            &round((x - 16) as f32, (y - 16) as f32, 32., 32., 8.),
+            &solid([85, 58, 120, 255]),
+            T,
+        );
+        text(
+            b,
+            &f.semibold,
+            &name.chars().take(1).collect::<String>(),
+            (x as f32, y as f32),
+            14.,
+            0.,
+            PALE,
+        )
+    }
+}
+fn tile(b: &mut Pixmap, [x, y, w, h]: [i32; 4], hot: bool, selected: bool) {
+    let rect = round(x as f32, y as f32, w as f32, h as f32, 11.);
+    fill(
+        b,
+        &rect,
+        &solid(if hot {
+            [100, 70, 152, 188]
+        } else if selected {
+            [84, 60, 130, 165]
+        } else {
+            [116, 87, 152, 43]
+        }),
+        T,
+    );
+    if selected {
+        fill(
+            b,
+            &round(x as f32 + 1., y as f32 + 14., 3., 20., 1.5),
+            &solid(PINK),
+            T,
+        )
+    }
+}
+fn stroke(b: &mut Pixmap, points: &[(f32, f32)], c: Ink) {
+    let mut p = PathBuilder::new();
+    p.move_to(points[0].0, points[0].1);
+    for &(x, y) in &points[1..] {
+        p.line_to(x, y);
+    }
+    line(b, &p.finish().unwrap(), &solid(c), 1.8, T)
+}
+fn pager(
+    b: &mut Pixmap,
+    f: &Fonts,
+    y: i32,
+    page: usize,
+    pages: usize,
+    mut hit: impl FnMut(i32, [i32; 4]) -> bool,
+) {
+    text(
+        b,
+        &f.semibold,
+        &format!("{} / {}", page + 1, pages),
+        (611., y as f32),
+        13.,
+        0.,
+        PALE,
+    );
+    for (x, d, enabled) in [(557, -1, page > 0), (665, 1, page + 1 < pages)] {
+        let hot = enabled && hit(d, [x - 15, y - 15, 30, 30]);
+        let (x, y) = (x as f32, y as f32);
+        if hot {
+            circle(b, x, y, 14., [107, 76, 151, 192], T)
+        }
+        let dx = d as f32 * 2.5;
+        stroke(
+            b,
+            &[(x - dx, y - 5.), (x + dx, y), (x - dx, y + 5.)],
+            if enabled { LILAC } else { [98, 82, 120, 255] },
+        )
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn search_order() {
+        assert_eq!(rank("telegram", "telegram"), Some(0));
+        assert_eq!(rank("telegram desktop", "tele"), Some(1));
+        assert_eq!(rank("яндекс музыка", "муз"), Some(2));
+        assert_eq!(rank("visual studio code", "code vis"), Some(3));
+        assert_eq!(rank("telegram", "studio"), None);
+    }
+}

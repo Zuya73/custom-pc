@@ -37,8 +37,17 @@ impl Rect {
 pub const SCALES: [i32; 15] = [
     65, 75, 80, 85, 90, 95, 100, 105, 110, 115, 120, 125, 130, 140, 150,
 ];
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PanelMode {
+    #[default]
+    Custom,
+    Stock,
+    Classic,
+}
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Settings {
+    #[serde(default)]
+    pub panel_mode: PanelMode,
     pub panels: [Rect; 4],
     pub locked: [bool; 4],
     pub scale: i32,
@@ -53,6 +62,7 @@ pub struct Settings {
 impl Settings {
     pub fn new(area: Rect) -> Self {
         let mut s = Settings {
+            panel_mode: PanelMode::Custom,
             panels: [Rect::default(); 4],
             locked: [false; 4],
             scale: 100,

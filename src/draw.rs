@@ -7,22 +7,22 @@ use fontdue::Font;
 use std::{fs, path::PathBuf};
 use tiny_skia::*;
 
-type Ink = [u8; 4];
-const WHITE: Ink = [255, 255, 255, 255];
-const ICE: Ink = [149, 173, 255, 255];
-const LILAC: Ink = [179, 142, 255, 255];
-const PINK: Ink = [255, 87, 187, 255];
-const PALE: Ink = [231, 212, 255, 255];
-fn color([r, g, b, a]: Ink) -> Color {
+pub(crate) type Ink = [u8; 4];
+pub(crate) const WHITE: Ink = [255, 255, 255, 255];
+pub(crate) const ICE: Ink = [149, 173, 255, 255];
+pub(crate) const LILAC: Ink = [179, 142, 255, 255];
+pub(crate) const PINK: Ink = [255, 87, 187, 255];
+pub(crate) const PALE: Ink = [231, 212, 255, 255];
+pub(crate) fn color([r, g, b, a]: Ink) -> Color {
     Color::from_rgba8(r, g, b, a)
 }
-fn solid(c: Ink) -> Paint<'static> {
+pub(crate) fn solid(c: Ink) -> Paint<'static> {
     Paint {
         shader: Shader::SolidColor(color(c)),
         ..Default::default()
     }
 }
-fn gradient(x: f32, y: f32, w: f32, h: f32, inks: &[Ink]) -> Paint<'static> {
+pub(crate) fn gradient(x: f32, y: f32, w: f32, h: f32, inks: &[Ink]) -> Paint<'static> {
     let stops = inks
         .iter()
         .enumerate()
@@ -40,7 +40,7 @@ fn gradient(x: f32, y: f32, w: f32, h: f32, inks: &[Ink]) -> Paint<'static> {
         ..Default::default()
     }
 }
-fn edge(w: f32, h: f32) -> Paint<'static> {
+pub(crate) fn edge(w: f32, h: f32) -> Paint<'static> {
     gradient(
         0.,
         0.,
@@ -55,7 +55,7 @@ fn edge(w: f32, h: f32) -> Paint<'static> {
         ],
     )
 }
-fn round(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
+pub(crate) fn round(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
     let mut p = PathBuilder::new();
     let b = y + h;
     let a = x + w;
@@ -73,7 +73,7 @@ fn round(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
     p.close();
     p.finish().unwrap()
 }
-fn line(b: &mut Pixmap, path: &Path, paint: &Paint, width: f32, t: Transform) {
+pub(crate) fn line(b: &mut Pixmap, path: &Path, paint: &Paint, width: f32, t: Transform) {
     b.stroke_path(
         path,
         paint,
@@ -86,10 +86,10 @@ fn line(b: &mut Pixmap, path: &Path, paint: &Paint, width: f32, t: Transform) {
         None,
     )
 }
-fn fill(b: &mut Pixmap, path: &Path, paint: &Paint, t: Transform) {
+pub(crate) fn fill(b: &mut Pixmap, path: &Path, paint: &Paint, t: Transform) {
     b.fill_path(path, paint, FillRule::Winding, t, None)
 }
-fn circle(b: &mut Pixmap, x: f32, y: f32, r: f32, c: Ink, t: Transform) {
+pub(crate) fn circle(b: &mut Pixmap, x: f32, y: f32, r: f32, c: Ink, t: Transform) {
     fill(b, &PathBuilder::from_circle(x, y, r).unwrap(), &solid(c), t)
 }
 pub fn local() -> NaiveDateTime {
@@ -101,8 +101,8 @@ pub fn local() -> NaiveDateTime {
         .unwrap()
 }
 pub struct Fonts {
-    light: Font,
-    semibold: Font,
+    pub(crate) light: Font,
+    pub(crate) semibold: Font,
 }
 impl Fonts {
     pub fn load() -> Option<Self> {
@@ -389,7 +389,7 @@ pub(crate) fn meters(b: &mut Pixmap, values: [f32; 3]) {
 }
 
 // Glyph masks are blended directly into the premultiplied RGBA buffer.
-fn text(
+pub(crate) fn text(
     b: &mut Pixmap,
     font: &Font,
     txt: &str,

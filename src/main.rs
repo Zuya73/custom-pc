@@ -1,7 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod audio;
 mod config;
+mod dock;
+mod dock_apps;
+mod dock_draw;
 mod draw;
+mod launcher;
 mod layer;
 mod link;
 mod metrics;
@@ -64,6 +68,30 @@ fn main() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let arg = std::env::args().nth(1).unwrap_or_default();
+    if matches!(arg.as_str(), "--stock" | "--custom") {
+        let custom = arg == "--custom";
+        unsafe {
+            let clock = FindWindowW(layer::CLASS, w!("Neon Tokyo Rust · Часы"));
+            if !clock.is_null() {
+                if PostMessageW(clock, ui::SWITCH_PANEL, usize::from(custom), 0) == 0 {
+                    std::process::exit(1)
+                }
+                return;
+            }
+        }
+        let mut cfg = config::Settings::load(layer::area());
+        cfg.panel_mode = if custom {
+            config::PanelMode::Custom
+        } else {
+            config::PanelMode::Stock
+        };
+        if cfg.save().is_err() {
+            std::process::exit(1)
+        }
+        if !custom {
+            return;
+        }
+    }
     if arg == "--stop" {
         // Use the ordinary close path so Explorer gets its previous region back.
         unsafe {

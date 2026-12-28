@@ -237,7 +237,7 @@ impl Layer {
         }
         self.present(r, alpha)
     }
-    fn present(&mut self, r: Rect, alpha: u8) -> bool {
+    pub(crate) fn present(&mut self, r: Rect, alpha: u8) -> bool {
         let Some(surface) = &self.surface else {
             return false;
         };
@@ -297,6 +297,7 @@ impl Layer {
     }
     // Insert between a shell window and the next higher window. In particular,
     // a third-party context menu must stay above the frame when focus changes.
+    #[cfg(test)]
     pub fn above(&mut self, target: HWND, r: Rect, render: impl FnOnce() -> Pixmap) {
         self.above_with_alpha(target, r, 255, render)
     }
@@ -376,7 +377,7 @@ impl Drop for Layer {
 mod tests {
     use super::*;
     #[test]
-    #[ignore = "requires running Neon Tokyo with the logo enabled"]
+    #[ignore = "requires running Neon Tokyo on the Windows desktop"]
     fn running_shell_layers() {
         let _guard = DESKTOP_TEST.lock().unwrap();
         let app = |s: &str| unsafe { FindWindowW(CLASS, wide(s).as_ptr()) };
@@ -384,6 +385,7 @@ mod tests {
         let bar = find("Shell_TrayWnd");
         let start = child(bar, "Start");
         let s = bounds(start).unwrap();
+        let dock = app("Neon · Док");
         let rect = bounds(logo).unwrap();
         println!(
             "logo {rect:?}, taskbar start {s:?}, visible={}, above={}",
@@ -395,8 +397,39 @@ mod tests {
             println!("{label} {:?} visible={}", bounds(widget), visible(widget));
             assert!(visible(widget));
         }
-        assert!(visible(logo) && higher_than(logo, bar));
-        assert_eq!((rect.x, rect.y), (s.x + 12, s.y + 13));
+        let cfg = crate::config::Settings::load(area());
+        match cfg.panel_mode {
+            crate::config::PanelMode::Custom => {
+                println!(
+                    "dock {:?} visible={} above={}",
+                    bounds(dock),
+                    visible(dock),
+                    higher_than(dock, bar)
+                );
+                assert!(visible(dock) && higher_than(dock, bar) && !visible(logo));
+                assert_eq!(bounds(dock), bounds(bar));
+                let b = bounds(bar).unwrap();
+                for x in [80, b.w / 2, b.w - 100] {
+                    unsafe {
+                        assert_eq!(WindowFromPoint(POINT { x, y: b.y + 24 }), dock);
+                    }
+                }
+            }
+            crate::config::PanelMode::Stock => {
+                assert!(
+                    visible(bar)
+                        && !visible(dock)
+                        && !visible(logo)
+                        && !visible(app("Neon · Панель"))
+                        && !visible(app("Neon · Приложения"))
+                );
+            }
+            _ if cfg.logo => {
+                assert!(visible(logo) && higher_than(logo, bar));
+                assert_eq!((rect.x, rect.y), (s.x + 12, s.y + 13));
+            }
+            _ => assert!(!visible(logo)),
+        }
     }
     static DESKTOP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
