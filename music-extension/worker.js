@@ -1,12 +1,15 @@
 const tabs = new Map();
 const actions = ['prev', 'play', 'next', 'like','shuffle','repeat','seek'];
 let native = null, timer, selected, last = '', sent = 0;
+let supportsCover=false, lastCover;
 
 function stop() {
   clearInterval(timer);
   const old = native;
   native = selected = null;
   last = '';
+  supportsCover=false;
+  lastCover=undefined;
   old?.disconnect();
 }
 
@@ -27,8 +30,11 @@ function publish() {
     json=JSON.stringify(state);
   }
   if(json.length>1000 && new TextEncoder().encode(json).length>4096)return;
-  if (json !== last || now - sent >= 1200) {
-    native.postMessage(state);
+  const cover=best[1].cover;
+  const changed=supportsCover && cover!==lastCover;
+  if (changed || json !== last || now - sent >= 1200) {
+    native.postMessage(changed?{...state,cover}:state);
+    if(changed)lastCover=cover;
     last = json;
     sent = now;
   }
@@ -45,6 +51,11 @@ function start() {
     }
   });
   port.onMessage.addListener(m => {
+    if(port===native && m.coverSize===88){
+      supportsCover=true;
+      publish();
+      return;
+    }
     const current = tabs.get(selected);
     if (!current || port !== native || Date.now() - current.time >= 3500) return;
     const i = actions.indexOf(m.action);
@@ -60,9 +71,11 @@ chrome.runtime.onConnect.addListener(p => {
   if (p.name !== 'player' || p.sender?.origin !== 'https://music.yandex.ru' ||
       p.sender.frameId !== 0) return;
   tabs.set(p, null);
-  p.onMessage.addListener(state => {
+  p.onMessage.addListener(({cover,...state}) => {
     if (!tabs.has(p)) return;
-    tabs.set(p, {state, time: Date.now()});
+    const art=cover===undefined?tabs.get(p)?.cover:
+      (typeof cover==='string' && cover.length===88*88*6?cover:null);
+    tabs.set(p, {state,cover:art||null,time: Date.now()});
     publish();
   });
   p.onDisconnect.addListener(() => {

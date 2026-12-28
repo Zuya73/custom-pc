@@ -185,12 +185,32 @@ pub fn dock(
                 .collect::<String>();
             text(&mut b, &fonts.semibold, &initial, (x, y), 14., 0., WHITE)
         }
-        if app.running || app.active {
+        if let Some(v) = app.progress {
+            fill(
+                &mut b,
+                &round(x - 16., 41., 32., 3., 1.5),
+                &solid([90, 70, 116, 255]),
+                t,
+            );
+            if v > 0 {
+                fill(
+                    &mut b,
+                    &round(x - 16., 41., (0.32 * v as f32).max(3.), 3., 1.5),
+                    &gradient(x - 16., 41., 32., 0., &[ICE, PINK]),
+                    t,
+                )
+            }
+        } else if app.running || app.active {
             indicator(&mut b, x, app.active)
         }
         // A neutral lavender count represents grouped windows, not unread items.
-        let count = app.group_count();
-        if count > 1 {
+        let alert = app.notifications > 0;
+        let count = if alert {
+            app.notifications as usize
+        } else {
+            app.group_count()
+        };
+        if alert || count > 1 {
             let value = if count > 9 {
                 "9+".to_string()
             } else {
@@ -200,7 +220,7 @@ pub fn dock(
             let cy = 11.;
             let bubble = round(cx - 8., cy - 7., 16., 14., 7.);
             line(&mut b, &bubble, &solid([26, 16, 40, 255]), 3., t);
-            fill(&mut b, &bubble, &solid(PALE), t);
+            fill(&mut b, &bubble, &solid(if alert { PINK } else { PALE }), t);
             text(
                 &mut b,
                 &fonts.semibold,
@@ -390,7 +410,7 @@ pub fn background(
     let w = width.max(1) as u32;
     let mut b = Pixmap::new(w, 48).unwrap();
     let t = Transform::identity();
-    b.fill(tiny_skia::Color::from_rgba8(17, 11, 26, 255));
+    b.fill(crate::draw::color([17, 11, 26, 255]));
     b.fill_rect(
         tiny_skia::Rect::from_xywh(0., 0., w as f32, 48.).unwrap(),
         &gradient(
@@ -525,5 +545,34 @@ pub fn tip(fonts: &Fonts, label: &str) -> Pixmap {
     );
     line(&mut b, &p, &edge(w, 36.), 1.2, t);
     text(&mut b, font, &title, (w * 0.5, 18.), size, 0., WHITE);
+    b
+}
+
+/// The middle is transparent to preserve Explorer's icon pixels and context menus.
+pub fn overflow(f: &Fonts, w: i32, h: i32, pad: i32, header: i32) -> Pixmap {
+    let mut b = Pixmap::new(w as u32, h as u32).unwrap();
+    let t = Transform::identity();
+    let p = pad as f32;
+    let width = w as f32 - 2. * p;
+    let body = round(p, p, width, h as f32 - 2. * p, 11.);
+    if header > 0 {
+        let cap = round(p, p, width, header as f32 + 5., 10.);
+        fill(
+            &mut b,
+            &cap,
+            &gradient(p, p, width, 0., &[[43, 24, 64, 255], [26, 15, 41, 255]]),
+            t,
+        );
+        text(
+            &mut b,
+            &f.semibold,
+            "Скрытые значки",
+            (w as f32 / 2., p + 15.),
+            12.,
+            0.,
+            PALE,
+        );
+    }
+    line(&mut b, &body, &edge(w as f32, h as f32), 1.7, t);
     b
 }

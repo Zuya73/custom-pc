@@ -1,5 +1,7 @@
 #[path = "dock_mixer.rs"]
 mod mixer;
+#[path = "dock_system.rs"]
+mod system;
 use super::*;
 use crate::draw::{
     circle, edge, fill, gradient, line, round, solid, text, ICE, LILAC, PALE, PINK, WHITE,
@@ -28,11 +30,15 @@ enum Action {
     Toggle,
 }
 type Level = Option<(u8, bool)>;
-fn endpoint(action: Action) -> windows::core::Result<(u8, bool)> {
+fn endpoint(action: Action, output: Option<&str>) -> windows::core::Result<(u8, bool)> {
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)?;
-        let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+        let device = if let Some(id) = output {
+            enumerator.GetDevice(windows::core::PCWSTR(wide(id).as_ptr()))?
+        } else {
+            enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia)?
+        };
         let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
         let read = || {
             volume
@@ -49,7 +55,7 @@ fn endpoint(action: Action) -> windows::core::Result<(u8, bool)> {
         Ok((read()?, volume.GetMute()?.as_bool()))
     }
 }
-fn volume_worker() -> (Sender<Action>, Receiver<Level>) {
+fn volume_worker(output: Option<String>) -> (Sender<Action>, Receiver<Level>) {
     let (cmd, rx) = channel();
     let (tx, state) = channel();
     std::thread::spawn(move || unsafe {
@@ -57,7 +63,7 @@ fn volume_worker() -> (Sender<Action>, Receiver<Level>) {
             return;
         }
         while let Ok(action) = rx.recv() {
-            if tx.send(endpoint(action).ok()).is_err() {
+            if tx.send(endpoint(action, output.as_deref()).ok()).is_err() {
                 break;
             }
         }
@@ -75,6 +81,8 @@ pub struct Flyout {
     speed: Option<(f64, f64)>,
     alpha: u8,
     volume: Level,
+    panel: Option<system::Panel>,
+    selected: Option<String>,
     mixer: Option<mixer::Mixer>,
     send: Sender<Action>,
     recv: Receiver<Level>,
@@ -88,7 +96,7 @@ pub struct Flyout {
 }
 impl Flyout {
     pub fn new() -> Self {
-        let (send, recv) = volume_worker();
+        let (send, recv) = volume_worker(None);
         let layer = Layer::new("Neon · Управление", true);
         unsafe {
             SetWindowLongPtrW(layer.hwnd, GWLP_USERDATA, 1);
@@ -102,6 +110,8 @@ impl Flyout {
             speed: None,
             alpha: 0,
             volume: None,
+            panel: None,
+            selected: None,
             mixer: None,
             send,
             recv,
@@ -137,11 +147,13 @@ impl Flyout {
     pub fn hide(&mut self) {
         self.up();
         self.mixer = None;
+        self.panel = None;
         self.layer.hide();
         self.kind = 0;
     }
     fn rect(&self, bar: Rect) -> Rect {
         let height = match self.kind {
+            6..=9 => self.panel.as_ref().map_or(187, system::Panel::height),
             5 => self.mixer.as_ref().map_or(182, mixer::Mixer::height),
             3 | 4 => 380,
             1 => 218 + self.connections.len() as i32 * 24,
@@ -156,6 +168,7 @@ impl Flyout {
         }
         self.up();
         self.mixer = (k == 5).then(mixer::Mixer::new);
+        self.panel = (6..=9).contains(&k).then(|| system::Panel::new(k));
         self.kind = k;
         if k == 1 && self.pending.is_none() {
             let (tx, rx) = channel();
@@ -169,6 +182,7 @@ impl Flyout {
         self.dirty = true;
         self.month = draw::local().date().with_day(1).unwrap();
         if k == 2 {
+            self.default_output();
             let _ = self.send.send(Action::Read);
         }
     }
@@ -180,12 +194,24 @@ impl Flyout {
             }
         }
     }
+    fn default_output(&mut self) {
+        if self.selected.take().is_some() {
+            (self.send, self.recv) = volume_worker(None);
+            self.volume = None;
+        }
+    }
     pub fn ensure_volume(&mut self) {
+        self.default_output();
         if self.kind != 2 {
             self.toggle(2);
         }
     }
     pub fn wheel(&mut self, up: bool) {
+        if let Some(panel) = self.panel.as_mut() {
+            panel.scroll(up);
+            self.dirty = true;
+            return;
+        }
         if let Some(mixer) = self.mixer.as_mut() {
             mixer.scroll(up);
             self.dirty = true;
@@ -266,6 +292,36 @@ impl Flyout {
         if self.dragging {
             return;
         }
+        if let Some(panel) = self.panel.as_mut() {
+            let action = panel.click(x, y);
+            self.dirty = true;
+            match action {
+                system::Task::None => (),
+                system::Task::Back(k) => self.toggle(k),
+                system::Task::Output(id, title) => {
+                    self.toggle(2);
+                    self.selected = Some(title);
+                    self.volume = None;
+                    (self.send, self.recv) = volume_worker(Some(id));
+                    let _ = self.send.send(Action::Read);
+                }
+                system::Task::Layout(layout) => {
+                    self.hide();
+                    if !system::request_layout(layout) {
+                        hotkey(&[VK_LWIN, VK_SPACE]);
+                    }
+                }
+                system::Task::Url(url) => {
+                    self.hide();
+                    open(url);
+                }
+                system::Task::Shortcut(keys) => {
+                    self.hide();
+                    hotkey(keys);
+                }
+            }
+            return;
+        }
         if self.kind == 5 {
             match (x, y) {
                 (16..=58, 16..=52) => self.wheel(true),
@@ -285,10 +341,7 @@ impl Flyout {
                     self.notices.clear();
                     self.dirty = true;
                 }
-                (183..=337, 325..=363) => {
-                    self.hide();
-                    hotkey(&[VK_LWIN, VK_N]);
-                }
+                (183..=337, 325..=363) => self.toggle(system::NOTICES),
                 _ => {}
             }
             return;
@@ -321,13 +374,24 @@ impl Flyout {
                 return;
             }
             (2, 104..=142, 1) => {
-                self.toggle(5);
+                if self.selected.is_some() {
+                    self.hide();
+                    open("ms-settings:sound");
+                } else {
+                    self.toggle(5);
+                }
                 return;
             }
-            (2, 104..=142, 2) => open("ms-settings:sound"),
+            (2, 104..=142, 2) => {
+                self.toggle(system::OUTPUT);
+                return;
+            }
             (1, 58..=96, 0) => open("ms-availablenetworks:"),
             (1, 58..=96, 1) => open("ms-settings:network-ethernet"),
-            (1, 58..=96, 2) => open("ms-settings:bluetooth"),
+            (1, 58..=96, 2) => {
+                self.toggle(system::BLUETOOTH);
+                return;
+            }
             (1, 104..=142, 0) => open("ms-settings:network-vpn"),
             (1, 104..=142, 1) => open("ms-settings:network-status"),
             (1, 104..=142, 2) => hotkey(&[VK_LWIN, VK_A]),
@@ -338,6 +402,9 @@ impl Flyout {
     pub fn animate(&mut self, fonts: &Fonts, bar: Rect) -> bool {
         if !self.visible() {
             return false;
+        }
+        if let Some(panel) = self.panel.as_mut() {
+            self.dirty |= panel.tick();
         }
         if let Some(mixer) = self.mixer.as_mut() {
             self.dirty |= mixer.tick();
@@ -439,6 +506,11 @@ impl Flyout {
             );
         };
         match self.kind {
+            6..=9 => {
+                if let Some(panel) = self.panel.as_ref() {
+                    panel.paint(&mut b, f, self.hover);
+                }
+            }
             5 => {
                 if let Some(mixer) = self.mixer.as_ref() {
                     mixer.paint(&mut b, f, self.hover);
@@ -453,7 +525,13 @@ impl Flyout {
                 } else {
                     format!("Громкость   ·   {volume}%")
                 };
-                text(&mut b, &f.semibold, &title, (178., 32.), 18., 0., WHITE);
+                let ty = if let Some(name) = &self.selected {
+                    crate::launcher::label(&mut b, f, name, (26, 46, 304), 13., LILAC);
+                    23.
+                } else {
+                    32.
+                };
+                text(&mut b, &f.semibold, &title, (178., ty), 18., 0., WHITE);
                 let length = volume as f32 * 3.04;
                 fill(
                     &mut b,
@@ -488,7 +566,17 @@ impl Flyout {
                     104,
                     101,
                 );
-                button(&mut b, "Микшер", 127, 104, 101);
+                button(
+                    &mut b,
+                    if self.selected.is_some() {
+                        "Параметры"
+                    } else {
+                        "Микшер"
+                    },
+                    127,
+                    104,
+                    101,
+                );
                 button(&mut b, "Устройства", 236, 104, 101);
             }
             3 => {

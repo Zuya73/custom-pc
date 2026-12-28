@@ -7,11 +7,15 @@ mod dock;
 mod dock_apps;
 mod dock_draw;
 mod draw;
+mod extras;
+mod glass;
 mod launcher;
 mod layer;
 mod link;
 mod metrics;
 mod music;
+mod osd;
+mod updates;
 
 mod notice;
 mod palette;
@@ -75,6 +79,9 @@ fn main() {
     };
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    if updates::handle_update() {
+        return;
     }
     let arg = std::env::args().nth(1).unwrap_or_default();
     if arg == "--settings" {

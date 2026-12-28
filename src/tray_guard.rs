@@ -88,7 +88,7 @@ unsafe extern "system" fn shell_event(
     _: u32,
     _: u32,
 ) {
-    if object != 0 {
+    if object != 0 && !active() {
         return;
     }
     let (dock, shell) = WATCH.get();
@@ -124,6 +124,8 @@ impl Guard {
         for event in [
             EVENT_SYSTEM_FOREGROUND,
             EVENT_OBJECT_REORDER,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_FOCUS,
             EVENT_OBJECT_SHOW,
             EVENT_OBJECT_HIDE,
         ] {

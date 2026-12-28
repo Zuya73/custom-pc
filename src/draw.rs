@@ -60,7 +60,7 @@ pub(crate) fn round(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
     let mut p = PathBuilder::new();
     let b = y + h;
     let a = x + w;
-    let r = r.min(w / 2.).min(h / 2.);
+    let r = crate::palette::radius(r).min(w / 2.).min(h / 2.);
     let k = r * 0.448;
     p.move_to(x + r, y);
     p.line_to(a - r, y);
@@ -239,7 +239,7 @@ impl Fonts {
                         };
                         label(&mut b, detail, 174., y - 6., size, PALE);
                         let hot = [stats.cpu_c, stats.gpu_c, stats.ram_c][j]
-                            .is_some_and(|v| v >= [90, 85, 65][j]);
+                            .is_some_and(|v| v >= crate::palette::threshold(j));
                         label(
                             &mut b,
                             &temp,
@@ -436,6 +436,8 @@ pub(crate) fn text(
     spacing: f32,
     c: Ink,
 ) {
+    // Glyphs bypass tiny-skia paints, so apply the active theme here once.
+    let c = crate::palette::map(c);
     let width = txt
         .chars()
         .map(|ch| font.metrics(ch, size).advance_width + spacing)
@@ -522,13 +524,30 @@ impl Fonts {
             fill(&mut b, &bg, &gradient(5., 5., 402., 100., &colors), t);
             line(&mut b, &bg, &edge(412., 154.), 1.5, t);
         }
+        let (center, available) = if let Some(album) = &m.cover {
+            let ratio = 58. / album.width() as f32;
+            b.draw_pixmap(
+                0,
+                0,
+                album.as_ref().as_ref(),
+                &PixmapPaint {
+                    quality: FilterQuality::Bicubic,
+                    ..Default::default()
+                },
+                t.pre_translate(27., 18.).pre_scale(ratio, ratio),
+                None,
+            );
+            (243., 260.)
+        } else {
+            (206., 316.)
+        };
         let mut label = |txt: &str, y: f32, size: f32, c: Ink| {
             let mut pages = Vec::new();
             let mut v = String::new();
             let mut width = 0.;
             for ch in txt.chars().filter(|ch| !ch.is_control()) {
                 let advance = self.semibold.metrics(ch, size * s).advance_width;
-                if width + advance > 316. * s {
+                if width + advance > available * s {
                     v.push('…');
                     pages.push(v);
                     v = String::from("…");
@@ -543,7 +562,7 @@ impl Fonts {
                 &mut b,
                 &self.semibold,
                 v,
-                (206. * s, y * s),
+                (center * s, y * s),
                 size * s,
                 0.,
                 c,

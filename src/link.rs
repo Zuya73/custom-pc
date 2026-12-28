@@ -4,14 +4,17 @@ use windows_sys::{
     Win32::{Foundation::*, System::Memory::*},
 };
 #[repr(C)]
-pub struct Data {
+pub struct Data<const N: usize> {
     pub seq: AtomicU32,
     pub cmd: AtomicU32,
     pub len: AtomicU32,
-    pub bytes: [AtomicU8; 4096],
+    pub bytes: [AtomicU8; N],
 }
-pub struct Link(MEMORY_MAPPED_VIEW_ADDRESS, HANDLE);
-impl Drop for Link {
+pub const COVER_SIZE: usize = 88;
+pub type Link = Channel<4096>;
+pub type Cover = Channel<{ COVER_SIZE * COVER_SIZE * 6 }>;
+pub struct Channel<const N: usize>(MEMORY_MAPPED_VIEW_ADDRESS, HANDLE);
+impl<const N: usize> Drop for Channel<N> {
     fn drop(&mut self) {
         unsafe {
             UnmapViewOfFile(self.0);
@@ -19,17 +22,21 @@ impl Drop for Link {
         }
     }
 }
-impl Link {
+impl<const N: usize> Channel<N> {
     pub fn open() -> Option<Self> {
         unsafe {
-            let n = std::mem::size_of::<Data>();
+            let n = std::mem::size_of::<Data<N>>();
             let h = CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
                 std::ptr::null(),
                 PAGE_READWRITE,
                 0,
                 n as u32,
-                w!("Local\\NeonTokyoMusicV1"),
+                if N == 4096 {
+                    w!("Local\\NeonTokyoMusicV1")
+                } else {
+                    w!("Local\\NeonTokyoCoverV1")
+                },
             );
             if h.is_null() {
                 return None;
@@ -42,8 +49,8 @@ impl Link {
             Some(Self(view, h))
         }
     }
-    pub fn data(&self) -> &Data {
-        unsafe { &*self.0.Value.cast::<Data>() }
+    pub fn data(&self) -> &Data<N> {
+        unsafe { &*self.0.Value.cast::<Data<N>>() }
     }
     pub fn read(&self) -> Option<(u32, Vec<u8>)> {
         let d = self.data();

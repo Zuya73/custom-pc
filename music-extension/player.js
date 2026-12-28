@@ -1,11 +1,29 @@
 let lastImage, cachedCover;
 function sampleCover(root){
-  const img=root.querySelector('img[class*="Cover"],[class*="Cover"] img,.track__cover img');
-  if(!img?.complete || !img.naturalWidth)return {};
-  const src=img.currentSrc||img.src;
+  const img=root.querySelector('img[class*="Cover" i],[class*="Cover" i] img,.track__cover img,[class*="PlayerBarMeta"] img,a[href*="/album/"] img');
+  const ready=img?.complete && img.naturalWidth;
+  const src=(ready && (img.currentSrc||img.src)) || navigator.mediaSession?.metadata?.artwork?.[0]?.src;
+  if(!src){lastImage=null;return {};}
   if(src===lastImage)return cachedCover;
   lastImage=src;
   cachedCover={};
+  if(ready)readPixels(img);
+  if(!cachedCover.art && typeof Image!=="undefined"){
+    // Use only the player's public Yandex artwork with explicit CORS permission.
+    try{
+      const url=new URL(src);
+      if(url.origin==="https://avatars.yandex.net" && url.pathname.startsWith("/get-music-content/") && !url.username && !url.password){
+        const copy=new Image();
+        copy.crossOrigin="anonymous";
+        copy.referrerPolicy="no-referrer";
+        copy.onload=()=>{if(src===lastImage)readPixels(copy)};
+        copy.src=url.href;
+      }
+    }catch{/* No safe public artwork URL. */}
+  }
+  return cachedCover;
+}
+function readPixels(img){
   try{
     // Sample only the pixels Chrome permits this page to read.
     const canvas=document.createElement("canvas");
@@ -24,6 +42,16 @@ function sampleCover(root){
       }
     }
     cachedCover={art,accent:sum.map(v=>Math.round(v/weights))};
+    canvas.width=canvas.height=88;
+    ctx.drawImage(img,0,0,88,88);
+    const bytes=ctx.getImageData(0,0,88,88).data;
+    if(bytes.length===88*88*4){
+      let cover="";
+      for(let i=0;i<bytes.length;i++){
+        if(i%4!==3)cover+=bytes[i].toString(16).padStart(2,"0");
+      }
+      cachedCover.cover=cover;
+    }
   }catch{/* Cross-origin image. Keep the default palette. */}
   return cachedCover;
 }
@@ -32,11 +60,13 @@ function player(){
     [...document.querySelectorAll('footer,[class*="PlayerBarDesktop"],[class*="PlayerBar_"]')].find(e=>e.querySelectorAll('button').length>=3);
   if(!root)return {state:{title:'',artist:'',key:'',playing:false,liked:false,mask:0}};
   const buttons=[...root.querySelectorAll('button,[role="button"],.player-controls__btn,.d-like')].filter(e=>!e.disabled&&e.getAttribute('aria-disabled')!=='true'&&e.getClientRects().length);
-  const name=b=>[b.getAttribute('aria-label'),b.title,b.getAttribute('data-test-id'),b.className,b.querySelector('use')?.getAttribute('href')].filter(Boolean).join(' ').toLowerCase();
+  const name=b=>[b.getAttribute('aria-label'),b.title,b.getAttribute('data-test-id'),b.getAttribute('data-testid'),b.className,b.querySelector('use')?.getAttribute('href'),b.querySelector('use')?.getAttribute('xlink:href'),b.querySelector('svg title')?.textContent].filter(Boolean).join(' ').toLowerCase();
   const find=re=>buttons.find(b=>re.test(name(b)));
   const prev=find(/предыдущ|previous|prevbutton|__prev|_prev\b/);
   const next=find(/следующ|nextbutton|__next|_next\b|\bnext\b/);
-  const play=find(/пауз|воспроизв|продолжить|играть|playbutton|pausebutton|__play|\b(play|pause)\b|_play\b|_pause\b/);
+  const shuffle=find(/перемеша|перемешив|случайном порядке|случайн\S* поряд|вразброс|shuffle|random[-_]?play/);
+  const repeat=find(/повтор|зацикл|repeat|loop[-_]?button/);
+  const play=buttons.find(b=>b!==repeat && b!==shuffle && /пауз|воспроизв|продолжить|играть|playbutton|pausebutton|__play|\b(play|pause)\b|_play\b|_pause\b/.test(name(b)));
   const like=buttons.find(b=>!/(?:^|\s)не нравится|dislike|не рекоменд|добавить в плейлист/.test(name(b)) && /нравится|понравивш|любим|лайк|likebutton|_like\b|d-like|\blike\b|unlike|коллекц/.test(name(b)));
   const meta=navigator.mediaSession?.metadata;
   const title=(root.querySelector('a[href*="/track/"],[class*="Meta_title"],.track__title')?.textContent?.trim()||meta?.title||'').slice(0,160);
@@ -45,9 +75,15 @@ function player(){
   const pressed=like?.getAttribute('aria-pressed');
   const liked=!!like && (pressed==='true' || (pressed!=='false' &&
     /убрать|удалить|снять|unlike|liked|_active|_on\b|filled|в избранном/.test(name(like))));
-  const shuffle=find(/перемеша|случайном порядке|shuffle/);
-  const repeat=find(/повтор|repeat/);
-  const active=b=>!!b&&(b.getAttribute("aria-pressed")==="true"||/выключить|отключить|_active|_on\b/.test(name(b)));
+  const active=b=>{
+    if(!b)return false;
+    for(const attr of ['aria-pressed','aria-checked','data-active','data-state']){
+      const state=b.getAttribute(attr);
+      if(['true','on','checked','active'].includes(state))return true;
+      if(['false','off','unchecked','inactive'].includes(state))return false;
+    }
+    return /выключить|отключить|отменить|перестать|_active|_on\b|repeat[-_]?one|repeat[-_]?all|turn off|disable /.test(name(b));
+  };
   const slider=root.querySelector('input[type="range"][aria-label*="таймкод" i],input[type="range"][aria-label*="перемот" i],input[type="range"][aria-label*="прогресс" i],[class*="Progress"] input[type="range"],[class*="Seek"] input[type="range"]');
   const seek=slider && !slider.disabled && Number(slider.max)>Number(slider.min||0)?slider:null;
   const progress=seek?Math.round(1000*(Number(seek.value)-Number(seek.min||0))/(Number(seek.max)-Number(seek.min||0))):null;
@@ -57,12 +93,19 @@ function player(){
 }
 function connect(){
   const port=chrome.runtime.connect({name:'player'});
+  let published;
+  const send=state=>{
+    const {cover,...small}=state;
+    if(cover!==published)small.cover=cover||null;
+    published=cover;
+    port.postMessage(small);
+  };
   port.onMessage.addListener(({action,key,fraction})=>{
     const {state,controls}=player();
-    if(action==='status')port.postMessage(state);
+    if(action==='status')send(state);
     else if(state.key===key && ['prev','play','next','like','shuffle','repeat'].includes(action)){
       controls?.[action]?.click();
-      port.postMessage(player().state);
+      send(player().state);
     }else if(state.key===key && action==="seek" && controls?.seek && Number.isInteger(fraction) && fraction>=0 && fraction<=1000){
       const el=controls.seek;
       const min=Number(el.min||0);
@@ -70,7 +113,7 @@ function connect(){
       set.call(el,String(min+(Number(el.max)-min)*fraction/1000));
       el.dispatchEvent(new Event("input",{bubbles:true}));
       el.dispatchEvent(new Event("change",{bubbles:true}));
-      port.postMessage(player().state);
+      send(player().state);
     }
   });
   port.onDisconnect.addListener(()=>{if(chrome.runtime.id)setTimeout(connect,2000);});

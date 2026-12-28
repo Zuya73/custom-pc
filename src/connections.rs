@@ -6,7 +6,7 @@ use windows_sys::Win32::{
 };
 
 // One sample on opening the connections popup. Never ping an external host.
-fn gateway() -> Option<u32> {
+pub(crate) fn gateway() -> Option<u32> {
     unsafe {
         let mut row: MIB_IPFORWARDROW = std::mem::zeroed();
         // Route lookup is local to the Windows routing table.
@@ -37,7 +37,7 @@ fn gateway() -> Option<u32> {
         (n != 0 && response.Status == 0).then_some(response.RoundTripTime)
     }
 }
-fn batteries() -> Vec<String> {
+pub(crate) fn batteries() -> Vec<String> {
     const BATTERY: DEVPROPKEY = DEVPROPKEY {
         fmtid: windows_sys::core::GUID::from_u128(0x104ea319_6ee2_4701_bd47_8ddbf425bbe5),
         pid: 2,

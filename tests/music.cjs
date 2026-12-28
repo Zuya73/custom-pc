@@ -54,6 +54,19 @@ native.onMessage.fire({key:'B',action:'next'});
 assert.equal(b.messages.length,2);
 a.onMessage.fire({key:'A',mask:15,title:'A',playing:true});
 assert.equal(native.messages.at(-1).key,'A');
+const picture="ff88cc".repeat(88*88);
+a.onMessage.fire({key:"A",mask:127,title:"A",playing:true,cover:picture});
+assert.equal(native.messages.at(-1).cover,undefined);
+native.onMessage.fire({coverSize:88});
+assert.equal(native.messages.at(-1).cover,picture);
+a.onMessage.fire({key:"A",mask:127,title:"A",playing:true,progress:400});
+assert.equal(native.messages.at(-1).cover,undefined);
+for(const action of ["repeat","shuffle"]) {
+  native.onMessage.fire({key:"A",action});
+  assert.equal(a.messages.at(-1).action,action);
+}
+a.onMessage.fire({key:"A",mask:127,title:"A",playing:true,cover:null});
+assert.equal(native.messages.at(-1).cover,null);
 a.onDisconnect.fire();b.onDisconnect.fire();
 assert(native.closed);
 
@@ -70,9 +83,10 @@ buttons.push(...['Перемешать','Повтор трека'].map(title=>({
 })));
 root.querySelector=s=>s.includes('range')?range:s.includes('Cover')?{complete:true,naturalWidth:14,src:'local'}:null;
 const pixels=new Uint8ClampedArray(14*14*4).fill(100);
+const full=new Uint8ClampedArray(88*88*4).fill(100);
 vm.runInNewContext(fs.readFileSync('music-extension/player.js','utf8'),{
   chrome:{runtime:{connect:()=>port}},document:{querySelector:()=>root,createElement:()=>({
-    getContext:()=>({drawImage(){},getImageData(){return {data:pixels}}})
+    getContext:()=>({drawImage(){},getImageData(x,y,w){return {data:w===88?full:pixels}}})
   })},navigator:{mediaSession:{metadata:{title:'test',artist:'artist'}}},
   Event:class{constructor(type){this.type=type}},HTMLInputElement:Range
 });
@@ -80,6 +94,9 @@ onMessage({action:'status'});
 assert.equal(last.progress,250);
 assert.equal(last.mask,123);
 assert.equal(last.art.length,1176);
+assert.equal(last.cover.length,88*88*6);
+onMessage({action:"status"});
+assert.equal(last.cover,undefined);
 assert.equal(last.accent.join(','),'100,100,100');
 for(const action of ['shuffle','repeat'])onMessage({action,key:last.key});
 assert.deepEqual(clicked.slice(-2),['Перемешать','Повтор трека']);

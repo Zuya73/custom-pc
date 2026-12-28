@@ -179,11 +179,16 @@ pub fn desktop(h: HWND) -> bool {
             })
 }
 pub(crate) fn fullscreen(h: HWND) -> bool {
-    let screen = screen();
+    fullscreen_on(h, screen())
+}
+pub fn fullscreen_on(h: HWND, screen: Rect) -> bool {
     !h.is_null()
         && !desktop(h)
         && bounds(h).is_some_and(|r| {
-            r.x <= 0 && r.y <= 0 && r.right() >= screen.w && r.bottom() >= screen.h
+            r.x <= screen.x
+                && r.y <= screen.y
+                && r.right() >= screen.right()
+                && r.bottom() >= screen.bottom()
         })
         && !is_start(h)
 }

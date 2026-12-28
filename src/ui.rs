@@ -31,6 +31,7 @@ pub fn open_center() {
 }
 const TRAY: u32 = WM_APP + 10;
 enum Event {
+    Files(HWND, POINT, Vec<std::path::PathBuf>),
     Click(HWND, POINT),
     Key(HWND, u32),
     Char(HWND, char),
@@ -57,6 +58,33 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         return 1;
     }
     let event = match msg {
+        WM_DROPFILES => {
+            use std::os::windows::ffi::OsStringExt;
+            let hd = wp as HDROP;
+            let mut pt = POINT { x: 0, y: 0 };
+            let mut files = vec![];
+            let n = DragQueryFileW(hd, u32::MAX, null_mut(), 0);
+            if n <= 32
+                && DragQueryPoint(hd, &mut pt) != 0
+                && windows_sys::Win32::Graphics::Gdi::ClientToScreen(h, &mut pt) != 0
+            {
+                for i in 0..n {
+                    let len = DragQueryFileW(hd, i, null_mut(), 0);
+                    if len > 32767 {
+                        files.clear();
+                        break;
+                    }
+                    let mut buf = vec![0; len as usize + 1];
+                    if DragQueryFileW(hd, i, buf.as_mut_ptr(), len + 1) != len {
+                        files.clear();
+                        break;
+                    }
+                    files.push(std::ffi::OsString::from_wide(&buf[..len as usize]).into());
+                }
+            }
+            DragFinish(hd);
+            Event::Files(h, pt, files)
+        }
         WM_DEVICECHANGE if wp == 0x8000 || wp == 0x8004 || wp == 7 => Event::Devices,
         WM_MOUSEACTIVATE if GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_NOACTIVATE as isize == 0 => {
             return MA_ACTIVATE as isize
@@ -407,6 +435,7 @@ pub(crate) fn animations_enabled() -> bool {
     enabled != 0
 }
 struct App {
+    updater: crate::updates::Updater,
     center: crate::settings_ui::Center,
     pressed: Option<(usize, POINT)>,
     paused: bool,
@@ -422,12 +451,15 @@ struct App {
     usage: [f32; 3],
     tray: Tray,
     widgets: [Layer; 4],
+    extras: crate::extras::Extras,
     cfg: Settings,
     metrics: Receiver<crate::metrics::Snapshot>,
     fonts: draw::Fonts,
     weather: Weather,
     music: crate::music::Music,
     shell: Shell,
+    others: crate::dock::Others,
+    osd: crate::osd::Osd,
     dock: crate::dock::Dock,
     audio: audio::Shared,
     stats: crate::metrics::Snapshot,
@@ -444,12 +476,13 @@ impl App {
         let area = area();
         let cfg = Settings::load_desktop(area);
         ANIMATIONS.set(cfg.animations);
-        crate::palette::select(cfg.accent, None, None);
+        crate::palette::select(&cfg, None, None);
         let metrics = Metrics::worker();
         let stats = Default::default();
         let audio = audio::start(cfg.audio, cfg.media_only);
         let mut app = Self {
             center: crate::settings_ui::Center::new(),
+            extras: crate::extras::Extras::new(),
             pressed: None,
             paused: false,
             drives: unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() },
@@ -470,6 +503,9 @@ impl App {
             weather: Weather::new(),
             music: crate::music::Music::new(),
             shell: Shell::new(),
+            others: Default::default(),
+            osd: crate::osd::Osd::new(),
+            updater: Default::default(),
             dock: crate::dock::Dock::new(),
             audio,
             stats,
@@ -571,6 +607,7 @@ impl App {
         active
     }
     fn repaint(&mut self) {
+        self.extras.repaint();
         for i in 0..4 {
             self.render(i)
         }
@@ -618,8 +655,12 @@ impl App {
                     SW_SHOWNORMAL,
                 );
             },
-            5 => cfg.resize(cfg.scale, self.area, true),
+            5 => {
+                cfg.extra_pos = [None; 3];
+                cfg.resize(cfg.scale, self.area, true)
+            }
             6 => {
+                cfg.extra_pos = [None; 3];
                 cfg.locked = [false; 4];
                 cfg.resize(100, self.area, true)
             }
@@ -734,12 +775,13 @@ impl App {
             self.toast.hide()
         }
         ANIMATIONS.set(self.cfg.animations);
-        crate::palette::select(self.cfg.accent, self.music.track.accent, self.wall);
+        crate::palette::select(&self.cfg, self.music.track.accent, self.wall);
         self.panel_keys();
         self.shell.clean(None);
         if self.cfg.panel_mode != PanelMode::Custom {
             self.dock.hide()
         } else {
+            self.others.each(|d| d.invalidate());
             self.dock.invalidate();
             self.dock.notify("Настройки обновлены");
         }
@@ -759,6 +801,7 @@ impl App {
         self.panel_tick();
     }
     fn panel_tick(&mut self) {
+        crate::dock_apps::notifications_enabled(self.cfg.notifications);
         if self.cfg.panel_mode != PanelMode::Custom {
             self.win.sync(false, self.widgets[0].hwnd);
         }
@@ -796,6 +839,7 @@ impl App {
     }
     fn handle(&mut self, e: Event) {
         match e {
+            Event::Files(h, p, f) => self.others.route(h, &mut self.dock).files(h, p, f),
             Event::Center => self.center.show(&self.cfg, &self.fonts),
             Event::Click(h, p) if self.center.owns(h) => {
                 if self.center.click(p, &mut self.cfg, &self.fonts) {
@@ -833,9 +877,12 @@ impl App {
                     }
                 }
             }
-            Event::Click(h, p) => self.dock.click(h, p, &self.fonts),
-            Event::Key(h, k) => self.dock.key(h, k),
-            Event::Char(h, c) => self.dock.character(h, c),
+            Event::Click(h, p) => self
+                .others
+                .route(h, &mut self.dock)
+                .click(h, p, &self.fonts),
+            Event::Key(h, k) => self.others.route(h, &mut self.dock).key(h, k),
+            Event::Char(h, c) => self.others.route(h, &mut self.dock).character(h, c),
             Event::Mode(m) => self.mode(m),
             Event::Launcher => {
                 if self.cfg.panel_mode == PanelMode::Custom {
@@ -849,6 +896,7 @@ impl App {
                 self.panel_tick();
             }
             Event::Devices => {
+                self.osd.devices_changed();
                 let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
                 if mask != 0 {
                     for i in 0..26 {
@@ -868,7 +916,14 @@ impl App {
             }
             Event::Down(h, p) => {
                 self.pressed = None;
-                self.dock.down(h, p);
+                self.others.route(h, &mut self.dock).down(h, p);
+                if let Some(drag) = self.extras.down(h, p, &self.cfg) {
+                    self.drag = Some(drag);
+                    unsafe {
+                        SetCapture(h);
+                    }
+                    return;
+                }
                 if let Some(i) = self.widgets.iter().position(|w| w.hwnd == h) {
                     if i < 3 {
                         self.pressed = Some((i, p));
@@ -893,6 +948,7 @@ impl App {
             }
             Event::Up => {
                 self.pressed = None;
+                self.others.each(|d| d.up());
                 self.dock.up();
                 if self.drag.take().is_some() {
                     unsafe {
@@ -902,6 +958,7 @@ impl App {
                 }
             }
             Event::Move(p) => {
+                self.others.each(|d| d.drag(p));
                 self.dock.drag(p);
                 if let Some((_, start)) = self.pressed {
                     if (p.x - start.x).abs() <= 3 && (p.y - start.y).abs() <= 3 {
@@ -910,12 +967,16 @@ impl App {
                     self.pressed = None;
                 }
                 if let Some((i, dx, dy)) = self.drag {
+                    if i >= 4 {
+                        self.extras.drag(i - 4, p, dx, dy, &mut self.cfg);
+                        return;
+                    }
                     let r = Rect {
                         x: p.x - dx,
                         y: p.y - dy,
                         ..self.cfg.panels[i]
                     };
-                    let r = r.fit(work_for(r));
+                    let r = self.cfg.snap_widget(i, r, work_for(r));
                     if self.cfg.panels[i] != r {
                         self.cfg.panels[i] = r;
                         self.widgets[i].place(r, HWND_TOP);
@@ -923,13 +984,16 @@ impl App {
                 }
             }
             Event::Menu(h) => {
-                if !self.dock.context(h) {
+                if !self.others.route(h, &mut self.dock).context(h) {
                     self.menu(h)
                 }
             }
         }
     }
     fn tick(&mut self) {
+        if let Some(msg) = self.updater.tick(self.cfg.auto_update) {
+            self.notify(&msg)
+        }
         let current = area();
         if self.area != current {
             self.area = current;
@@ -937,6 +1001,21 @@ impl App {
             self.repaint();
         }
         let now = draw::local();
+        self.center.diagnostics(
+            [self.stats.cpu_c, self.stats.gpu_c, self.stats.ram_c],
+            self.audio.lock().unwrap().ready,
+            self.weather.value.is_some(),
+            !self.music.track.title.is_empty(),
+        );
+        self.dock.acrylic = self.cfg.acrylic;
+        self.others.sync(
+            self.cfg.panel_mode == PanelMode::Custom,
+            self.cfg.acrylic,
+            self.weather
+                .value
+                .as_ref()
+                .filter(|_| self.cfg.hidden[2] && self.cfg.show_weather),
+        );
         let paused = crate::shell::fullscreen(unsafe { GetForegroundWindow() });
         {
             let mut sound = self.audio.lock().unwrap();
@@ -945,6 +1024,7 @@ impl App {
         }
         if paused {
             if !self.paused {
+                self.osd.hide();
                 self.toast.hide();
                 self.win.sync(false, self.widgets[0].hwnd);
                 self.dock.hide();
@@ -967,9 +1047,9 @@ impl App {
         }
         if let Ok(stats) = self.metrics.try_recv() {
             for (index, (name, value, level)) in [
-                ("CPU", stats.cpu_c, 90),
-                ("GPU", stats.gpu_c, 85),
-                ("RAM", stats.ram_c, 70),
+                ("CPU", stats.cpu_c, self.cfg.temp_limits[0]),
+                ("GPU", stats.gpu_c, self.cfg.temp_limits[1]),
+                ("RAM", stats.ram_c, self.cfg.temp_limits[2]),
             ]
             .into_iter()
             .enumerate()
@@ -985,6 +1065,7 @@ impl App {
                 }
             }
             self.dock.speed(stats.network);
+            self.extras.metrics();
             self.stats = stats;
             self.render(1);
         }
@@ -1000,8 +1081,9 @@ impl App {
             self.poll_wall = Instant::now() + Duration::from_secs(30);
             self.wall = crate::palette::desktop_color().or(self.wall);
         }
-        if crate::palette::select(self.cfg.accent, self.music.track.accent, self.wall) {
+        if crate::palette::select(&self.cfg, self.music.track.accent, self.wall) {
             self.repaint();
+            self.others.each(|d| d.invalidate());
             self.dock.invalidate();
         }
         if self.weather.tick()
@@ -1013,6 +1095,14 @@ impl App {
             self.render(2)
         }
         let front = desktop(unsafe { GetForegroundWindow() }) || self.front > Instant::now();
+        self.extras.tick(
+            &mut self.cfg,
+            &self.fonts,
+            self.stats,
+            self.area,
+            front,
+            self.drag.map(|d| d.0),
+        );
         for (i, w) in self.widgets.iter_mut().enumerate() {
             if self.cfg.hidden[i] {
                 w.hide();
@@ -1048,6 +1138,9 @@ pub fn run(fonts: draw::Fonts, smoke: bool) -> bool {
             return false;
         }
         app.tick();
+        if !smoke {
+            crate::updates::healthy();
+        }
         loop {
             let mut msg: MSG = mem::zeroed();
             if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
@@ -1072,11 +1165,19 @@ pub fn run(fonts: draw::Fonts, smoke: bool) -> bool {
                 let active = app
                     .shell
                     .animate(&levels, &app.cfg, started.elapsed().as_secs_f32());
-                let animating = !app.paused
-                    && (app.toast.tick()
-                        | app.animate_cards()
-                        | app.dock.animate(&app.fonts)
-                        | app.center.tick(&app.cfg, &app.fonts));
+                if app.center.poll(&mut app.cfg) {
+                    app.apply_settings();
+                }
+                let animating = app.others.animate(&app.fonts)
+                    | (!app.paused
+                        && (app.toast.tick()
+                            | app.animate_cards()
+                            | app.dock.animate(&app.fonts)
+                            | app.osd.tick(
+                                &app.fonts,
+                                app.cfg.notifications && app.cfg.panel_mode == PanelMode::Custom,
+                            )
+                            | app.center.tick(&app.cfg, &app.fonts)));
                 let next = if app.paused {
                     200
                 } else if crate::tray_guard::active() {

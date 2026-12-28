@@ -93,7 +93,7 @@ impl Layout {
     fn menu(self) -> Rect {
         // On e.g. 1080p at 175%, fit Start to the available work area.
         let gap = self.px(10);
-        let h = self.px(H).min(self.bar.y - gap);
+        let h = self.px(H).min(self.bar.y - work_for(self.bar).y - gap);
         let w = (W * h + H / 2) / H;
         Rect::new(
             self.bar.x + (self.bar.w - w) / 2,
@@ -195,8 +195,12 @@ fn part(dst: &mut Pixmap, src: &Pixmap, x: i32) {
     )
 }
 pub struct Dock {
+    host: HWND,
+    pub acrylic: bool,
+    glass: crate::glass::Glass,
     bar: Layer,
     menu: Layer,
+    overflow: Layer,
     tip: Layer,
     preview: preview::Preview,
     flyout: flyout::Flyout,
@@ -233,8 +237,12 @@ impl Dock {
             SetWindowLongPtrW(menu.hwnd, GWL_EXSTYLE, style & !(WS_EX_NOACTIVATE as isize));
         }
         Self {
-            bar: Layer::new("Neon · Док", true),
+            host: null_mut(),
+            acrylic: true,
+            glass: Default::default(),
+            bar: drop_bar(),
             menu,
+            overflow: Layer::new("Neon · Скрытые значки", false),
             tip: Layer::new("Neon · Метка", false),
             preview: preview::Preview::new(),
             flyout: flyout::Flyout::new(),
@@ -282,8 +290,10 @@ impl Dock {
         self.open = false;
         self.opening = false;
         self.closing = false;
+        self.glass.hide();
         self.menu.hide();
         crate::tray_guard::release();
+        self.overflow.hide();
         self.bar.hide();
         self.preview.hide();
         self.tip.hide();
@@ -309,6 +319,7 @@ impl Dock {
         self.changed = Instant::now();
         self.closing = crate::ui::animations_enabled();
         if !self.closing {
+            self.glass.hide();
             self.menu.hide()
         }
     }
@@ -428,7 +439,7 @@ impl Dock {
             self.flyout.click(p);
             return;
         }
-        if !matches!(self.layout.hit(p), Some(Hit::Tray(1..=4))) {
+        if !matches!(self.layout.hit(p), Some(Hit::Tray(1..=5))) {
             self.flyout.hide();
         }
         if self.is_menu(h) && self.open {
@@ -458,18 +469,18 @@ impl Dock {
             }
             Some(Hit::Tray(0)) => {
                 crate::tray_guard::arm(self.bar.hwnd);
-                std::thread::spawn(toggle_overflow);
+                let bar = self.bar.hwnd as usize;
+                std::thread::spawn(move || toggle_overflow(bar));
                 self.preview.hide();
                 self.tip.hide();
                 self.shown_tip = false;
             }
-            Some(Hit::Tray(k @ (1..=4))) => {
+            Some(Hit::Tray(k @ (1..=5))) => {
                 self.preview.hide();
                 self.tip.hide();
                 self.shown_tip = false;
-                self.flyout.toggle(k);
+                self.flyout.toggle(if k == 5 { 6 } else { k });
             }
-            Some(Hit::Tray(5)) => hotkey(&[VK_LWIN, VK_SPACE]),
 
             _ => {}
         }
@@ -543,6 +554,7 @@ impl Dock {
             1.
         };
         if self.closing && progress >= 1. {
+            self.glass.hide();
             self.menu.hide();
             self.closing = false;
             return;
@@ -553,6 +565,7 @@ impl Dock {
         r.y += ((1. - amount) * self.layout.px(10) as f32) as i32;
         let alpha = (amount * 255.).max(1.) as u8;
         if self.menu_dirty && self.open {
+            self.launcher.acrylic = self.acrylic && self.glass.available();
             let img = self.launcher.draw(fonts, self.apps.list(), self.menu_mouse);
             self.menu.upload(r, &fit_image(img, r), alpha);
             self.menu_dirty = false;
@@ -560,6 +573,11 @@ impl Dock {
             self.menu.present(r, alpha);
         }
         self.menu.place(r, HWND_TOPMOST);
+        self.glass.show(
+            self.menu.hwnd,
+            r,
+            self.acrylic && self.open && !self.opening,
+        );
     }
     fn paint_bar(&self, fonts: &Fonts, progress: f32) -> Pixmap {
         let l = self.layout;
@@ -593,19 +611,25 @@ impl Dock {
         fit_image(bg, l.bar)
     }
     pub fn tick(&mut self, forecast: Option<&Forecast>) -> Option<Rect> {
-        let shell = find("Shell_TrayWnd");
+        self.tick_on(find("Shell_TrayWnd"), forecast)
+    }
+    fn tick_on(&mut self, shell: HWND, forecast: Option<&Forecast>) -> Option<Rect> {
+        self.host = shell;
+        let monitor = bounds(shell)
+            .map(|r| monitor_rect(r, true))
+            .unwrap_or_else(screen);
         if unsafe { IsWindow(self.bar.hwnd) } == 0 {
-            self.bar = Layer::new("Neon · Док", true);
+            self.bar = drop_bar();
             self.dirty = true;
         }
         let active = unsafe { GetForegroundWindow() };
         let Some(bar) = bounds(shell).filter(|r| {
             visible(shell)
-                && r.x == 0
-                && r.w == screen().w
-                && r.bottom() == screen().h
-                && Layout::supported(*r)
-                && !crate::shell::fullscreen(active)
+                && r.x == monitor.x
+                && r.w == monitor.w
+                && r.bottom() == monitor.bottom()
+                && Layout::supported(Rect::new(0, r.y - monitor.y, r.w, r.h))
+                && !crate::shell::fullscreen_on(active, monitor)
         }) else {
             self.hide();
             return None;
@@ -622,6 +646,7 @@ impl Dock {
                 self.menu_mouse = None;
                 if self.closing {
                     self.closing = false;
+                    self.glass.hide();
                     self.menu.hide();
                 }
             }
@@ -750,7 +775,23 @@ impl Dock {
             }
             self.dirty = moving;
         }
-        let host = find("Shell_TrayWnd");
+        let host = self.host;
+        if host == find("Shell_TrayWnd") {
+            let popup = find("TopLevelWindowForOverflowXamlIsland");
+            if let Some(b) = bounds(popup)
+                .filter(|b| visible(popup) && b.w >= 60 && b.w < 1600 && b.h >= 50 && b.h < 1500)
+            {
+                let pad = (r.h / 4).max(10);
+                let header = if b.w >= 145 { 30 } else { 0 };
+                let rect = Rect::new(b.x, b.y - header, b.w, b.h + header);
+                self.overflow.reveal_above(popup, rect, || {
+                    art::overflow(fonts, rect.w, rect.h, pad, header)
+                });
+                self.overflow.fade();
+            } else {
+                self.overflow.hide()
+            }
+        }
         if !host.is_null() {
             self.bar.above_taskbar(host, r);
         }
@@ -768,7 +809,7 @@ impl Dock {
                 let img = art::tip(fonts, label);
                 let w = self.layout.px(img.width() as i32);
                 let tip = Rect::new(
-                    (p.x - w / 2).clamp(0, r.w - w),
+                    (p.x - w / 2).clamp(r.x, r.right() - w),
                     r.y - self.layout.px(42),
                     w,
                     self.layout.px(36),
@@ -1008,6 +1049,14 @@ fn live_dock() {
                 .any(|&x| unsafe { WindowFromPoint(point(x)) } != d.bar.hwnd)
             {
                 misses += 1;
+                let who = unsafe { WindowFromPoint(point(l.tray + 26)) };
+                println!(
+                    "overlap at {}ms tray target shell={} dock={} popup={}",
+                    start.elapsed().as_millis(),
+                    who == find("Shell_TrayWnd"),
+                    who == d.bar.hwnd,
+                    overflow()
+                );
             }
             if start.elapsed() >= Duration::from_millis(450) && overflow() == open {
                 break;
@@ -1022,7 +1071,7 @@ fn live_dock() {
     assert!(!visible(d.bar.hwnd));
 }
 
-fn toggle_overflow() {
+fn toggle_overflow(bar: usize) {
     use windows::Win32::{System::Com::*, UI::Accessibility::*};
     unsafe {
         if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
@@ -1056,7 +1105,18 @@ fn toggle_overflow() {
                     if let Ok(button) =
                         e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
                     {
-                        return button.Invoke();
+                        let result = button.Invoke();
+                        // Explorer raises the host during Invoke, before foreground events reach our queue.
+                        let dock = bar as HWND;
+                        let shell = find("Shell_TrayWnd");
+                        if GetWindow(shell, GW_HWNDPREV) != dock
+                            && bounds(dock) == bounds(shell)
+                            && visible(dock)
+                            && GetWindowThreadProcessId(dock, null_mut()) != 0
+                        {
+                            crate::tray_guard::repair(dock, shell);
+                        }
+                        return result;
                     }
                 }
             }
@@ -1065,4 +1125,86 @@ fn toggle_overflow() {
         let _ = run();
         CoUninitialize();
     }
+}
+
+fn drop_bar() -> Layer {
+    let b = Layer::new("Neon · Док", true);
+    unsafe {
+        windows_sys::Win32::UI::Shell::DragAcceptFiles(b.hwnd, 1);
+    }
+    b
+}
+impl Dock {
+    pub fn files(&mut self, h: HWND, p: POINT, files: Vec<std::path::PathBuf>) {
+        if let Some(app) = self.slot(h, p).and_then(|i| self.apps.list().get(i)) {
+            if !app.open_files(files) {
+                self.notify("Перенос · выбери редактор или проигрыватель")
+            }
+        }
+    }
+}
+#[derive(Default)]
+pub struct Others {
+    bars: Vec<Dock>,
+    check: Option<Instant>,
+}
+impl Others {
+    pub fn sync(&mut self, active: bool, acrylic: bool, weather: Option<&Forecast>) {
+        if !active {
+            self.bars.clear();
+            self.check = None;
+            return;
+        }
+        if self.check.is_none_or(|t| t.elapsed().as_secs_f32() > 1.) {
+            self.check = Some(Instant::now());
+            let mut hosts = vec![];
+            let mut h = null_mut();
+            loop {
+                h = unsafe { FindWindowExW(null_mut(), h, w!("Shell_SecondaryTrayWnd"), null()) };
+                if h.is_null() || hosts.contains(&h) {
+                    break;
+                }
+                hosts.push(h);
+                if !self.bars.iter().any(|d| d.host == h) {
+                    let mut d = Dock::new();
+                    d.host = h;
+                    self.bars.push(d)
+                }
+            }
+            self.bars.retain(|d| hosts.contains(&d.host));
+        }
+        for d in &mut self.bars {
+            d.acrylic = acrylic;
+            d.tick_on(d.host, weather);
+        }
+    }
+    pub fn route<'a>(&'a mut self, h: HWND, primary: &'a mut Dock) -> &'a mut Dock {
+        self.bars
+            .iter_mut()
+            .find(|d| d.is_bar(h) || d.is_menu(h) || d.flyout.owns(h))
+            .unwrap_or(primary)
+    }
+    pub fn each(&mut self, mut f: impl FnMut(&mut Dock)) {
+        for d in &mut self.bars {
+            f(d)
+        }
+    }
+    pub fn animate(&mut self, fonts: &Fonts) -> bool {
+        let mut result = false;
+        self.each(|d| result |= d.animate(fonts));
+        result
+    }
+}
+#[test]
+fn secondary_above_left() {
+    let b = Rect::new(-1920, -48, 1920, 48);
+    let l = Layout::new(b, 5);
+    assert_eq!(
+        l.hit(POINT {
+            x: b.x + l.dock + 30,
+            y: -24
+        }),
+        Some(Hit::Dock(0))
+    );
+    assert_eq!(l.hit(POINT { x: 20, y: -24 }), None);
 }

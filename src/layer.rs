@@ -402,6 +402,9 @@ impl Drop for Layer {
 }
 
 pub fn work_for(r: Rect) -> Rect {
+    monitor_rect(r, false)
+}
+pub fn monitor_rect(r: Rect, full: bool) -> Rect {
     unsafe {
         let rect = RECT {
             left: r.x,
@@ -415,7 +418,7 @@ pub fn work_for(r: Rect) -> Rect {
         if GetMonitorInfoW(monitor, &mut info) == 0 {
             return area();
         }
-        let w = info.rcWork;
+        let w = if full { info.rcMonitor } else { info.rcWork };
         Rect::new(w.left, w.top, w.right - w.left, w.bottom - w.top)
     }
 }

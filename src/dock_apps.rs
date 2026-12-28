@@ -1,5 +1,9 @@
 //! Enumerate windows and resolve taskbar links off the compositor thread.
+#[path = "dock_badges.rs"]
+mod badges;
 use crate::layer::{cursor, wide};
+pub(crate) use badges::notification_counts;
+pub use badges::notifications_enabled;
 use std::{
     collections::HashMap,
     mem,
@@ -34,6 +38,8 @@ pub struct App {
     pub icon: Option<Pixmap>,
     pub active: bool,
     pub running: bool,
+    pub notifications: u32,
+    pub progress: Option<u8>,
     link: Option<PathBuf>,
     target: Option<PathBuf>,
     window: usize,
@@ -233,8 +239,11 @@ impl Preferences {
         let _ = std::fs::create_dir_all(&dir);
         if let Ok(b) = serde_json::to_vec_pretty(self) {
             let tmp = dir.join("dock.tmp");
-            if std::fs::write(&tmp, b).is_ok() {
-                let _ = std::fs::rename(tmp, dir.join("dock.json"));
+            if std::fs::write(&tmp, b)
+                .and_then(|_| std::fs::rename(tmp, dir.join("dock.json")))
+                .is_ok()
+            {
+                PREFS_VERSION.set(PREFS_VERSION.get().wrapping_add(1))
             }
         }
     }
@@ -288,6 +297,7 @@ fn sibling_windows(ids: &[Id]) -> HashMap<u32, Vec<usize>> {
 }
 type Pin = (PathBuf, Option<PathBuf>, Option<Pixmap>);
 struct Cache {
+    badges: badges::Badges,
     prefs: Preferences,
     pinned: Vec<Pin>,
     refresh: Instant,
@@ -384,8 +394,10 @@ impl Cache {
                     .or_else(|| self.windows.get(&(window, pid))?.1.clone()),
                 active: window != 0 && (window == front as usize || window == root as usize),
                 running: window != 0,
+                progress: native_progress(window as HWND),
                 window,
                 pid,
+                notifications: 0,
                 siblings: groups.get(&pid).cloned().unwrap_or_default(),
                 link: Some(link.clone()),
                 target: target.clone(),
@@ -403,8 +415,10 @@ impl Cache {
                 icon: self.windows[&id].1.clone(),
                 active: front == hwnd || root == hwnd,
                 running: true,
+                progress: native_progress(hwnd),
                 window: id.0,
                 pid: id.1,
+                notifications: 0,
                 siblings: groups.get(&id.1).cloned().unwrap_or_default(),
                 link: None,
                 target: self.windows[&id].0.clone(),
@@ -424,10 +438,13 @@ impl Cache {
             }
             apps.truncate(limit);
         }
+        self.badges.update(&mut apps);
         apps
     }
 }
+thread_local! {static PREFS_VERSION:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};}
 pub struct Apps {
+    version: u64,
     prefs: Preferences,
     request: SyncSender<(usize, Preferences)>,
     ready: Receiver<Vec<App>>,
@@ -440,6 +457,7 @@ impl Apps {
         std::thread::spawn(move || {
             let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
             let mut cache = Cache {
+                badges: Default::default(),
                 pinned: Vec::new(),
                 prefs: Preferences::default(),
                 refresh: Instant::now(),
@@ -461,12 +479,17 @@ impl Apps {
         });
         Self {
             request,
+            version: PREFS_VERSION.get(),
             prefs: Preferences::load(),
             ready,
             list: Vec::new(),
         }
     }
     pub fn tick(&mut self, limit: usize) -> bool {
+        if self.version != PREFS_VERSION.get() {
+            self.version = PREFS_VERSION.get();
+            self.prefs = Preferences::load();
+        }
         let _ = self.request.try_send((limit, self.prefs.clone()));
         if let Ok(mut next) = self.ready.try_recv() {
             next.truncate(limit);
@@ -700,6 +723,8 @@ fn pin_preferences_round_trip() {
         icon: None,
         active: false,
         running: false,
+        progress: None,
+        notifications: 0,
         siblings: Vec::new(),
         link: Some(p.clone()),
         target: None,
@@ -769,5 +794,193 @@ fn taskbar_capabilities() -> windows::core::Result<()> {
         let res = probe();
         CoUninitialize();
         res
+    }
+}
+
+fn accepts_documents(exe: &Path, files: &[PathBuf]) -> bool {
+    let name = exe
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    exe.is_absolute()
+        && matches!(
+            name.as_str(),
+            "notepad.exe"
+                | "notepad++.exe"
+                | "code.exe"
+                | "photoshop.exe"
+                | "vlc.exe"
+                | "mspaint.exe"
+                | "paintdotnet.exe"
+                | "mpc-hc64.exe"
+                | "mpv.exe"
+                | "sublime_text.exe"
+                | "gimp.exe"
+                | "winword.exe"
+                | "excel.exe"
+                | "powerpnt.exe"
+        )
+        && (1..=32).contains(&files.len())
+        && files.iter().all(|p| {
+            p.is_absolute()
+                && matches!(
+                    p.extension()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "txt"
+                        | "md"
+                        | "rs"
+                        | "toml"
+                        | "json"
+                        | "csv"
+                        | "log"
+                        | "xml"
+                        | "jpg"
+                        | "jpeg"
+                        | "png"
+                        | "webp"
+                        | "bmp"
+                        | "gif"
+                        | "psd"
+                        | "mp4"
+                        | "mkv"
+                        | "avi"
+                        | "mov"
+                        | "mp3"
+                        | "flac"
+                        | "wav"
+                        | "ogg"
+                        | "docx"
+                        | "pptx"
+                        | "xlsx"
+                )
+        })
+}
+impl App {
+    pub fn open_files(&self, files: Vec<PathBuf>) -> bool {
+        let Some(exe) = self
+            .target
+            .as_ref()
+            .filter(|e| accepts_documents(e, &files))
+        else {
+            return false;
+        };
+        std::process::Command::new(exe).args(files).spawn().is_ok()
+    }
+}
+#[test]
+fn documents_only() {
+    let doc = PathBuf::from(r"C:\Мой файл.txt");
+    let exe = Path::new(r"C:\Windows\notepad.exe");
+    assert!(accepts_documents(exe, std::slice::from_ref(&doc)));
+    assert!(!accepts_documents(Path::new(r"C:\Windows\cmd.exe"), &[doc]));
+    assert!(!accepts_documents(exe, &[PathBuf::from("-foo.txt")]));
+    assert!(!accepts_documents(exe, &[PathBuf::from(r"C:\foo.exe")]));
+}
+// Sample only visible standard Win32 progress bars in the background app worker.
+fn percent(from: i32, to: i32, pos: i32) -> Option<u8> {
+    if from >= to || !(from..=to).contains(&pos) {
+        return None;
+    }
+    Some(((i64::from(pos) - i64::from(from)) * 100 / (i64::from(to) - i64::from(from))) as u8)
+}
+fn native_progress(parent: HWND) -> Option<u8> {
+    use windows_sys::Win32::UI::Controls::*;
+    if parent.is_null() {
+        return None;
+    }
+    unsafe extern "system" fn visit(h: HWND, data: LPARAM) -> BOOL {
+        let mut class = [0u16; 32];
+        let n = GetClassNameW(h, class.as_mut_ptr(), 32);
+        if n == 17
+            && class[..17]
+                .iter()
+                .copied()
+                .eq("msctls_progress32".encode_utf16())
+            && IsWindowVisible(h) != 0
+            && GetWindowLongW(h, GWL_STYLE) & PBS_MARQUEE as i32 == 0
+        {
+            *(data as *mut HWND) = h;
+            return 0;
+        }
+        1
+    }
+    unsafe {
+        let mut h: HWND = std::ptr::null_mut();
+        EnumChildWindows(parent, Some(visit), (&mut h as *mut HWND) as LPARAM);
+        if h.is_null() {
+            return None;
+        }
+        let read = |msg, arg| {
+            let mut result = 0;
+            (SendMessageTimeoutW(
+                h,
+                msg,
+                arg,
+                0,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                12,
+                &mut result,
+            ) != 0)
+                .then_some(result as i32)
+        };
+        percent(
+            read(PBM_GETRANGE, 1)?,
+            read(PBM_GETRANGE, 0)?,
+            read(PBM_GETPOS, 0)?,
+        )
+    }
+}
+#[test]
+fn task_progress_limits() {
+    assert_eq!(percent(10, 110, 60), Some(50));
+    assert_eq!(percent(10, 10, 10), None);
+    assert_eq!(percent(1, 10, 11), None);
+    assert_eq!(percent(i32::MIN, i32::MAX, i32::MAX), Some(100));
+}
+
+#[test]
+#[ignore = "interactive Windows common controls"]
+fn live_progress_control() {
+    use windows_sys::Win32::UI::Controls::*;
+    unsafe {
+        InitCommonControls();
+        let host = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            windows_sys::core::w!("Static"),
+            null(),
+            WS_POPUP | WS_VISIBLE,
+            -12000,
+            -12000,
+            100,
+            100,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null(),
+        );
+        assert!(!host.is_null());
+        let child = CreateWindowExW(
+            0,
+            windows_sys::core::w!("msctls_progress32"),
+            null(),
+            WS_CHILD | WS_VISIBLE,
+            0,
+            0,
+            100,
+            20,
+            host,
+            null_mut(),
+            null_mut(),
+            null(),
+        );
+        assert!(!child.is_null());
+        SendMessageW(child, PBM_SETPOS, 37, 0);
+        let result = native_progress(host);
+        DestroyWindow(host);
+        assert_eq!(result, Some(37));
     }
 }

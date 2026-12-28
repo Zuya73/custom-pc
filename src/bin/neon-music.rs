@@ -14,7 +14,15 @@ fn main() -> io::Result<()> {
     let Some(link) = link::Link::open() else {
         return Ok(());
     };
+    let cover = link::Cover::open();
     let d = link.data();
+    if cover.is_some() {
+        let hello = br#"{"coverSize":88}"#;
+        let mut out = io::stdout().lock();
+        out.write_all(&(hello.len() as u32).to_le_bytes())?;
+        out.write_all(hello)?;
+        out.flush()?;
+    }
     d.cmd.store(0, SeqCst);
     std::thread::spawn(|| {
         let Some(link) = link::Link::open() else {
@@ -71,13 +79,54 @@ fn main() -> io::Result<()> {
     });
     let mut stdin = io::stdin().lock();
     let mut size = [0; 4];
+    let mut cover_id = None;
     while stdin.read_exact(&mut size).is_ok() {
         let n = u32::from_le_bytes(size) as usize;
-        if n > 4096 {
+        if n > 65536 {
             break;
         }
         let mut bytes = vec![0; n];
         stdin.read_exact(&mut bytes)?;
+        let Ok(mut state) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if !state.is_object() {
+            continue;
+        }
+        if let Some(raw) = state.as_object_mut().and_then(|o| o.remove("cover")) {
+            cover_id = None;
+            if let (Some(raw), Some(album)) = (raw.as_str(), cover.as_ref()) {
+                let buf = album.data();
+                if raw.len() == buf.bytes.len() && raw.bytes().all(|v| v.is_ascii_hexdigit()) {
+                    let before = buf.seq.load(SeqCst) & !1;
+                    buf.seq.store(before + 1, SeqCst);
+                    for (dst, byte) in buf.bytes.iter().zip(raw.bytes()) {
+                        dst.store(byte, SeqCst);
+                    }
+                    buf.len.store(raw.len() as u32, SeqCst);
+                    let seq = before.wrapping_add(2);
+                    buf.seq.store(seq, SeqCst);
+                    cover_id = Some(seq);
+                }
+            }
+        }
+        if let Some(seq) = cover_id {
+            state["cover_id"] = seq.into();
+        }
+        let Ok(mut bytes) = serde_json::to_vec(&state) else {
+            continue;
+        };
+        if bytes.len() > 4096 {
+            state["art"] = "".into();
+            let Ok(smaller) = serde_json::to_vec(&state) else {
+                continue;
+            };
+            bytes = smaller;
+        }
+        if bytes.len() > 4096 {
+            continue;
+        }
+        let n = bytes.len();
         let s = d.seq.load(SeqCst) & !1;
         d.seq.store(s + 1, SeqCst);
         for (dst, b) in d.bytes.iter().zip(bytes) {

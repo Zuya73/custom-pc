@@ -9,7 +9,7 @@ use std::{
 };
 use tiny_skia::{Pixmap, Transform};
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 struct Entry {
     date: NaiveDate,
     time: String,
@@ -36,8 +36,11 @@ fn path() -> std::path::PathBuf {
     crate::config::folder().join("events.json")
 }
 fn load() -> Option<Vec<Item>> {
+    read(&path())
+}
+fn read(file: &std::path::Path) -> Option<Vec<Item>> {
     let mut raw = String::new();
-    match fs::File::open(path()) {
+    match fs::File::open(file) {
         Ok(file) => {
             file.take(LIMIT + 1).read_to_string(&mut raw).ok()?;
         }
@@ -50,25 +53,470 @@ fn load() -> Option<Vec<Item>> {
     parse(&raw)
 }
 pub(crate) fn edit() {
-    use std::io::Write;
-    let file = path();
-    let _ = fs::create_dir_all(crate::config::folder());
-    if let Ok(mut f) = fs::File::create_new(&file) {
-        let _ = f.write_all(
-            b"[
-
-]
-",
-        );
-    }
-    if let Some(dir) = std::env::var_os("SystemRoot") {
-        let exe = std::path::PathBuf::from(dir)
-            .join("System32")
-            .join("notepad.exe");
-        let _ = std::process::Command::new(exe).arg(file).spawn();
-    }
+    editor::open();
 }
 
+fn persist(file: &std::path::Path, original: &[Item], items: &[Item]) -> Result<(), &'static str> {
+    use std::io::Write;
+    let entries = items
+        .iter()
+        .map(|(at, title)| Entry {
+            date: at.date(),
+            time: at.format("%H:%M").to_string(),
+            title: title.clone(),
+        })
+        .collect::<Vec<_>>();
+    let bytes = serde_json::to_vec_pretty(&entries).map_err(|_| "Не удалось сохранить события")?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("Список слишком большой");
+    }
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir).map_err(|_| "Нет доступа к папке")?
+    }
+    if read(file).as_deref() != Some(original) {
+        return Err("Файл изменился. Откройте редактор заново.");
+    }
+    let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
+    let mut stream = fs::File::create_new(&tmp).map_err(|_| "Не удалось создать временный файл")?;
+    let result = stream.write_all(&bytes).and_then(|_| stream.sync_all());
+    drop(stream);
+    if result.and_then(|_| fs::rename(&tmp, file)).is_err() {
+        let _ = fs::remove_file(tmp);
+        return Err("Не удалось записать файл");
+    }
+    Ok(())
+}
+
+mod editor {
+    use super::*;
+    use std::{
+        ptr::{null, null_mut},
+        sync::atomic::{AtomicBool, AtomicPtr, Ordering::SeqCst},
+    };
+    use windows_sys::{
+        core::w,
+        Win32::{
+            Foundation::*,
+            Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
+            System::LibraryLoader::GetModuleHandleW,
+            UI::{
+                Controls::EM_SETLIMITTEXT, Input::KeyboardAndMouse::SetFocus,
+                WindowsAndMessaging::*,
+            },
+        },
+    };
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    static WINDOW: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(null_mut());
+    const CLASS: *const u16 = w!("NeonTokyo.Events");
+    const LIST: i32 = 100;
+    const DATE: i32 = 101;
+    const TIME: i32 = 102;
+    const TITLE: i32 = 103;
+    const ADD: i32 = 104;
+    const SAVE: i32 = 105;
+    const REMOVE: i32 = 106;
+    const STATUS: i32 = 107;
+    const REFRESH: i32 = 108;
+
+    struct Form {
+        items: Vec<Item>,
+        font: HFONT,
+        bg: HBRUSH,
+        panel: HBRUSH,
+    }
+    thread_local! {static FORM:RefCell<Option<Form>>=const{RefCell::new(None)};}
+    impl Drop for Form {
+        fn drop(&mut self) {
+            unsafe {
+                for h in [self.font, self.bg, self.panel] {
+                    if !h.is_null() {
+                        DeleteObject(h);
+                    }
+                }
+            }
+        }
+    }
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+    unsafe fn set(h: HWND, id: i32, text: &str) {
+        SetWindowTextW(GetDlgItem(h, id), wide(text).as_ptr());
+    }
+    unsafe fn value(h: HWND, id: i32) -> String {
+        let mut buf = [0u16; 400];
+        let count = GetWindowTextW(GetDlgItem(h, id), buf.as_mut_ptr(), buf.len() as i32);
+        String::from_utf16_lossy(&buf[..count.max(0) as usize])
+            .trim()
+            .to_owned()
+    }
+    unsafe fn list(h: HWND, selected: Option<usize>) {
+        let pane = GetDlgItem(h, LIST);
+        SendMessageW(pane, LB_RESETCONTENT, 0, 0);
+        let rows = FORM.with_borrow(|f| f.as_ref().map(|f| f.items.clone()).unwrap_or_default());
+        for (dt, title) in &rows {
+            let label = wide(&format!(
+                "  {}       {}",
+                dt.format("%d.%m.%Y     %H:%M"),
+                title
+            ));
+            SendMessageW(pane, LB_ADDSTRING, 0, label.as_ptr() as isize);
+        }
+        let first = rows.partition_point(|(at, _)| *at < super::super::local());
+        SendMessageW(
+            pane,
+            LB_SETTOPINDEX,
+            first.min(rows.len().saturating_sub(1)),
+            0,
+        );
+        if let Some(i) = selected {
+            SendMessageW(pane, LB_SETCURSEL, i, 0);
+        }
+        populate(h);
+    }
+    unsafe fn selected(h: HWND) -> Option<usize> {
+        usize::try_from(SendMessageW(GetDlgItem(h, LIST), LB_GETCURSEL, 0, 0)).ok()
+    }
+    unsafe fn populate(h: HWND) {
+        let item =
+            selected(h).and_then(|i| FORM.with_borrow(|f| f.as_ref()?.items.get(i).cloned()));
+        let update = item.is_some();
+        let (dt, title) = item.unwrap_or_else(|| {
+            (
+                super::super::local() + chrono::Duration::minutes(30),
+                String::new(),
+            )
+        });
+        set(h, DATE, &dt.format("%d.%m.%Y").to_string());
+        set(h, TIME, &dt.format("%H:%M").to_string());
+        set(h, TITLE, &title);
+        set(
+            h,
+            SAVE,
+            if update {
+                "Сохранить"
+            } else {
+                "Добавить"
+            },
+        );
+        set(
+            h,
+            STATUS,
+            if update {
+                "Редактирование события"
+            } else {
+                "Новое событие"
+            },
+        );
+    }
+    unsafe fn refresh(h: HWND) {
+        let entries = load();
+        let invalid = entries.is_none();
+        FORM.with_borrow_mut(|f| {
+            if let Some(form) = f {
+                form.items = entries.unwrap_or_default();
+            }
+        });
+        list(h, None);
+        if invalid {
+            set(h, STATUS, "Ошибка events.json. Файл не перезаписан.");
+        }
+    }
+    unsafe fn change(h: HWND, remove: bool) -> Result<(), &'static str> {
+        let original =
+            FORM.with_borrow(|f| f.as_ref().map(|f| f.items.clone()).unwrap_or_default());
+        let mut items = original.clone();
+        let index = selected(h).filter(|i| *i < items.len());
+        let mut focus = None;
+        if remove {
+            let i = index.ok_or("Выберите событие в списке")?;
+            let msg = wide(&format!("Удалить «{}»?", items[i].1));
+            if MessageBoxW(
+                h,
+                msg.as_ptr(),
+                w!("События"),
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+            ) != IDYES
+            {
+                return Ok(());
+            }
+            items.remove(i);
+        } else {
+            let day = NaiveDate::parse_from_str(&value(h, DATE), "%d.%m.%Y")
+                .map_err(|_| "Укажите дату в формате ДД.ММ.ГГГГ")?;
+            let time = NaiveTime::parse_from_str(&value(h, TIME), "%H:%M")
+                .map_err(|_| "Укажите время в формате ЧЧ:ММ")?;
+            let title = value(h, TITLE);
+            if title.is_empty()
+                || title.chars().count() > 160
+                || title.chars().any(char::is_control)
+            {
+                return Err("Название должно содержать от 1 до 160 символов");
+            }
+            if let Some(i) = index {
+                items.remove(i);
+            }
+            let item = (day.and_time(time), title);
+            let i = items
+                .binary_search(&item)
+                .err()
+                .ok_or("Такое событие уже есть")?;
+            items.insert(i, item);
+            focus = Some(i);
+        }
+        persist(&path(), &original, &items)?;
+        FORM.with_borrow_mut(|f| {
+            if let Some(form) = f {
+                form.items = items;
+            }
+        });
+        list(h, focus);
+        set(
+            h,
+            STATUS,
+            if remove {
+                "Событие удалено"
+            } else {
+                "Сохранено на этом компьютере"
+            },
+        );
+        Ok(())
+    }
+    unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        match msg {
+            WM_COMMAND => {
+                let id = (wp & 0xffff) as i32;
+                match id {
+                    LIST if wp >> 16 == LBN_SELCHANGE as usize => populate(h),
+                    ADD => {
+                        SendMessageW(GetDlgItem(h, LIST), LB_SETCURSEL, usize::MAX, 0);
+                        populate(h);
+                        SetFocus(GetDlgItem(h, TITLE));
+                    }
+                    SAVE | REMOVE | IDOK => {
+                        if let Err(err) = change(h, id == REMOVE) {
+                            set(h, STATUS, err)
+                        }
+                    }
+                    IDCANCEL => {
+                        DestroyWindow(h);
+                    }
+                    REFRESH => refresh(h),
+                    _ => {}
+                }
+                0
+            }
+            WM_ERASEBKGND => {
+                let mut rect = std::mem::zeroed();
+                GetClientRect(h, &mut rect);
+                FORM.with_borrow(|f| {
+                    if let Some(f) = f {
+                        FillRect(wp as HDC, &rect, f.bg);
+                    }
+                });
+                1
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                let dc = wp as HDC;
+                let label = msg == WM_CTLCOLORSTATIC;
+                SetBkColor(dc, if label { 0x261119 } else { 0x43263b });
+                SetTextColor(dc, if label { 0xffb7e7 } else { 0xffffff });
+                FORM.with_borrow(|f| {
+                    f.as_ref()
+                        .map_or(0, |f| (if label { f.bg } else { f.panel }) as isize)
+                })
+            }
+            WM_DESTROY => {
+                WINDOW.store(null_mut(), SeqCst);
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(h, msg, wp, lp),
+        }
+    }
+    pub(super) fn open() {
+        if OPEN.swap(true, SeqCst) {
+            let h = WINDOW.load(SeqCst);
+            if !h.is_null() {
+                unsafe {
+                    ShowWindow(h, SW_RESTORE);
+                    SetForegroundWindow(h);
+                }
+            }
+            return;
+        }
+        if std::thread::Builder::new()
+            .name("neon-calendar".into())
+            .spawn(|| {
+                unsafe {
+                    run();
+                }
+                OPEN.store(false, SeqCst);
+            })
+            .is_err()
+        {
+            OPEN.store(false, SeqCst);
+        }
+    }
+    unsafe fn run() {
+        let module = GetModuleHandleW(null());
+        let font = CreateFontW(
+            -17,
+            0,
+            0,
+            0,
+            500,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            w!("Segoe UI"),
+        );
+        let bg = CreateSolidBrush(0x261119);
+        FORM.replace(Some(Form {
+            items: Vec::new(),
+            font,
+            bg,
+            panel: CreateSolidBrush(0x43263b),
+        }));
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            hInstance: module,
+            lpszClassName: CLASS,
+            hbrBackground: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            ..std::mem::zeroed()
+        };
+        RegisterClassW(&class);
+        let area = crate::layer::area();
+        let h = CreateWindowExW(
+            0,
+            CLASS,
+            w!("Neon Tokyo    ·    События"),
+            WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            area.x + (area.w - 610) / 2,
+            area.y + (area.h - 480) / 2,
+            610,
+            480,
+            null_mut(),
+            null_mut(),
+            module,
+            null(),
+        );
+        if h.is_null() {
+            return;
+        }
+        WINDOW.store(h, SeqCst);
+        let dark = 1i32;
+        DwmSetWindowAttribute(h, 20, (&dark as *const i32).cast(), 4);
+        let child = |kind: *const u16, id: i32, title: &str, style: u32, x, y, w, hgt| {
+            let control = CreateWindowExW(
+                0,
+                kind,
+                wide(title).as_ptr(),
+                WS_CHILD | WS_VISIBLE | style,
+                x,
+                y,
+                w,
+                hgt,
+                h,
+                id as HMENU,
+                module,
+                null(),
+            );
+            SendMessageW(control, WM_SETFONT, font as usize, 1);
+            control
+        };
+        let row = |text: &str, x, y, w| child(w!("STATIC"), 0, text, 0, x, y, w, 24);
+        row("СОБЫТИЯ    /    ЛОКАЛЬНОЕ ВРЕМЯ", 24, 16, 455);
+        child(
+            w!("BUTTON"),
+            REFRESH,
+            "Обновить",
+            WS_TABSTOP,
+            458,
+            10,
+            110,
+            30,
+        );
+        child(
+            w!("LISTBOX"),
+            LIST,
+            "",
+            WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32,
+            24,
+            49,
+            544,
+            150,
+        );
+        row("Дата   ДД.ММ.ГГГГ", 24, 210, 210);
+        row("Время   ЧЧ:ММ", 235, 210, 170);
+        child(
+            w!("BUTTON"),
+            ADD,
+            "Новое событие",
+            WS_TABSTOP,
+            412,
+            224,
+            156,
+            40,
+        );
+        let edit = |id, x, y, w, limit| {
+            let el = child(
+                w!("EDIT"),
+                id,
+                "",
+                WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+                x,
+                y,
+                w,
+                30,
+            );
+            SendMessageW(el, EM_SETLIMITTEXT, limit, 0);
+        };
+        edit(DATE, 24, 234, 189, 10);
+        edit(TIME, 235, 234, 156, 5);
+        row("Название", 24, 276, 150);
+        edit(TITLE, 24, 300, 544, 320);
+        child(
+            w!("BUTTON"),
+            REMOVE,
+            "Удалить",
+            WS_TABSTOP,
+            24,
+            346,
+            146,
+            36,
+        );
+        child(
+            w!("BUTTON"),
+            SAVE,
+            "Добавить",
+            WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+            389,
+            346,
+            179,
+            36,
+        );
+        child(w!("STATIC"), STATUS, "", 0, 24, 397, 544, 26);
+        refresh(h);
+        ShowWindow(h, SW_SHOWNORMAL);
+        SetForegroundWindow(h);
+        SetFocus(GetDlgItem(h, TITLE));
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if IsDialogMessageW(h, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        UnregisterClassW(CLASS, module);
+        FORM.replace(None);
+    }
+}
 #[derive(Default)]
 struct Agenda {
     items: Vec<Item>,
@@ -240,6 +688,30 @@ mod tests {
         assert!(a.update(t, now, Some(None)).1.is_empty());
         assert_eq!(a.items, list);
         assert!(a.update(t, now, Some(Some(list))).1.is_empty());
+    }
+    #[test]
+    fn editor_atomic_roundtrip_and_external_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "neon-events-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("events.json");
+        let items = vec![(super::super::local(), "Новая запись".to_string())];
+        persist(&path, &[], &items).unwrap();
+        assert_eq!(read(&path).unwrap(), items);
+        let mut edited = items.clone();
+        edited[0].1 = "Изменено".into();
+        persist(&path, &items, &edited).unwrap();
+        assert!(persist(&path, &items, &[]).is_err());
+        assert_eq!(read(&path).unwrap(), edited);
+        persist(&path, &edited, &[]).unwrap();
+        assert_eq!(read(&path), Some(Vec::new()));
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
     #[test]
     fn timer_only_once() {

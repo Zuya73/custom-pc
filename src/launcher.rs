@@ -206,6 +206,7 @@ enum Hit {
     Dismiss,
 }
 pub struct Launcher {
+    pub acrylic: bool,
     entries: Vec<Entry>,
     icons: HashMap<PathBuf, Pixmap>,
     updates: Receiver<Update>,
@@ -225,6 +226,7 @@ pub struct Launcher {
 impl Launcher {
     pub fn new() -> Self {
         Self {
+            acrylic: false,
             entries: Vec::new(),
             icons: HashMap::new(),
             updates: index(),
@@ -440,6 +442,7 @@ impl Launcher {
     }
     pub fn draw(&mut self, fonts: &Fonts, apps: &[App], cursor: Option<(i32, i32)>) -> Pixmap {
         let mut b = Pixmap::new(W as u32, H as u32).unwrap();
+        let a = if self.acrylic { 203 } else { 253 };
         let body = round(4., 4., W as f32 - 8., H as f32 - 8., 23.);
         fill(
             &mut b,
@@ -449,7 +452,7 @@ impl Launcher {
                 0.,
                 352.,
                 680.,
-                &[[46, 27, 65, 253], [26, 18, 44, 253], [17, 13, 31, 253]],
+                &[[46, 27, 65, a], [26, 18, 44, a], [17, 13, 31, a]],
             ),
             T,
         );

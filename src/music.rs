@@ -15,6 +15,10 @@ pub struct Track {
     #[serde(default)]
     pub art: String,
     #[serde(default)]
+    pub cover_id: Option<u32>,
+    #[serde(skip)]
+    pub cover: Option<std::rc::Rc<tiny_skia::Pixmap>>,
+    #[serde(default)]
     pub progress: Option<u16>,
     #[serde(default)]
     pub repeat: bool,
@@ -25,6 +29,7 @@ pub struct Track {
 }
 pub struct Music {
     link: Option<crate::link::Link>,
+    album: Option<crate::link::Cover>,
     pub track: Track,
     seq: u32,
     last: Instant,
@@ -36,6 +41,7 @@ impl Music {
     pub fn new() -> Self {
         Self {
             link: crate::link::Link::open(),
+            album: crate::link::Cover::open(),
             track: Track::default(),
             seq: 0,
             last: Instant::now(),
@@ -60,6 +66,18 @@ impl Music {
                 self.seq = seq;
                 if let Ok(mut t) = serde_json::from_slice::<Track>(&b) {
                     self.last = now;
+                    if let Some(id) = t.cover_id {
+                        if self.track.cover_id == Some(id) {
+                            t.cover = self.track.cover.clone();
+                        } else if let Some((_, raw)) = self
+                            .album
+                            .as_ref()
+                            .and_then(|a| a.read())
+                            .filter(|(seq, _)| *seq == id)
+                        {
+                            t.cover = decode_cover(&raw).map(std::rc::Rc::new);
+                        }
+                    }
                     if t.key != self.track.key {
                         self.last_toggle = None;
                         self.started = now;
@@ -153,4 +171,40 @@ fn bridge_health() {
         music.track.playing
     );
     assert!(!music.track.key.is_empty() && music.track.mask & 2 != 0);
+}
+
+fn decode_cover(raw: &[u8]) -> Option<tiny_skia::Pixmap> {
+    let side = crate::link::COVER_SIZE;
+    if raw.len() != side * side * 6 || !raw.is_ascii() {
+        return None;
+    }
+    let mut image = tiny_skia::Pixmap::new(side as u32, side as u32)?;
+    for (n, (dest, src)) in image
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(raw.as_chunks::<6>().0)
+        .enumerate()
+    {
+        let x = (n % side) as f32 + 0.5;
+        let y = (n / side) as f32 + 0.5;
+        let dx = (x - x.clamp(14., side as f32 - 14.)).abs();
+        let dy = (y - y.clamp(14., side as f32 - 14.)).abs();
+        let alpha = (14.5 - dx.hypot(dy)).clamp(0., 1.);
+        for (c, pair) in dest[..3].iter_mut().zip(src.as_chunks::<2>().0) {
+            *c = (u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()? as f32 * alpha)
+                as u8;
+        }
+        dest[3] = (255. * alpha) as u8;
+    }
+    Some(image)
+}
+#[test]
+fn cover_format() {
+    let side = crate::link::COVER_SIZE;
+    let art = decode_cover(&b"4689ce".repeat(side * side)).unwrap();
+    assert_eq!(art.pixel(40, 40).unwrap().red(), 0x46);
+    assert_eq!(art.pixel(0, 0).unwrap().alpha(), 0);
+    assert!(decode_cover(&b"zzzzzz".repeat(side * side)).is_none());
 }

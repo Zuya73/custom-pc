@@ -57,9 +57,43 @@ const fn decay() -> u16 {
     128
 }
 
+const fn default_color() -> [u8; 3] {
+    [179, 142, 255]
+}
+const fn default_radius() -> u8 {
+    17
+}
+const fn thresholds() -> [i32; 3] {
+    [90, 85, 70]
+}
+const fn default_grid() -> i32 {
+    12
+}
 pub const FRAME_RATES: [u32; 3] = [30, 60, 90];
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Settings {
+    #[serde(default)]
+    pub extra: [bool; 3],
+    #[serde(default)]
+    pub extra_pos: [Option<Rect>; 3],
+    #[serde(default)]
+    pub grid: bool,
+    #[serde(default = "default_grid")]
+    pub grid_step: i32,
+    #[serde(default)]
+    pub snap: bool,
+    #[serde(default)]
+    pub auto_update: bool,
+    #[serde(default = "enabled")]
+    pub acrylic: bool,
+    #[serde(default = "default_color")]
+    pub custom_color: [u8; 3],
+    #[serde(default = "default_radius")]
+    pub radius: u8,
+    #[serde(default = "full")]
+    pub card_opacity: u8,
+    #[serde(default = "thresholds")]
+    pub temp_limits: [i32; 3],
     #[serde(default = "enabled")]
     pub animations: bool,
     #[serde(default = "enabled")]
@@ -100,6 +134,17 @@ pub struct Settings {
 impl Settings {
     pub fn new(area: Rect) -> Self {
         let mut s = Settings {
+            extra: [false; 3],
+            extra_pos: [None; 3],
+            grid: false,
+            grid_step: default_grid(),
+            snap: false,
+            auto_update: false,
+            acrylic: true,
+            custom_color: default_color(),
+            radius: default_radius(),
+            card_opacity: full(),
+            temp_limits: thresholds(),
             animations: enabled(),
             notifications: true,
             fps: sixty(),
@@ -179,13 +224,92 @@ impl Settings {
         self.spectrum_opacity = self.spectrum_opacity.clamp(20, 100);
         self.sensitivity = self.sensitivity.clamp(50, 200);
         self.spectrum_decay = self.spectrum_decay.clamp(60, 300);
-        if self.accent > 4 {
+        self.grid_step = self.grid_step.clamp(4, 48);
+        self.radius = self.radius.min(32);
+        self.card_opacity = self.card_opacity.clamp(40, 100);
+        for n in &mut self.temp_limits {
+            *n = (*n).clamp(35, 110)
+        }
+        for p in &mut self.extra_pos {
+            if p.is_some_and(|r| {
+                r.x.unsigned_abs() > 100_000
+                    || r.y.unsigned_abs() > 100_000
+                    || !(1..=2000).contains(&r.w)
+                    || !(1..=2000).contains(&r.h)
+            }) {
+                *p = None
+            }
+        }
+        if self.accent as usize >= crate::palette::THEMES.len() {
             self.accent = 0
         }
         if self.spectrum_style > 4 {
             self.spectrum_style = 0
         }
         self.resize(self.scale, area, false);
+    }
+    // Grid coordinates are monitor-local, including monitors left of the primary.
+    // Nearby edges override grid alignment, but only within eight physical pixels.
+    pub fn snap_widget(&self, index: usize, mut r: Rect, work: Rect) -> Rect {
+        if self.grid {
+            let step = self.grid_step.clamp(4, 48);
+            let near = |n: i32| (n + step / 2).div_euclid(step) * step;
+            r.x = work.x + near(r.x - work.x);
+            r.y = work.y + near(r.y - work.y);
+        }
+        if self.snap {
+            let mut dx = 9i32;
+            let mut dy = 9i32;
+            let nearest = |d: &mut i32, n: i32| {
+                if n.abs() < d.abs() {
+                    *d = n
+                }
+            };
+            nearest(&mut dx, work.x - r.x);
+            nearest(&mut dx, work.right() - r.right());
+            nearest(&mut dy, work.y - r.y);
+            nearest(&mut dy, work.bottom() - r.bottom());
+            let main = self
+                .panels
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !self.hidden[*i])
+                .map(|(i, p)| (i, *p));
+            let extra = self
+                .extra_pos
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| self.extra[*i])
+                .filter_map(|(i, p)| p.map(|r| (i + 4, r)));
+            let gap = (self.scale * 3 + 50) / 100;
+            for (i, p) in main.chain(extra) {
+                if i == index
+                    || p.x >= work.right()
+                    || p.y >= work.bottom()
+                    || p.right() <= work.x
+                    || p.bottom() <= work.y
+                {
+                    continue;
+                }
+                if p.bottom() + 8 >= r.y && r.bottom() + 8 >= p.y {
+                    for x in [p.x, p.right() - r.w, p.right(), p.x - r.w] {
+                        nearest(&mut dx, x - r.x)
+                    }
+                }
+                if p.right() + 8 >= r.x && r.right() + 8 >= p.x {
+                    for y in [p.y, p.bottom() - r.h, p.bottom() - gap, p.y - r.h + gap] {
+                        nearest(&mut dy, y - r.y)
+                    }
+                }
+            }
+            if dx.abs() <= 8 {
+                r.x += dx
+            }
+            if dy.abs() <= 8 {
+                r.y += dy
+            }
+        }
+        r.fit(work)
     }
     pub fn save(&self) -> std::io::Result<()> {
         self.write_file("settings")
@@ -322,6 +446,23 @@ mod tests {
 #[cfg(test)]
 mod desktop_tests {
     use super::*;
+    #[test]
+    fn snapping_is_opt_in_and_monitor_relative() {
+        let a = Rect::new(-1600, 20, 1600, 900);
+        let mut s = Settings::new(a);
+        let r = Rect::new(-1591, 29, 400, 150);
+        assert_eq!(s.snap_widget(0, r, a), r);
+        s.grid = true;
+        s.grid_step = 12;
+        assert_eq!(s.snap_widget(0, r, a), Rect::new(-1588, 32, 400, 150));
+        s.grid = false;
+        s.snap = true;
+        let near = Rect::new(-1594, 26, 400, 150);
+        assert_eq!(s.snap_widget(0, near, a), Rect::new(-1600, 20, 400, 150));
+        let neighbor = s.panels[1];
+        let moved = Rect::new(neighbor.x - 400 + 4, neighbor.y - 2, 400, 150);
+        assert_eq!(s.snap_widget(0, moved, a).right(), neighbor.x);
+    }
     #[test]
     fn secondary_coordinates_survive_scaling() {
         let a = Rect::new(0, 0, 1920, 1080);

@@ -7,6 +7,7 @@ use crate::{
         WHITE,
     },
     layer::{area, cursor, Layer},
+    palette::THEMES,
 };
 use std::time::Instant;
 use tiny_skia::{Pixmap, Transform};
@@ -15,25 +16,38 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+#[path = "theme_file.rs"]
+mod theme_file;
 const W: i32 = 752;
 const H: i32 = 534;
-const TABS: [&str; 6] = [
+const TABS: [&str; 10] = [
     "Оформление",
     "Панель задач",
     "Виджеты",
     "Эквалайзер",
+    "Цвет и форма",
+    "Расположение",
+    "Диагностика",
     "Профили",
+    "Обновления",
     "Восстановление",
 ];
-const HINTS: [&str; 6] = [
+const HINTS: [&str; 10] = [
     "Цвета, анимация и производительность",
     "Ctrl + Alt + Пробел открывает «Пуск» в режиме Neon",
     "Карточки можно перемещать прямо на рабочем столе",
     "Визуализация звука на рабочем столе",
+    "Параметры темы меняются сразу после выбора",
+    "Дополнительные виджеты, сетка и привязка краёв",
+    "Пороги оповещений и состояние источников данных",
     "Профиль хранит внешний вид и расположение карточек",
+    concat!(
+        "Установлена версия ",
+        env!("CARGO_PKG_VERSION"),
+        "   ·   GitHub / Zuya73 / custom-pc"
+    ),
     "Можно вернуть панель Windows и оставить виджеты",
 ];
-const THEMES: [&str; 5] = ["Neon", "Лёд", "Закат", "Обложка", "Обои"];
 const STYLES: [&str; 5] = ["Зеркало", "Волна", "Спектр", "Частицы", "Сияние"];
 
 const MUTED: Ink = [184, 170, 208, 255];
@@ -41,6 +55,19 @@ const MUTED: Ink = [184, 170, 208, 255];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Accent,
+    Color,
+    Radius,
+    Background,
+    Acrylic,
+    Export,
+    Import,
+    Snap,
+    Grid,
+    StepSize,
+    Extra(usize),
+    Limit(usize),
+    Updates,
+    Releases,
     Motion,
     Notifications,
     Rate,
@@ -165,6 +192,61 @@ fn rows(tab: usize, s: &Settings, slot: usize) -> Vec<Row> {
             ("Затухание", Decay, Step(format!("{} мс", s.spectrum_decay))),
         ]),
         4 => list.extend([
+            (
+                "Цветовая палитра",
+                Accent,
+                Step(THEMES[s.accent as usize].into()),
+            ),
+            ("Свой цвет", Color, Button("Выбрать цвет")),
+            (
+                "Скругление карточек",
+                Radius,
+                Step(format!("{} px", s.radius)),
+            ),
+            (
+                "Непрозрачность фона карточек",
+                Background,
+                Step(format!("{} %", s.card_opacity)),
+            ),
+            ("Эффект стекла", Acrylic, Toggle(s.acrylic)),
+            ("Тема в формате JSON", Export, Button("Экспорт")),
+            ("Применить тему из файла", Import, Button("Импорт")),
+        ]),
+        5 => list.extend([
+            ("Привязка к краям", Snap, Toggle(s.snap)),
+            ("Перемещение по сетке", Grid, Toggle(s.grid)),
+            ("Шаг сетки", StepSize, Step(format!("{} px", s.grid_step))),
+            ("Сеть", Extra(0), Toggle(s.extra[0])),
+            ("Диски", Extra(1), Toggle(s.extra[1])),
+            ("Заряд устройств", Extra(2), Toggle(s.extra[2])),
+        ]),
+        6 => list.extend([
+            ("Уведомления", Notifications, Toggle(s.notifications)),
+            (
+                "Процессор",
+                Limit(0),
+                Step(format!("{} °C", s.temp_limits[0])),
+            ),
+            (
+                "Видеокарта",
+                Limit(1),
+                Step(format!("{} °C", s.temp_limits[1])),
+            ),
+            (
+                "Оперативная память",
+                Limit(2),
+                Step(format!("{} °C", s.temp_limits[2])),
+            ),
+        ]),
+        8 => list.extend([
+            (
+                "Автопроверка и загрузка обновлений",
+                Updates,
+                Toggle(s.auto_update),
+            ),
+            ("Официальные версии", Releases, Button("GitHub Releases")),
+        ]),
+        7 => list.extend([
             ("Локальный профиль", Profile, Step(format!("№ {slot}"))),
             ("Записать текущие настройки", Store, Button("Сохранить")),
             ("Загрузить настройки", Recall, Button("Применить")),
@@ -184,6 +266,8 @@ fn cycle<T: Copy + PartialEq>(choices: &[T], value: T, dir: i32) -> T {
 }
 
 struct Session {
+    owner: HWND,
+    dialog: Option<std::sync::mpsc::Receiver<theme_file::Reply>>,
     before: Settings,
     slot: usize,
     confirm: Option<Action>,
@@ -193,6 +277,8 @@ struct Session {
 impl Session {
     fn new(cfg: &Settings) -> Self {
         Self {
+            owner: std::ptr::null_mut(),
+            dialog: None,
             before: cfg.clone(),
             slot: 1,
             confirm: None,
@@ -205,6 +291,9 @@ impl Session {
     }
     fn change(&mut self, s: &mut Settings, action: Action, dir: i32, area: Rect) -> bool {
         use Action::*;
+        if self.dialog.is_some() {
+            return false;
+        }
         let initial = s.clone();
         let confirmed = self.confirm == Some(action);
         self.clear();
@@ -223,6 +312,29 @@ impl Session {
         match action {
             Accent => s.accent = (s.accent as i32 + dir).rem_euclid(THEMES.len() as i32) as u8,
             Notifications => s.notifications = !s.notifications,
+            Radius => s.radius = step(s.radius, 1, 0, 32),
+            Background => s.card_opacity = step(s.card_opacity, 5, 40, 100),
+            Acrylic => s.acrylic = !s.acrylic,
+            Snap => s.snap = !s.snap,
+            Grid => s.grid = !s.grid,
+            StepSize => s.grid_step = (s.grid_step + dir * 2).clamp(4, 48),
+            Extra(i) => s.extra[i] = !s.extra[i],
+            Limit(i) => s.temp_limits[i] = (s.temp_limits[i] + dir).clamp(35, 110),
+            Updates => s.auto_update = !s.auto_update,
+            Releases => {
+                if !theme_file::releases(self.owner) {
+                    self.message = "Не удалось открыть GitHub Releases"
+                }
+            }
+            Color | Export | Import => {
+                let request = match action {
+                    Color => theme_file::Request::Color,
+                    Export => theme_file::Request::Export,
+                    _ => theme_file::Request::Import,
+                };
+                self.dialog = Some(theme_file::start(self.owner, request, s));
+                self.message = "Выберите параметры в открывшемся окне";
+            }
             Motion => s.animations = !s.animations,
             Rate => s.fps = cycle(&FRAME_RATES, s.fps, dir),
             Economy => {
@@ -255,7 +367,10 @@ impl Session {
                 s.resize(SCALES[next as usize], area, false);
             }
             Card(i) => s.hidden[i] = !s.hidden[i],
-            Align => s.resize(s.scale, area, true),
+            Align => {
+                s.extra_pos = [None; 3];
+                s.resize(s.scale, area, true);
+            }
             Music => s.audio = !s.audio,
             Media => s.media_only = !s.media_only,
             Style => {
@@ -275,7 +390,8 @@ impl Session {
                 }
             }
             Recall => match Settings::profile(self.slot, area) {
-                Some(saved) => {
+                Some(mut saved) => {
+                    saved.auto_update = s.auto_update;
                     *s = saved;
                     self.message = "Профиль загружен"
                 }
@@ -306,9 +422,9 @@ fn hit(x: i32, y: i32, list: &[Row]) -> Option<Hit> {
     if (698..740).contains(&x) && (13..55).contains(&y) {
         return Some(Hit::Close);
     }
-    if (16..193).contains(&x) && y >= 92 {
-        let i = (y - 92) / 48;
-        if i < TABS.len() as i32 && (y - 92) % 48 < 42 {
+    if (16..193).contains(&x) && y >= 82 {
+        let i = (y - 82) / 36;
+        if i < TABS.len() as i32 && (y - 82) % 36 < 34 {
             return Some(Hit::Tab(i as usize));
         }
     }
@@ -353,7 +469,15 @@ fn tile(b: &mut Pixmap, x: i32, y: i32, w: i32, h: i32, color: Ink) {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct Diagnostics {
+    temperatures: [Option<i32>; 3],
+    audio: bool,
+    weather: bool,
+    music: bool,
+}
 struct View {
+    diag: Diagnostics,
     session: Session,
     tab: usize,
     focus: Option<usize>,
@@ -362,6 +486,7 @@ struct View {
 impl View {
     fn new(cfg: &Settings) -> Self {
         Self {
+            diag: Diagnostics::default(),
             session: Session::new(cfg),
             tab: 0,
             focus: None,
@@ -407,7 +532,7 @@ impl View {
         label(&mut b, f, "Neon Tokyo", 64, 38, 19., WHITE);
         label(&mut b, f, "НАСТРОЙКИ", 29, 72, 11., LILAC);
         for (i, name) in TABS.iter().enumerate() {
-            let y = 92 + 48 * i as i32;
+            let y = 82 + 36 * i as i32;
             let on = i == self.tab;
             if on || self.hover == Some(Hit::Tab(i)) {
                 tile(
@@ -415,7 +540,7 @@ impl View {
                     16,
                     y,
                     177,
-                    42,
+                    34,
                     if on {
                         [75, 48, 105, 230]
                     } else {
@@ -426,7 +551,7 @@ impl View {
             circle(
                 &mut b,
                 34.,
-                (y + 21) as f32,
+                (y + 17) as f32,
                 if on { 4. } else { 2.5 },
                 if on { PINK } else { MUTED },
                 Transform::identity(),
@@ -436,29 +561,30 @@ impl View {
                 f,
                 name,
                 49,
-                y + 21,
+                y + 17,
                 15.,
                 if on { WHITE } else { PALE },
             )
         }
-        let sample = crate::visualizer::spectrum(
-            156,
-            &[0.2, 0.6, 0.3, 0.4, 0.9, 0.1, 0.2, 0.75, 0.5, 0.3, 0.05],
-            cfg,
-            0.,
-        );
-        b.draw_pixmap(
-            24,
-            386,
-            sample.as_ref(),
-            &tiny_skia::PixmapPaint {
-                opacity: cfg.spectrum_opacity as f32 / 100.,
-                ..Default::default()
-            },
-            Transform::identity(),
-            None,
-        );
-        if cfg.panel_mode == PanelMode::Stock {
+        if self.tab == 3 {
+            let sample = crate::visualizer::spectrum(
+                156,
+                &[0.2, 0.6, 0.3, 0.4, 0.9, 0.1, 0.2, 0.75, 0.5, 0.3, 0.05],
+                cfg,
+                0.,
+            );
+            b.draw_pixmap(
+                24,
+                450,
+                sample.as_ref(),
+                &tiny_skia::PixmapPaint {
+                    opacity: cfg.spectrum_opacity as f32 / 100.,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        } else if cfg.panel_mode == PanelMode::Stock {
             label(&mut b, f, "Панель Windows", 28, 468, 13., MUTED);
             label(&mut b, f, "Активна", 28, 492, 15., ICE);
         } else {
@@ -497,6 +623,63 @@ impl View {
                 },
             );
             label(&mut b, f, name, 240, y + 24, 15., tone);
+            match action {
+                Action::Accent => {
+                    for (i, ink) in [ICE, LILAC, PINK].into_iter().enumerate() {
+                        circle(
+                            &mut b,
+                            415. + 19. * i as f32,
+                            (y + 24) as f32,
+                            8.,
+                            ink,
+                            Transform::identity(),
+                        );
+                    }
+                    text(
+                        &mut b,
+                        &f.semibold,
+                        &format!("{} / {}", cfg.accent as usize + 1, THEMES.len()),
+                        (505., (y + 24) as f32),
+                        13.,
+                        0.,
+                        MUTED,
+                    );
+                }
+                Action::Color => {
+                    let [r, g, blue] = cfg.custom_color;
+                    let p = tiny_skia::PathBuilder::from_circle(433., (y + 24) as f32, 9.).unwrap();
+                    let mut paint = tiny_skia::Paint::default();
+                    paint.set_color_rgba8(r, g, blue, 255);
+                    fill(&mut b, &p, &paint, Transform::identity());
+                    label(
+                        &mut b,
+                        f,
+                        &format!("#{r:02X}{g:02X}{blue:02X}"),
+                        451,
+                        y + 24,
+                        14.,
+                        WHITE,
+                    );
+                }
+                Action::Limit(i) => {
+                    let val = self.diag.temperatures[*i];
+                    let display = val.map_or_else(|| "Нет данных".into(), |v| format!("{v} °C"));
+                    label(
+                        &mut b,
+                        f,
+                        &display,
+                        434,
+                        y + 24,
+                        14.,
+                        if val.is_some_and(|v| v >= cfg.temp_limits[*i]) {
+                            PINK
+                        } else {
+                            ICE
+                        },
+                    );
+                }
+                _ => {}
+            }
             match control {
                 Control::Toggle(on) => {
                     tile(
@@ -540,12 +723,16 @@ impl View {
                             tone,
                         );
                     }
+                    let width: f32 = value
+                        .chars()
+                        .map(|c| f.semibold.metrics(c, 14.).advance_width)
+                        .sum();
                     text(
                         &mut b,
                         &f.semibold,
                         value,
                         (632., (y + 24) as f32),
-                        14.,
+                        14. * (92. / width.max(92.)),
                         0.,
                         WHITE,
                     );
@@ -579,18 +766,68 @@ impl View {
                 "Neon включает своё меню, док и правый блок.",
                 "Классика добавляет цветные рамки к панели Windows.",
             )),
-            4 => Some((
+            8 => Some((
+                "Источник обновлений",
+                "Версия проверяется при запуске и затем раз в сутки.",
+                "Установка после подтверждения при следующем запуске.",
+            )),
+            7 => Some((
                 "Три независимых профиля",
                 "Переключение номера выбирает место для записи.",
                 "Чтобы использовать сохранённые настройки, нажмите «Применить».",
             )),
-            5 => Some((
+            9 => Some((
                 "Что сохраняется",
                 "Возврат к Windows сохраняет виджеты и их положение.",
                 "Сброс не удаляет ваши профили и не меняет обои.",
             )),
             _ => None,
         };
+        if self.tab == 6 {
+            for (i, (name, state)) in [
+                ("Аудиовыход", self.diag.audio),
+                ("Погода", self.diag.weather),
+                ("Музыка", self.diag.music),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let x = 225 + i as i32 * 170;
+                tile(&mut b, x, 319, 165, 73, [46, 34, 65, 136]);
+                label(&mut b, f, name, x + 13, 339, 14., PALE);
+                label(
+                    &mut b,
+                    f,
+                    if state {
+                        "Есть данные"
+                    } else {
+                        "Нет данных"
+                    },
+                    x + 13,
+                    370,
+                    14.,
+                    if state { ICE } else { MUTED },
+                );
+            }
+            label(
+                &mut b,
+                f,
+                "В центре показаны текущие температуры, справа — пороги.",
+                230,
+                419,
+                13.,
+                MUTED,
+            );
+            label(
+                &mut b,
+                f,
+                "Пороги влияют только на уведомления и цвет показаний.",
+                230,
+                444,
+                13.,
+                MUTED,
+            );
+        }
         if let Some((head, a, bottom)) = info {
             if self.tab == 0 {
                 label(&mut b, f, a, 230, 422, 13., MUTED);
@@ -652,6 +889,59 @@ impl Center {
             drag: None,
         }
     }
+    pub fn diagnostics(
+        &mut self,
+        temperatures: [Option<i32>; 3],
+        audio: bool,
+        weather: bool,
+        music: bool,
+    ) {
+        if let Some(v) = self.view.as_mut() {
+            let diag = Diagnostics {
+                temperatures,
+                audio,
+                weather,
+                music,
+            };
+            if v.diag != diag && v.tab == 6 {
+                self.last = None;
+            }
+            v.diag = diag;
+        }
+    }
+    pub fn poll(&mut self, cfg: &mut Settings) -> bool {
+        use theme_file::Reply;
+        let Some(v) = self.view.as_mut() else {
+            return false;
+        };
+        let Some(dialog) = v.session.dialog.as_ref() else {
+            return false;
+        };
+        let reply = match dialog.try_recv() {
+            Ok(reply) => reply,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(_) => Reply::Status("Диалог недоступен"),
+        };
+        v.session.dialog = None;
+        self.last = None;
+        match reply {
+            Reply::Status(msg) => {
+                v.session.message = msg;
+                false
+            }
+            Reply::Color(rgb) => {
+                cfg.custom_color = rgb;
+                cfg.accent = 5;
+                v.session.message = "Цвет применён";
+                true
+            }
+            Reply::Import(theme) => {
+                theme.apply(cfg);
+                v.session.message = "Тема применена";
+                true
+            }
+        }
+    }
     pub fn owns(&self, h: HWND) -> bool {
         h == self.window.hwnd
     }
@@ -665,7 +955,9 @@ impl Center {
         if self.view.is_none() {
             let a = area();
             self.rect = Rect::new(a.x + (a.w - W) / 2, a.y + (a.h - H) / 2, W, H).fit(a);
-            self.view = Some(View::new(cfg));
+            let mut view = View::new(cfg);
+            view.session.owner = self.window.hwnd;
+            self.view = Some(view);
             self.opened = Instant::now();
             self.opening = cfg.animations && crate::ui::animations_enabled();
         }
@@ -824,15 +1116,30 @@ mod tests {
         }
     }
     #[test]
+    fn accent_picker_visits_every_theme() {
+        let area = Rect::new(0, 0, 1920, 1080);
+        let mut cfg = Settings::new(area);
+        let mut session = Session::new(&cfg);
+        for (i, title) in THEMES.iter().enumerate() {
+            assert_eq!(cfg.accent as usize, i);
+            for tab in [0, 4] {
+                let list = rows(tab, &cfg, 1);
+                assert!(matches!(&list[0].2, Control::Step(s) if s.as_str() == *title));
+            }
+            assert!(session.change(&mut cfg, Action::Accent, 1, area));
+        }
+        assert_eq!(cfg.accent, 0);
+    }
+    #[test]
     fn reset_needs_confirmation_and_is_reversible() {
         let a = Rect::new(0, 0, 1920, 1080);
         let mut s = Settings::new(a);
         s.hidden[2] = true;
         let mut session = Session::new(&s);
         assert!(session.change(&mut s, Action::Accent, -1, a));
-        assert_eq!(s.accent, 4);
+        assert_eq!(s.accent as usize, THEMES.len() - 1);
         assert!(!session.change(&mut s, Action::Reset, 1, a));
-        assert_eq!(s.accent, 4);
+        assert_eq!(s.accent as usize, THEMES.len() - 1);
         assert!(session.change(&mut s, Action::Reset, 1, a));
         assert_eq!(s.accent, 0);
         assert!(!s.hidden[2]);

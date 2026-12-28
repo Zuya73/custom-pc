@@ -81,7 +81,10 @@ impl Preview {
             SetWindowPos(
                 self.host,
                 HWND_TOPMOST,
-                (x - width / 2).clamp(8, screen().w - width - 8),
+                {
+                    let a = work_for(Rect::new(x, bottom, 1, 1));
+                    (x - width / 2).clamp(a.x + 8, (a.right() - width - 8).max(a.x + 8))
+                },
                 bottom - height,
                 width,
                 height,
