@@ -27,20 +27,24 @@ pub(super) fn halo(p: &mut Pixmap, x: i32, y: i32, level: u8) {
 }
 
 pub(super) const PER_PAGE: usize = 11;
-pub(super) const TOTAL: usize = TABS.len() + new_settings::TABS.len();
+pub(super) const TOTAL: usize = TABS.len() + new_settings::TABS.len() + studio::TABS.len();
 pub(super) const ORDER: [usize; TOTAL] = [
-    0, 4, 20, 26, 17, 1, 21, 25, 14, 18, 30, 2, 10, 13, 22, 16, 15, 27, 5, 3, 24, 29, 23, 28, 11,
-    19, 12, 6, 31, 7, 8, 9,
+    0, 32, 4, 20, 33, 35, 26, 17, 30, 39, 12, 2, 10, 13, 22, 16, 34, 15, 27, 5, 14, 40, 1, 21, 25,
+    36, 18, 11, 3, 24, 38, 29, 23, 37, 28, 19, 41, 6, 31, 7, 8, 9,
 ];
 pub(super) fn tab_name(tab: usize) -> &'static str {
-    if tab < TABS.len() {
+    if tab >= 32 {
+        studio::TABS[tab - 32].0
+    } else if tab < TABS.len() {
         TABS[tab]
     } else {
         new_settings::TABS[tab - TABS.len()].0
     }
 }
 pub(super) fn hint(tab: usize) -> &'static str {
-    if tab < HINTS.len() {
+    if tab >= 32 {
+        studio::TABS[tab - 32].1
+    } else if tab < HINTS.len() {
         HINTS[tab]
     } else {
         new_settings::TABS[tab - TABS.len()].1
@@ -162,6 +166,7 @@ impl Search {
 }
 impl Session {
     pub(super) fn remember(&mut self, s: Settings) {
+        self.redo.clear();
         if self.history.len() == 40 {
             self.history.pop_front();
         }
@@ -172,12 +177,26 @@ impl Session {
             return false;
         }
         if let Some(old) = self.history.pop_back() {
-            *s = old;
+            self.redo.push(std::mem::replace(s, old));
             self.clear();
             self.message = "Последнее изменение отменено";
             true
         } else {
             self.message = "Нет изменений для отмены";
+            false
+        }
+    }
+    pub(super) fn redo(&mut self, s: &mut Settings) -> bool {
+        if self.dialog.is_some() {
+            return false;
+        }
+        if let Some(next) = self.redo.pop() {
+            self.history.push_back(std::mem::replace(s, next));
+            self.clear();
+            self.message = "Изменение повторено";
+            true
+        } else {
+            self.message = "Нет изменений для повтора";
             false
         }
     }
@@ -502,7 +521,7 @@ mod tests {
         v.select(3);
         s.spectrum_style = 1;
         v.compare = Some(206);
-        for id in 40..42 {
+        for id in 60..62 {
             v.draw(&s, &f, &rows_for(3, &s, 1, 0))
                 .save_png(std::path::PathBuf::from(&dir).join(format!("center-{id}.png")))
                 .unwrap();

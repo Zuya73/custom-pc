@@ -190,7 +190,14 @@ pub fn select(cfg: &Settings, cover: Option<[u8; 3]>, wall: Option<[u8; 3]>) -> 
         alpha: cfg.card_opacity,
         limits: cfg.temp_limits,
     };
-    if next == old {
+    let changed = CUSTOM_STOPS.with_borrow_mut(|v| {
+        if *v == cfg.gradient {
+            return false;
+        }
+        v.clone_from(&cfg.gradient);
+        true
+    });
+    if !changed && next == old {
         return false;
     }
     THEME.set(next);
@@ -198,13 +205,14 @@ pub fn select(cfg: &Settings, cover: Option<[u8; 3]>, wall: Option<[u8; 3]>) -> 
 }
 // Isolate the simulated scenario from the desktop and any running palette fade.
 pub(crate) fn preview<T>(cfg: &Settings, paint: impl FnOnce() -> T) -> T {
-    struct Restore(Style);
+    struct Restore(Style, Vec<[u8; 3]>);
     impl Drop for Restore {
         fn drop(&mut self) {
             THEME.set(self.0);
+            CUSTOM_STOPS.replace(std::mem::take(&mut self.1));
         }
     }
-    let save = Restore(THEME.get());
+    let save = Restore(THEME.get(), CUSTOM_STOPS.with_borrow(Clone::clone));
     let mut snapshot = cfg.clone();
     snapshot.animations = false;
     select(&snapshot, save.0.color, save.0.color);
@@ -215,7 +223,7 @@ pub fn radius(r: f32) -> f32 {
     if r < 9. {
         r
     } else {
-        r * (THEME.get().radius as f32 / 17.)
+        r * (CARD.get().radius.unwrap_or(THEME.get().radius) as f32 / 17.)
     }
 }
 pub fn threshold(i: usize) -> i32 {
@@ -223,6 +231,20 @@ pub fn threshold(i: usize) -> i32 {
 }
 // Only remap purple/blue design colors. Application icons are separate bitmaps.
 pub fn map(c: Ink) -> Ink {
+    if let Some(rgb) = CARD.get().color {
+        if matches!(
+            c,
+            [149, 173, 255, _]
+                | [179, 142, 255, _]
+                | [255, 87, 187, _]
+                | [134, 105, 203, _]
+                | [226, 104, 202, _]
+        ) {
+            let mut ink = tint(c, Some(rgb));
+            ink[3] = c[3];
+            return ink;
+        }
+    }
     let mut result = base_map(c);
     // Keep the text luminance stable even when the wallpaper is almost white.
     if matches!(c, [46, 27, 65, 245] | [26, 18, 44, 245] | [17, 13, 31, 245]) {
@@ -808,4 +830,123 @@ fn custom_theme_is_scoped_and_preserves_legibility() {
         assert_eq!(map([16, 11, 30, 242])[3], 242);
     });
     assert!(old == THEME.get());
+}
+
+#[derive(Clone, Copy)]
+struct Card {
+    color: Option<[u8; 3]>,
+    radius: Option<u8>,
+    line: u8,
+    blur: u8,
+    zoom: u8,
+    isolated: bool,
+}
+thread_local! {
+    static CUSTOM_STOPS:std::cell::RefCell<Vec<[u8;3]>>=const{std::cell::RefCell::new(Vec::new())};
+    static CARD:Cell<Card>=const{Cell::new(Card{color:None,radius:None,line:15,blur:0,zoom:100,isolated:false})};
+}
+pub(crate) fn with_card<T>(s: &Settings, i: usize, base: bool, paint: impl FnOnce() -> T) -> T {
+    struct Restore(Card);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CARD.set(self.0)
+        }
+    }
+    let _reset = Restore(CARD.replace(Card {
+        color: s.widget_accent[i],
+        radius: s.widget_radius[i],
+        line: s.widget_line[i],
+        blur: s.widget_blur[i],
+        zoom: s.widget_zoom[i],
+        isolated: base && s.widget_zoom[i] < 100,
+    }));
+    paint()
+}
+pub(crate) fn zoom() -> f32 {
+    CARD.get().zoom.clamp(80, 100) as f32 / 100.
+}
+pub(crate) fn isolated() -> bool {
+    CARD.get().isolated
+}
+pub(crate) fn detail() -> (u8, u8, Vec<[u8; 3]>) {
+    (
+        CARD.get().line,
+        CARD.get().blur,
+        CUSTOM_STOPS.with_borrow(Clone::clone),
+    )
+}
+pub(crate) fn custom_stops(inks: &[Ink]) -> Option<Vec<tiny_skia::GradientStop>> {
+    use crate::draw::{ICE, LILAC, PINK};
+    if CARD.get().color.is_some()
+        || inks.len() < 2
+        || !inks.iter().all(|i| {
+            matches!(
+                *i,
+                ICE | LILAC
+                    | PINK
+                    | [134, 105, 203, 255]
+                    | [226, 104, 202, 255]
+                    | [211, 185, 255, 255]
+                    | [234, 103, 221, 255]
+            )
+        })
+    {
+        return None;
+    }
+    CUSTOM_STOPS.with_borrow(|v| {
+        (v.len() >= 2).then(|| {
+            v.iter()
+                .enumerate()
+                .map(|(i, &[r, g, b])| {
+                    tiny_skia::GradientStop::new(
+                        i as f32 / (v.len() - 1) as f32,
+                        tiny_skia::Color::from_rgba8(r, g, b, 255),
+                    )
+                })
+                .collect()
+        })
+    })
+}
+pub(crate) fn stroke() -> u8 {
+    CARD.get().line
+}
+pub(crate) fn gradient_at(u: f32) -> Option<Ink> {
+    if CARD.get().color.is_some() {
+        return None;
+    }
+    CUSTOM_STOPS.with_borrow(|v| {
+        if v.len() < 2 {
+            return None;
+        }
+        let pos = u.clamp(0., 1.) * (v.len() - 1) as f32;
+        let l = pos.floor() as usize;
+        let r = (l + 1).min(v.len() - 1);
+        let mut c = [255; 4];
+        for (i, p) in c[..3].iter_mut().enumerate() {
+            *p = (v[l][i] as f32 * (1. - pos.fract()) + v[r][i] as f32 * pos.fract()).round() as u8
+        }
+        Some(c)
+    })
+}
+#[test]
+fn gradient_scope_and_frame_cache() {
+    let r = crate::config::Rect::new(0, 0, 412, 154);
+    let mut cfg = Settings::new(r);
+    let before = gradient_at(0.);
+    cfg.gradient = vec![[255, 0, 1], [0, 255, 1], [0, 0, 255]];
+    let render = |s: &Settings| {
+        preview(s, || {
+            with_card(s, 0, false, || crate::draw::card_background(r))
+        })
+    };
+    let a = render(&cfg);
+    assert_eq!(before, gradient_at(0.));
+    cfg.gradient[1] = [255, 0, 255];
+    let b = render(&cfg);
+    assert_ne!(a.data(), b.data());
+    cfg.widget_line[0] = 0;
+    let c = render(&cfg);
+    assert_ne!(b.data(), c.data());
+    cfg.widget_radius[0] = Some(3);
+    assert_ne!(c.data(), render(&cfg).data());
 }

@@ -2,6 +2,7 @@
 mod ambient;
 mod audio;
 mod backdrop;
+mod bindings;
 mod config;
 mod connections;
 mod context_menu;
@@ -20,6 +21,7 @@ mod gpu;
 mod guides;
 mod health;
 mod indicators;
+mod island;
 mod launcher;
 mod layer;
 mod link;

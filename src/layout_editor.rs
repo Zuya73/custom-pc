@@ -111,6 +111,7 @@ struct Miniatures {
 }
 #[derive(Default)]
 pub(super) struct Editor {
+    protected: Option<(i32, i32, Rect, bool)>,
     cache: std::cell::RefCell<Option<Miniatures>>,
     current: usize,
     last_point: Option<(i32, i32)>,
@@ -140,12 +141,28 @@ impl Editor {
         }
     }
     pub(super) fn cancel(&mut self) {
+        self.protected = None;
         self.drag = None;
         self.resizing = None;
         self.last_point = None;
     }
     pub(super) fn dragging(&self) -> bool {
-        self.drag.is_some()
+        self.drag.is_some() || self.protected.is_some()
+    }
+    pub(super) fn protect(&mut self, s: &Settings, x: i32, y: i32) -> bool {
+        let displays = screens();
+        let map = Map::new(&displays);
+        let (px, py) = map.point(x, y);
+        if !displays.iter().any(|&r| inside(r, px, py)) {
+            return false;
+        }
+        let empty = !positions(s)
+            .iter()
+            .enumerate()
+            .any(|(i, &r)| visible(s, i) && inside(r, px, py));
+        self.cancel();
+        self.protected = Some((px, py, Rect::new(px, py, 0, 0), empty));
+        true
     }
     fn pick(&mut self, s: &Settings, x: i32, y: i32, map: Map, rects: &[Rect; 19]) -> bool {
         for i in (0..19).rev() {
@@ -167,6 +184,10 @@ impl Editor {
         let displays = screens();
         let map = Map::new(&displays);
         let (px, py) = map.point(x, y);
+        if let Some((sx, sy, r, _)) = self.protected.as_mut() {
+            let next = Rect::new(px.min(*sx), py.min(*sy), (px - *sx).abs(), (py - *sy).abs());
+            return std::mem::replace(r, next) != next;
+        }
         if let Some((dx, dy, old)) = self.drag {
             if let Some((sx, sy, scale, left)) = self.resizing {
                 let sign = if left { -1 } else { 1 };
@@ -268,6 +289,16 @@ impl Editor {
         }
         self.motion(s, x, y);
         self.last_point = None;
+        if let Some((_, _, r, empty)) = self.protected.take() {
+            let next = if r.w >= 16 && r.h >= 16 {
+                Some(r)
+            } else if empty && r.w < 16 && r.h < 16 {
+                None
+            } else {
+                return false;
+            };
+            return std::mem::replace(&mut s.protected, next) != next;
+        }
         let Some((_, _, r)) = self.drag.take() else {
             return false;
         };
@@ -353,6 +384,21 @@ impl Editor {
                     for y in (r.y + 4..r.bottom() - 3).step_by(step) {
                         circle(b, x as f32, y as f32, 0.65, [184, 170, 208, 80], t);
                     }
+                }
+            }
+        }
+        if let Some(region) = self.protected.map(|p| p.2).or(s.protected) {
+            let r = map.project(region);
+            let x = r.x.max(225);
+            let y = r.y.max(148);
+            let w = r.right().min(730) - x;
+            let h = r.bottom().min(430) - y;
+            if w > 1 && h > 1 {
+                let path = round(x as f32, y as f32, w as f32, h as f32, 3.);
+                fill(b, &path, &solid([255, 87, 187, 57]), t);
+                line(b, &path, &solid(PINK), 1.6, t);
+                if w > 100 && h > 28 {
+                    label(b, f, "Без карточек", x + 8, y + 12, 12., WHITE);
                 }
             }
         }
@@ -455,7 +501,7 @@ impl Editor {
                 label(
                     b,
                     f,
-                    "Точка меняет размер карточки. Ниже — размеры панели в пикселях.",
+                    "Ctrl + рамка — защита зоны. Ctrl + клик по пустому месту — сброс.",
                     231,
                     475,
                     13.,
@@ -701,6 +747,29 @@ fn frame_history_is_bounded_and_ignores_invalid_samples() {
     }
     assert_eq!(frames.values.len(), 120);
     assert_eq!(frames.stats(), Some((11., 20.)));
+}
+#[test]
+fn protected_region_uses_monitor_coordinates_and_click_clears() {
+    let displays = screens();
+    let map = Map::new(&displays);
+    let r = map.project(displays[0]);
+    if r.w < 60 || r.h < 60 {
+        return;
+    }
+    let mut s = Settings::new(displays[0]);
+    s.hidden = [true; 4];
+    s.extra.fill(false);
+    let mut editor = Editor::default();
+    let x = r.x + 15;
+    let y = r.y + 15;
+    assert!(editor.protect(&s, x + 30, y + 30));
+    assert!(editor.finish(&mut s, x, y));
+    let p = s.protected.unwrap();
+    let (a, b) = map.point(x, y);
+    assert_eq!((p.x, p.y), (a, b));
+    assert!(editor.protect(&s, x, y));
+    assert!(editor.finish(&mut s, x, y));
+    assert!(s.protected.is_none());
 }
 #[test]
 fn stack_moves_all_members_and_respects_locked_anchors() {

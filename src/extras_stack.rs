@@ -150,45 +150,72 @@ pub(super) fn decorated(
     fonts: &Fonts,
     render: impl FnOnce(&Fonts) -> Pixmap,
 ) -> Pixmap {
-    let mut b = crate::efficiency::with_contrast(i, || render(&fonts.for_card(cfg, i)));
-    let t = Transform::from_scale(b.width() as f32 / 412., b.height() as f32 / 154.);
-    let glow = cfg.widget_glow[i] as f32 / 100.;
-    if glow > 0. {
-        for (width, base) in [(12., 28.), (7., 58.), (3., 112.)] {
-            let mut a = LILAC;
-            let mut z = PINK;
-            a[3] = (glow * base) as u8;
-            z[3] = a[3];
-            line(
-                &mut b,
-                &round(5., 5., 402., 144., 17.),
-                &gradient(0., 0., 412., 154., &[a, z, a]),
-                width,
-                t,
+    let content = crate::palette::with_card(cfg, i, true, || {
+        crate::efficiency::with_contrast(i, || render(&fonts.for_card(cfg, i)))
+    });
+    crate::palette::with_card(cfg, i, false, || {
+        let zoom = crate::palette::zoom();
+        let mut b = if zoom < 1. {
+            let (w, h) = (content.width() as i32, content.height() as i32);
+            let mut frame = crate::efficiency::with_contrast(i, || {
+                crate::draw::card_background(Rect::new(0, 0, w, h))
+            });
+            let transform = Transform::from_scale(zoom, zoom)
+                .post_translate(w as f32 * (1. - zoom) * 0.5, h as f32 * (1. - zoom) * 0.5);
+            frame.draw_pixmap(
+                0,
+                0,
+                content.as_ref(),
+                &tiny_skia::PixmapPaint {
+                    quality: tiny_skia::FilterQuality::Bilinear,
+                    ..Default::default()
+                },
+                transform,
+                None,
             );
-        }
-    }
-    if let Some(g) = group(cfg, i) {
-        let n = members(cfg, g).count();
-        if n > 1 {
-            for (p, id) in members(cfg, g).enumerate() {
-                let x = 206. + 9. * (p as f32 - (n - 1) as f32 / 2.);
-                circle(
+            frame
+        } else {
+            content
+        };
+        let t = Transform::from_scale(b.width() as f32 / 412., b.height() as f32 / 154.);
+        let glow = cfg.widget_glow[i] as f32 / 100.;
+        if glow > 0. {
+            for (width, base) in [(12., 28.), (7., 58.), (3., 112.)] {
+                let mut a = LILAC;
+                let mut z = PINK;
+                a[3] = (glow * base) as u8;
+                z[3] = a[3];
+                line(
                     &mut b,
-                    x,
-                    144.,
-                    if id == i { 2.6 } else { 1.8 },
-                    if id == i { PINK } else { LILAC },
+                    &round(5., 5., 402., 144., 17.),
+                    &gradient(0., 0., 412., 154., &[a, z, a]),
+                    width,
                     t,
-                )
+                );
             }
         }
-    }
-    let (top, bottom) = cfg.column_edges(i);
-    if top || bottom {
-        seams(&mut b, top, bottom)
-    }
-    b
+        if let Some(g) = group(cfg, i) {
+            let n = members(cfg, g).count();
+            if n > 1 {
+                for (p, id) in members(cfg, g).enumerate() {
+                    let x = 206. + 9. * (p as f32 - (n - 1) as f32 / 2.);
+                    circle(
+                        &mut b,
+                        x,
+                        144.,
+                        if id == i { 2.6 } else { 1.8 },
+                        if id == i { PINK } else { LILAC },
+                        t,
+                    )
+                }
+            }
+        }
+        let (top, bottom) = cfg.column_edges(i);
+        if top || bottom {
+            seams(&mut b, top, bottom)
+        }
+        b
+    })
 }
 // Continue the outer stroke across adjacent layered windows. Replace the
 // transparent rounded corners as well as the two inner horizontal borders.
@@ -326,7 +353,11 @@ impl Extras {
         for (i, layer) in self.cards.iter_mut().enumerate() {
             if !self.covered[i] {
                 if let Some(w) = layer {
-                    w.flow(t, cfg.column_edges(i + 4));
+                    if cfg.widget_line[i + 4] > 0 {
+                        crate::palette::with_card(cfg, i + 4, false, || {
+                            w.flow(t, cfg.column_edges(i + 4))
+                        });
+                    }
                 }
             }
         }
@@ -355,4 +386,16 @@ fn layout_memo_observes_spacing_and_locks() {
     let mut stacks = Stacks::default();
     stacks.sync(&mut cfg, area);
     assert_eq!(cfg.panels[0], anchor);
+}
+
+impl Extras {
+    pub(crate) fn conceal(&mut self) {
+        self.state.mixer.sync(false);
+        self.hide_details();
+        for card in self.cards.iter_mut().flatten() {
+            card.hide()
+        }
+        self.dirty.fill(true);
+        self.placement = Instant::now();
+    }
 }

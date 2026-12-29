@@ -64,6 +64,18 @@ const fn default_halo() -> u8 {
 const fn default_eq() -> [u8; 3] {
     [100; 3]
 }
+const fn default_eq_y() -> u8 {
+    80
+}
+const fn default_eq_span() -> u8 {
+    90
+}
+const fn default_widget_zoom() -> [u8; 19] {
+    [100; 19]
+}
+const fn default_widget_line() -> [u8; 19] {
+    [14; 19]
+}
 const fn enabled() -> bool {
     true
 }
@@ -90,7 +102,7 @@ const fn default_grid() -> i32 {
     12
 }
 #[path = "scenes.rs"]
-mod scenes;
+pub(crate) mod scenes;
 pub use scenes::{auto_scene, SCENES};
 const fn default_width() -> i32 {
     44
@@ -142,6 +154,63 @@ fn game_key(path: &str) -> String {
 }
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Settings {
+    #[serde(default = "enabled")]
+    pub dock_second: bool,
+    #[serde(default = "enabled")]
+    pub dock_launch: bool,
+    #[serde(default = "enabled")]
+    pub dock_counts: bool,
+    #[serde(default)]
+    pub start_history: bool,
+    #[serde(default = "enabled")]
+    pub dock_favorites: bool,
+    #[serde(default)]
+    pub island: bool,
+    #[serde(default = "enabled")]
+    pub song_trail: bool,
+    #[serde(default)]
+    pub player_hover: bool,
+    #[serde(default)]
+    pub eq_position: u8,
+    #[serde(default)]
+    pub eq_dashboard: bool,
+    #[serde(default)]
+    pub protected: Option<Rect>,
+    #[serde(default = "default_eq_y")]
+    pub eq_y: u8,
+    #[serde(default = "default_eq_span")]
+    pub eq_span: u8,
+    #[serde(default)]
+    pub auto_wall: bool,
+    #[serde(default)]
+    pub auto_artist: bool,
+    #[serde(default)]
+    pub auto_game: bool,
+    #[serde(default)]
+    pub audio_games: bool,
+    #[serde(default)]
+    pub clear_desktop: bool,
+    #[serde(default)]
+    pub icon_zoom: bool,
+    #[serde(default)]
+    pub folder_peek: bool,
+    #[serde(default)]
+    pub game_servers: [String; 2],
+    #[serde(default)]
+    pub gradient: Vec<[u8; 3]>,
+    #[serde(default)]
+    pub widget_accent: [Option<[u8; 3]>; 19],
+    #[serde(default)]
+    pub widget_radius: [Option<u8>; 19],
+    #[serde(default = "default_widget_zoom")]
+    pub widget_zoom: [u8; 19],
+    #[serde(default = "default_widget_line")]
+    pub widget_line: [u8; 19],
+    #[serde(default)]
+    pub widget_blur: [u8; 19],
+    #[serde(default)]
+    pub font_file: String,
+
     #[serde(default = "enabled")]
     pub dock_dividers: bool,
     #[serde(default = "enabled")]
@@ -414,6 +483,34 @@ impl Settings {
             spectrum_auto: false,
             slot_gap: 0,
             eq_gain: [100; 3],
+            dock_second: true,
+            dock_launch: true,
+            dock_counts: true,
+            start_history: false,
+            dock_favorites: true,
+            island: false,
+            song_trail: true,
+            player_hover: false,
+            eq_position: 0,
+            eq_dashboard: false,
+            protected: None,
+            eq_y: 80,
+            eq_span: 90,
+            auto_wall: false,
+            auto_artist: false,
+            auto_game: false,
+            audio_games: false,
+            clear_desktop: false,
+            icon_zoom: false,
+            folder_peek: false,
+            game_servers: Default::default(),
+            gradient: Default::default(),
+            widget_accent: Default::default(),
+            widget_radius: Default::default(),
+            widget_zoom: [100; 19],
+            widget_line: [14; 19],
+            widget_blur: Default::default(),
+            font_file: Default::default(),
             favorites: Vec::new(),
             dock_zoom: true,
             dock_temps: false,
@@ -579,6 +676,34 @@ impl Settings {
         Some(s)
     }
     pub(crate) fn normalize(&mut self, area: Rect) {
+        self.protected = self.protected.filter(|r| {
+            r.x.unsigned_abs() < 100000
+                && r.y.unsigned_abs() < 100000
+                && (1..=65535).contains(&r.w)
+                && (1..=65535).contains(&r.h)
+        });
+        self.eq_position = self.eq_position.min(3);
+        self.eq_y = self.eq_y.min(100);
+        self.eq_span = self.eq_span.clamp(20, 100);
+        self.gradient.truncate(256);
+        if self.gradient.len() < 2 {
+            self.gradient.clear();
+        }
+        for i in 0..19 {
+            self.widget_line[i] = self.widget_line[i].min(40);
+            self.widget_zoom[i] = self.widget_zoom[i].clamp(80, 100);
+            self.widget_blur[i] = self.widget_blur[i].min(100);
+            self.widget_radius[i] = self.widget_radius[i].map(|v| v.min(32));
+        }
+        for server in &mut self.game_servers {
+            if server.len() > 256 {
+                server.clear();
+            }
+        }
+        if self.font_file.len() > 4096 {
+            self.font_file.clear();
+        }
+
         self.dock_icons = self.dock_icons.min(5);
         self.start_columns = self.start_columns.clamp(4, 8);
         self.clock_style = self.clock_style.min(4);
@@ -713,7 +838,33 @@ impl Settings {
                 r.y += dy
             }
         }
-        r.fit(work)
+        self.avoid(index, r.fit(work), work)
+    }
+    pub fn card_point(&self, i: usize, r: Rect, p: (i32, i32)) -> (i32, i32) {
+        let zoom = self.widget_zoom[i].clamp(80, 100) as f32 / 100.;
+        let inv =
+            |v: i32, n: i32| ((v as f32 - n as f32 * 0.5) / zoom + n as f32 * 0.5).floor() as i32;
+        (inv(p.0 - r.x, r.w), inv(p.1 - r.y, r.h))
+    }
+    pub fn avoid(&self, _i: usize, r: Rect, work: Rect) -> Rect {
+        let Some(p) = self.protected else { return r };
+        let clear = |v: Rect| {
+            v.x >= p.right() || v.y >= p.bottom() || v.right() <= p.x || v.bottom() <= p.y
+        };
+        if clear(r) {
+            return r;
+        }
+        [
+            Rect { x: p.x - r.w, ..r },
+            Rect { x: p.right(), ..r },
+            Rect { y: p.y - r.h, ..r },
+            Rect { y: p.bottom(), ..r },
+        ]
+        .into_iter()
+        .map(|v| v.fit(work))
+        .filter(|&v| clear(v))
+        .min_by_key(|v| (v.x - r.x).abs() + (v.y - r.y).abs())
+        .unwrap_or(r)
     }
     pub fn align_grid(&mut self) {
         let mut layout = self.clone();
@@ -750,7 +901,11 @@ impl Settings {
                 let base = layout.snap_widget(i, r, work);
                 let step = self.grid_step;
                 for (dx, dy) in [(0, 0), (0, step), (0, -step), (step, 0), (-step, 0)] {
-                    let t = Rect::new(base.x + dx, base.y + dy, r.w, r.h).fit(work);
+                    let t = layout.avoid(
+                        i,
+                        Rect::new(base.x + dx, base.y + dy, r.w, r.h).fit(work),
+                        work,
+                    );
                     if !placed
                         .iter()
                         .any(|&(old, new)| overlaps(t, new) && !overlaps(r, old))
@@ -1080,4 +1235,20 @@ fn separate_game_paths_survive_roundtrip() {
     assert_eq!(cfg.game_defaults(), original);
     assert_eq!(cfg.game_profiles.len(), 1);
     assert!(!cfg.set_game("game.exe", Some(a)));
+}
+
+#[test]
+fn protected_area_and_scaled_hits() {
+    let a = Rect::new(-1920, 0, 1920, 1080);
+    let mut s = Settings::new(a);
+    let mut v = Rect::new(-1550, 100, 412, 154);
+    s.protected = Some(Rect::new(-1200, 0, 800, 540));
+    v = s.snap_widget(3, v, a);
+    assert_eq!(v.right(), -1200);
+    assert_eq!(s.card_point(3, v, (v.x + 140, v.y + 84)), (140, 84));
+    s.widget_zoom[3] = 80;
+    assert_eq!(
+        s.card_point(3, v, (v.x + 206 + 40, v.y + 77 + 32)),
+        (256, 117)
+    );
 }

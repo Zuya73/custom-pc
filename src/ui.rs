@@ -46,6 +46,8 @@ enum Event {
     Mode(PanelMode),
     Launcher,
     Center,
+    Clean,
+    Outputs,
     Down(HWND, POINT),
     RightDown(HWND, POINT),
     Up,
@@ -109,6 +111,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         OPEN_CENTER => Event::Center,
         crate::winkey::LAUNCH => Event::Launcher,
         WM_HOTKEY if wp == 44 || wp == 45 => Event::Shelf(wp == 44),
+        WM_HOTKEY if wp == 46 => Event::Clean,
         WM_HOTKEY if wp == 43 => Event::Center,
         WM_HOTKEY if wp == 41 => Event::Mode(PanelMode::Stock),
         WM_HOTKEY if wp == 42 => Event::Launcher,
@@ -522,7 +525,32 @@ pub(crate) fn animations_enabled() -> bool {
     }
     enabled != 0
 }
+pub(crate) fn audio_outputs() {
+    EVENTS.with(|q| q.borrow_mut().push(Event::Outputs));
+}
+fn recovery_settings(area: Rect) -> Settings {
+    let mut s = Settings::new(area);
+    s.panel_mode = PanelMode::Stock;
+    s.audio = false;
+    s.volume_osd = false;
+    s.caps_osd = false;
+    s.language_osd = false;
+    s.focus_border = false;
+    s.file_shelf = false;
+    s.live_wallpaper = false;
+    s.animations = false;
+    s.notifications = false;
+    s.acrylic = false;
+    s.hidden = [false, true, true, true];
+    s
+}
 struct App {
+    island: crate::island::Island,
+    profiles: crate::bindings::Profiles,
+    clean: bool,
+    safe: bool,
+    player_time: Option<Instant>,
+    player_auto: bool,
     usb: crate::indicators::Usb,
     schedule: crate::efficiency::Schedule,
     player: crate::player::Expanded,
@@ -582,7 +610,15 @@ impl App {
             .map(|s| Layer::new(&format!("Neon Tokyo Rust · {s}"), true));
         let tray = Tray::new(widgets[0].hwnd);
         let area = area();
-        let cfg = Settings::load_desktop(area);
+        let safe = matches!(
+            std::env::args().nth(1).as_deref(),
+            Some("--safe-mode" | "--recovered")
+        );
+        let cfg = if safe {
+            recovery_settings(area)
+        } else {
+            Settings::load_desktop(area)
+        };
         ANIMATIONS.set(cfg.animations);
         crate::motion::configure(&cfg);
         crate::palette::select(&cfg, None, None);
@@ -595,6 +631,12 @@ impl App {
         let stats = Default::default();
         let audio = audio::start(cfg.audio, cfg.media_only);
         let mut app = Self {
+            island: Default::default(),
+            profiles: Default::default(),
+            clean: false,
+            safe,
+            player_time: None,
+            player_auto: false,
             usb: Default::default(),
             schedule: Default::default(),
             player: Default::default(),
@@ -655,7 +697,7 @@ impl App {
         self.draw_card(i, true);
     }
     fn draw_card(&mut self, i: usize, transition: bool) {
-        if self.extras.hidden(&self.cfg, i) {
+        if self.clean || self.extras.hidden(&self.cfg, i) {
             self.widgets[i].hide();
             if i == 3 {
                 self.hover = Default::default();
@@ -706,13 +748,15 @@ impl App {
             draw::meters(&mut frame, target, &self.cfg, self.stats.vram);
             self.widgets[i].upload(r, &frame, draw::alpha(&self.cfg, i));
         } else if i == 3 {
-            self.hover.upload(
-                image,
-                &mut self.widgets[3],
-                r,
-                self.music.track.mask,
-                draw::alpha(&self.cfg, 3),
-            );
+            crate::palette::with_card(&self.cfg, 3, false, || {
+                self.hover.upload(
+                    image,
+                    &mut self.widgets[3],
+                    r,
+                    self.music.track.mask,
+                    draw::alpha(&self.cfg, 3),
+                )
+            });
         } else {
             self.widgets[i].upload(r, image, draw::alpha(&self.cfg, i));
         }
@@ -720,7 +764,7 @@ impl App {
     fn animate_cards(&mut self) -> bool {
         let now = Instant::now();
         let mut active = false;
-        if !self.extras.hidden(&self.cfg, 3) && !self.schedule.covered[3] {
+        if !self.clean && !self.extras.hidden(&self.cfg, 3) && !self.schedule.covered[3] {
             let r = self.cfg.panels[3];
             let mask = self.music.track.mask;
             let p = cursor();
@@ -731,7 +775,8 @@ impl App {
                 && p.y < r.bottom()
                 && unsafe { WindowFromPoint(p) } == self.widgets[3].hwnd
             {
-                draw::PlayerHover::hit((p.x - r.x) * 412 / r.w, (p.y - r.y) * 154 / r.h, mask)
+                let (x, y) = self.cfg.card_point(3, r, (p.x, p.y));
+                draw::PlayerHover::hit(x * 412 / r.w, y * 154 / r.h, mask)
             } else {
                 None
             };
@@ -739,13 +784,15 @@ impl App {
                 .liked(self.music.track.liked, &self.music.track.key, now);
             if self.hover.update(now, target) && self.fades[3].is_none() {
                 if let Some(base) = &self.images[3] {
-                    self.hover.upload(
-                        base,
-                        &mut self.widgets[3],
-                        r,
-                        mask,
-                        draw::alpha(&self.cfg, 3),
-                    );
+                    crate::palette::with_card(&self.cfg, 3, false, || {
+                        self.hover.upload(
+                            base,
+                            &mut self.widgets[3],
+                            r,
+                            mask,
+                            draw::alpha(&self.cfg, 3),
+                        )
+                    });
                 }
             }
             active = self.hover.moving();
@@ -788,7 +835,9 @@ impl App {
                 draw::meters(&mut f.frame, self.usage, &self.cfg, self.stats.vram);
             }
             if i == 3 {
-                self.hover.paint(&mut f.frame, self.music.track.mask, false);
+                crate::palette::with_card(&self.cfg, 3, false, || {
+                    self.hover.paint(&mut f.frame, self.music.track.mask, false)
+                });
             }
             self.widgets[i].upload(self.cfg.panels[i], &f.frame, draw::alpha(&self.cfg, i));
             if ease(elapsed / length) >= 1. {
@@ -807,7 +856,7 @@ impl App {
         }
     }
     fn save(&self) {
-        if self.cfg.save().is_err() {
+        if !self.safe && self.profiles.persistent(&self.cfg).save().is_err() {
             crate::health::record(crate::health::Event::SaveFailed);
             eprintln!("Не удалось сохранить настройки");
         }
@@ -967,6 +1016,15 @@ impl App {
         unsafe {
             UnregisterHotKey(owner, 41);
             UnregisterHotKey(owner, 42);
+            UnregisterHotKey(owner, 46);
+            if self.cfg.clear_desktop || self.desktop.clean() {
+                RegisterHotKey(
+                    owner,
+                    46,
+                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                    VK_F9 as u32,
+                );
+            }
             if self.cfg.panel_mode != PanelMode::Stock {
                 RegisterHotKey(
                     owner,
@@ -1152,6 +1210,10 @@ impl App {
                 self.others.each(|d| d.invalidate());
                 self.save();
             }
+            Event::Outputs => self.dock.outputs(),
+            Event::Down(h, _) | Event::Menu(h) if self.island.owns(h) => {}
+            Event::Click(h, p) if self.island.owns(h) => self.island.click(p, &mut self.music),
+            Event::Clean => self.desktop.toggle_clean(),
             Event::Center => self.center.show(&self.cfg, &self.fonts),
             Event::Char(h, c) if self.center.owns(h) => self.center.character(c as u32),
             Event::Down(h, p) if self.center.owns(h) => self.center.down(p, &self.cfg),
@@ -1180,6 +1242,8 @@ impl App {
                         && (p.y - start.y).abs() <= 3
                     {
                         if i == 3 {
+                            self.player_auto = false;
+                            self.player_time = None;
                             self.player.toggle(
                                 self.cfg.panels[3],
                                 &self.fonts,
@@ -1191,14 +1255,17 @@ impl App {
                         if i == 2 {
                             let r = self.cfg.panels[i];
                             draw::weather_click(
-                                (p.x - r.x) * 412 / r.w,
-                                (p.y - r.y) * 154 / r.h,
+                                self.cfg.card_point(i, r, (p.x, p.y)).0 * 412 / r.w,
+                                self.cfg.card_point(i, r, (p.x, p.y)).1 * 154 / r.h,
                                 self.weather.value.as_ref(),
                             );
                         } else {
                             if i == 0 {
                                 let r = self.cfg.panels[i];
-                                draw::clock_click((p.x - r.x) * 412 / r.w, (p.y - r.y) * 154 / r.h);
+                                draw::clock_click(
+                                    self.cfg.card_point(i, r, (p.x, p.y)).0 * 412 / r.w,
+                                    self.cfg.card_point(i, r, (p.x, p.y)).1 * 154 / r.h,
+                                );
                             } else {
                                 draw::cycle_card(i);
                             }
@@ -1279,10 +1346,10 @@ impl App {
                     }
                     if i == 3 {
                         let r = self.cfg.panels[i];
-                        if self
-                            .music
-                            .press((p.x - r.x) * 412 / r.w, (p.y - r.y) * 154 / r.h)
-                        {
+                        if self.music.press(
+                            self.cfg.card_point(i, r, (p.x, p.y)).0 * 412 / r.w,
+                            self.cfg.card_point(i, r, (p.x, p.y)).1 * 154 / r.h,
+                        ) {
                             return;
                         }
                     }
@@ -1376,6 +1443,27 @@ impl App {
     fn customize(&mut self, cmd: crate::settings_ui::Command) {
         use crate::settings_ui::Command::*;
         let message = match cmd {
+            ClearNow => {
+                self.desktop.toggle_clean();
+                return;
+            }
+            BindArtist | BindGame | BindWallpaper | Unbind => {
+                self.profiles
+                    .command(cmd, &self.cfg, self.area, &self.music.track);
+                return;
+            }
+            Bench => {
+                if self.customize.is_some() {
+                    return;
+                }
+                let (tx, rx) = mpsc::channel();
+                self.customize = Some(rx);
+                let cfg = self.cfg.clone();
+                thread::spawn(move || {
+                    let _ = tx.send(crate::bindings::bench(cfg));
+                });
+                return;
+            }
             SaveWindows => self.workspace.save(),
             RestoreWindows => self.workspace.restore(),
             LockArt | FolderThemes => {
@@ -1412,8 +1500,21 @@ impl App {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        if let Some(msg) = self.profiles.poll() {
+            if !msg.is_empty() {
+                self.toast.show(&self.fonts, &msg)
+            }
+        }
+        if self.normal_session
+            && self
+                .profiles
+                .update(&mut self.cfg, self.area, &self.music.track)
+        {
+            self.apply_settings();
+            return;
+        }
         self.extras.sync(&mut self.cfg, self.area);
-        if crate::config::auto_scene(&mut self.cfg) {
+        if !self.profiles.active() && crate::config::auto_scene(&mut self.cfg) {
             self.apply_settings();
             return;
         }
@@ -1464,7 +1565,29 @@ impl App {
             self.extras
                 .game(&self.cfg, &self.fonts, &self.stats, paused);
         }
-        self.desktop.tick(&self.cfg, paused);
+        self.desktop.tick(&self.cfg, paused, &self.fonts);
+        self.island.tick(
+            &self.cfg,
+            &self.fonts,
+            &self.music.track,
+            paused || self.desktop.clean(),
+        );
+        if self.clean != self.desktop.clean() {
+            self.clean = self.desktop.clean();
+            self.panel_keys();
+            if self.clean {
+                self.player.hide();
+                self.extras.conceal();
+                for w in &mut self.widgets {
+                    w.hide()
+                }
+                self.fades = Default::default();
+            } else {
+                self.images = Default::default();
+                self.schedule.invalidate();
+                self.repaint();
+            }
+        }
         self.indicators.tick(
             &self.cfg,
             &self.fonts,
@@ -1602,6 +1725,10 @@ impl App {
             self.others.each(|d| d.invalidate());
             self.dock.invalidate();
         }
+        if self.clean {
+            self.panel_tick();
+            return;
+        }
         if weather_changed
             || (self.cfg.animations
                 && !self.extras.hidden(&self.cfg, 2)
@@ -1621,6 +1748,29 @@ impl App {
         {
             self.player.hide();
         } else {
+            if self.cfg.player_hover {
+                let h = unsafe { WindowFromPoint(cursor()) };
+                let inside = h == self.widgets[3].hwnd || self.player.owns(h);
+                let open = self.player.open();
+                if (inside && !open) || (!inside && open && self.player_auto) {
+                    let start = self.player_time.get_or_insert_with(Instant::now);
+                    if start.elapsed() >= Duration::from_millis(if open { 360 } else { 520 }) {
+                        self.player_auto = !open;
+                        self.player_time = None;
+                        self.player.toggle(
+                            self.cfg.panels[3],
+                            &self.fonts,
+                            &self.music.track,
+                            &self.cfg,
+                        );
+                    }
+                } else {
+                    self.player_time = None
+                }
+            } else if self.player_auto {
+                self.player_auto = false;
+                self.player.hide()
+            }
             self.player.update(
                 self.cfg.panels[3],
                 &self.fonts,
@@ -1648,7 +1798,7 @@ impl App {
             self.notify(&msg);
         }
         for (i, w) in self.widgets.iter_mut().enumerate() {
-            if self.extras.hidden(&self.cfg, i) {
+            if self.clean || self.extras.hidden(&self.cfg, i) {
                 w.hide();
                 continue;
             }
@@ -1671,7 +1821,7 @@ pub fn run(smoke: bool) -> bool {
         let Some(mut app) = App::new() else {
             return false;
         };
-        if !smoke {
+        if !smoke && !app.safe {
             crate::health::record(crate::health::Event::Started);
             app.normal_session = true;
             crate::workspace::recovery();
@@ -1697,7 +1847,7 @@ pub fn run(smoke: bool) -> bool {
             app.dock.animate(&app.fonts);
         }
         app.tray.add();
-        if !smoke {
+        if !smoke && !app.safe {
             crate::updates::healthy();
         }
         'ui: loop {
@@ -1778,8 +1928,14 @@ pub fn run(smoke: bool) -> bool {
                     app.edge_tick = Instant::now();
                     let t = started.elapsed().as_secs_f32() / 6.;
                     for (i, w) in app.widgets.iter_mut().enumerate() {
-                        if !app.schedule.covered[i] && !app.extras.hidden(&app.cfg, i) {
-                            w.flow(t, app.cfg.column_edges(i));
+                        if !app.clean
+                            && !app.schedule.covered[i]
+                            && !app.extras.hidden(&app.cfg, i)
+                            && app.cfg.widget_line[i] > 0
+                        {
+                            crate::palette::with_card(&app.cfg, i, false, || {
+                                w.flow(t, app.cfg.column_edges(i))
+                            });
                         }
                     }
                     app.extras.flow(&app.cfg, t);
@@ -1800,6 +1956,7 @@ pub fn run(smoke: bool) -> bool {
                         && (app.toast.tick()
                             | app.indicators.animate()
                             | app.desktop.animate()
+                            | app.island.animate(&app.fonts, &app.music.track)
                             | app.workspace.animate()
                             | app.player.animate(&levels)
                             | app.animate_cards()
@@ -1852,6 +2009,7 @@ pub fn run(smoke: bool) -> bool {
         UnregisterHotKey(owner, 43);
         UnregisterHotKey(owner, 44);
         UnregisterHotKey(owner, 45);
+        UnregisterHotKey(owner, 46);
 
         if smoke {
             let sound = *app.audio.lock().unwrap();
@@ -1967,4 +2125,19 @@ fn weather_backoff_keeps_last_reading() {
                 && state.deadline <= Instant::now() + Duration::from_secs(secs)
         );
     }
+}
+
+#[test]
+fn safe_start_preserves_system_input() {
+    let s = recovery_settings(Rect::new(0, 0, 2560, 1392));
+    assert!(s.panel_mode == PanelMode::Stock);
+    assert!(
+        !s.win_key
+            && !s.audio
+            && !s.volume_osd
+            && !s.switcher
+            && !s.system_cursors
+            && !s.desktop_toggle
+            && !s.animations
+    );
 }

@@ -497,6 +497,11 @@ impl Shell {
             self.levels.fill(0.);
             return fading;
         };
+        let r = if cfg.eq_position == 0 {
+            r
+        } else {
+            eq_bounds(r, crate::layer::work_for(r), cfg)
+        };
         let mut peak = 0f32;
         let attack = 1. - (-dt / 0.041).exp();
         let release = 1. - (-dt * 1000. / cfg.spectrum_decay.clamp(60, 300) as f32).exp();
@@ -536,6 +541,34 @@ impl Shell {
         self.bars.place(r, HWND_BOTTOM);
         true
     }
+}
+fn eq_bounds(span: Rect, work: Rect, c: &Settings) -> Rect {
+    if c.eq_position == 0 || work.w < 320 || work.h < 54 {
+        return span;
+    }
+    let w = (work.w * c.eq_span.clamp(20, 100) as i32 / 100).max(320);
+    let pos = match c.eq_position {
+        1 => 100,
+        2 => 0,
+        _ => c.eq_y.min(100) as i32,
+    };
+    Rect::new(
+        work.x + (work.w - w) / 2,
+        work.y + (work.h - 54) * pos / 100,
+        w,
+        54,
+    )
+}
+#[test]
+fn movable_spectrum_keeps_monitor_offset() {
+    let a = Rect::new(-1600, 12, 1600, 900);
+    let r = Rect::new(-1300, 850, 1000, 54);
+    let mut s = Settings::new(a);
+    assert_eq!(eq_bounds(r, a, &s), r);
+    s.eq_position = 3;
+    s.eq_y = 50;
+    s.eq_span = 80;
+    assert_eq!(eq_bounds(r, a, &s), Rect::new(-1440, 435, 1280, 54));
 }
 #[cfg(test)]
 mod tests {

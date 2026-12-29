@@ -131,7 +131,23 @@ fn paint(f: &Fonts, m: &Track, s: &Settings, hot: Option<usize>) -> Pixmap {
         }
         draw::text(b, &f.semibold, &value, (center, y), size, 0., color)
     };
-    label(&mut b, "Я Н Д Е К С   М У З Ы К А", 31., 10., PINK);
+    draw::fill(
+        &mut b,
+        &draw::round(center - 67., 16., 134., 28., 14.),
+        &draw::solid(if hot == Some(8) {
+            [124, 86, 170, 240]
+        } else {
+            [74, 50, 100, 206]
+        }),
+        t,
+    );
+    label(
+        &mut b,
+        "Выход звука  ›",
+        30.,
+        13.,
+        if hot == Some(8) { WHITE } else { PALE },
+    );
     label(
         &mut b,
         if m.title.is_empty() {
@@ -254,6 +270,8 @@ fn hit(x: i32, y: i32, has_cover: bool) -> Option<usize> {
     let center = if has_cover { 275 } else { 206 };
     if (370..405).contains(&x) && (7..43).contains(&y) {
         Some(7)
+    } else if (x - center).abs() <= 67 && (16..44).contains(&y) {
+        Some(8)
     } else if (x - center).abs() <= 96 && (119..153).contains(&y) {
         Some(6)
     } else {
@@ -278,6 +296,9 @@ pub(crate) struct Expanded {
     fade: Option<(Instant, Pixmap)>,
 }
 impl Expanded {
+    pub fn open(&self) -> bool {
+        self.layer.is_some()
+    }
     pub fn invalidate(&mut self) {
         self.anchor = None;
     }
@@ -304,6 +325,7 @@ impl Expanded {
         let (x, y) = art_view::local(p, self.at);
         match hit(x, y, !s.hide_cover && m.track.cover.is_some()) {
             Some(7) => self.hide(),
+            Some(8) => crate::ui::audio_outputs(),
             Some(6) => {
                 if let Some(rgb) = m.track.accent {
                     s.custom_color = rgb;
@@ -507,6 +529,8 @@ mod tests {
             assert_eq!(hit(x, 241, true), Some(i));
         }
         assert_eq!(hit(386, 22, true), Some(7));
+        assert_eq!(hit(275, 30, true), Some(8));
+        assert_eq!(hit(206, 30, false), Some(8));
         assert_eq!(hit(255, 136, true), Some(6));
         let area = Rect::new(-1920, 0, 1920, 1032);
         let p = placement(Rect::new(-420, 300, 412, 154), area);

@@ -84,6 +84,9 @@ pub(super) fn card_rows(s: &Settings, i: usize) -> Vec<Row> {
     ]
 }
 pub(super) fn rows(id: usize, s: &Settings, card: usize) -> Vec<Row> {
+    if id >= 12 {
+        return studio::rows(id + 20, s, card);
+    }
     let target_index = s.theme_target.min(4);
     match id {
         0 => vec![
@@ -345,6 +348,16 @@ pub(super) fn sample(id: usize, card: usize) -> usize {
         100..=101 => 13,
         102..=106 => 14,
         110 | 111 => 15,
+        130..=135 => 2,
+        140..=145 => 200 + card,
+        150 | 151 => 200,
+        160..=162 | 164 => 100,
+        163 => 101,
+        170..=172 => 16,
+        180..=183 => 17,
+        190..=192 => 18,
+        200..=202 => 19,
+        210..=212 => 20,
         _ => 2,
     }
 }
@@ -362,12 +375,15 @@ pub(super) fn range(id: usize, s: &Settings, card: usize) -> Option<(i32, i32, i
         103..=105 => (0, 200, 10, s.eq_gain[id - 103].into()),
         70 => (60, 150, 5, s.card_scale(card)),
         72 => (0, 60, 1, s.widget_interval[card].into()),
-        _ => return None,
+        _ => return studio::range(id, s, card),
     })
 }
 pub(super) fn paint_color(s: &mut Settings, id: u8, rgb: [u8; 3]) -> bool {
     match id {
-        0..=2 => s.theme_colors[id as usize] = rgb,
+        0..=2 => {
+            s.gradient.clear();
+            s.theme_colors[id as usize] = rgb;
+        }
         3 => s.theme_surface = rgb,
         4 => s.theme_text = rgb,
         5 => {
@@ -380,12 +396,16 @@ pub(super) fn paint_color(s: &mut Settings, id: u8, rgb: [u8; 3]) -> bool {
     s.theme_override = true;
     true
 }
-fn choose(session: &mut Session, s: &Settings, id: u8, dropper: bool) {
+pub(super) fn choose(session: &mut Session, s: &Settings, id: u8, dropper: bool) {
     use theme_file::Reply;
     let (tx, rx) = std::sync::mpsc::channel();
     session.dialog = Some(rx);
     let owner = session.owner as usize;
-    let start = target(s, id);
+    let start = match id {
+        6 => studio::current(s, session.point),
+        7 => s.widget_accent[session.card].unwrap_or_else(|| studio::current(s, 0)),
+        _ => target(s, id),
+    };
     session.message = if dropper {
         "Наведите на цвет и нажмите Enter. Esc отменяет."
     } else {
@@ -474,6 +494,7 @@ pub(super) fn change(session: &mut Session, s: &mut Settings, id: usize, dir: i3
             } else {
                 3
             };
+            s.gradient.clear();
             s.theme_override = false
         }
         34 => {
@@ -481,6 +502,7 @@ pub(super) fn change(session: &mut Session, s: &mut Settings, id: usize, dir: i3
                 let [r, g, b, _] = crate::palette::map(c);
                 [r, g, b]
             });
+            s.gradient.clear();
             s.theme_override = true;
             session.message = "Акценты сохранены в конструкторе";
         }
@@ -561,7 +583,7 @@ pub(super) fn change(session: &mut Session, s: &mut Settings, id: usize, dir: i3
             };
             session.dialog = Some(theme_file::start(session.owner, req, s));
         }
-        _ => {}
+        _ => studio::edit(session, s, id, dir, val),
     }
 }
 

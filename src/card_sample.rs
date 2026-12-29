@@ -203,6 +203,7 @@ fn extra(f: &Fonts, r: Rect, index: usize, stats: &Snapshot) -> Pixmap {
                 frames: 1340,
                 samples: 10,
                 peak: [Some(71), Some(68), Some(43)],
+                ..Default::default()
             }
         }
         _ => {}
@@ -432,7 +433,7 @@ fn clock_and_sensor_views() {
         data.ping.record(Some((1, (i != 12).then_some(3 + i % 7))))
     }
     let mut state = State::default();
-    state.fps_graph = true;
+    state.pages[4] = 1;
     state.latency = true;
     state.sensors = 1;
     for (n, i) in [0, 4, 13].into_iter().enumerate() {
@@ -464,5 +465,93 @@ fn clock_and_sensor_views() {
         gallery
             .save_png(std::path::PathBuf::from(dir).join("widgets14.png"))
             .unwrap()
+    }
+}
+
+#[test]
+#[ignore = "render simulated widget pages to memory"]
+fn activity_pages() {
+    let f = Fonts::load().unwrap();
+    let mut gallery = Pixmap::new(1236, 462).unwrap();
+    let mut state = State::default();
+    let data = Sample {
+        downloads: Some(vec![]),
+        folder: pages::Folder {
+            files: 92,
+            partial: 3,
+            bytes: 1024 * 1024 * 3470,
+            pending: 563232,
+        },
+        batteries: vec!["Мышь  ·  15 %".into(), "Клавиатура  ·  86 %".into()],
+        games: ["Даунтаун", "Зимний перевал", "Северное побережье"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| sources::Game {
+                id: i as u32,
+                name: name.into(),
+                minutes: Some(4000 * i as u32 + 211),
+                last: 0,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut values = stats();
+    values.drives = [Some(32), Some(41), Some(53), Some(49)];
+    values.drive_secondary = [None, Some(62), Some(57), Some(65)];
+    values.disk_activity = [Some(18), Some(77), Some(5), Some(100)];
+    values.battery = Some(75);
+    state.servers[0].poll("squad.example.org:27015");
+    state.servers[0].text = "22:51  74/100   ·   Gorodok".into();
+    state.servers[1].poll("pz.example.org:16262");
+    let start = Instant::now();
+    for i in 0..1800 {
+        let k = i as f32;
+        values.fps = Some((110. + 32. * (k / 40.).sin()) as u32);
+        values.power = [Some(64), Some((90. + 84. * (k / 70.).cos()) as u32)];
+        state
+            .session
+            .hour
+            .record(start + Duration::from_secs(i * 2), &values);
+    }
+    state.energy = state.session.hour.clone();
+    for (n, (index, page)) in [
+        (4, 2),
+        (14, 1),
+        (14, 2),
+        (1, 1),
+        (2, 1),
+        (3, 1),
+        (6, 1),
+        (7, 1),
+        (13, 3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        state.pages[index] = page;
+        if index == 13 {
+            state.sensors = page;
+        }
+        for scale in [65, 100, 150] {
+            let r = Rect::new(0, 0, 412 * scale / 100, 154 * scale / 100);
+            let pic = render(&f, r, index, &values, &data, &state);
+            let first = render(&f, r, index, &values, &data, &State::default());
+            assert_ne!(pic.data(), first.data());
+            if scale == 100 {
+                gallery.draw_pixmap(
+                    412 * (n as i32 % 3),
+                    154 * (n as i32 / 3),
+                    pic.as_ref(),
+                    &PixmapPaint::default(),
+                    Transform::identity(),
+                    None,
+                );
+            }
+        }
+    }
+    if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
+        gallery
+            .save_png(std::path::PathBuf::from(dir).join("widgets15.png"))
+            .unwrap();
     }
 }

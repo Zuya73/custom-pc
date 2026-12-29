@@ -227,3 +227,8 @@ fn local_thumbnail() {
     assert!(b.width() <= 768 && b.height() <= 512);
     assert!(b.pixels().iter().any(|p| p.alpha() > 0));
 }
+
+pub(crate) fn wallpaper_id() -> Option<String> {
+    let p = thumbnail(&engine()?)?;
+    Some(p.to_string_lossy().to_lowercase())
+}

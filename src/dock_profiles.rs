@@ -2,7 +2,7 @@
 //! identifier per endpoint/session and an instance ID for the live controls.
 use super::*;
 type Preset = std::collections::BTreeMap<String, u8>;
-fn capture(rows: &[Row]) -> Preset {
+pub(super) fn capture(rows: &[Row]) -> Preset {
     let mut preset = Preset::new();
     for row in rows {
         if let Some(key) = &row.identity {
@@ -18,7 +18,7 @@ fn capture(rows: &[Row]) -> Preset {
     }
     preset
 }
-fn path(slot: usize) -> std::path::PathBuf {
+pub(super) fn path(slot: usize) -> std::path::PathBuf {
     crate::config::folder().join(format!("volume-{}.json", slot.min(2)))
 }
 fn save(slot: usize, data: &Preset) -> std::io::Result<()> {

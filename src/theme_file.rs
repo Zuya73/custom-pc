@@ -18,11 +18,13 @@ use windows_sys::{
     },
 };
 
-const MAX_BYTES: u64 = 16_384;
-#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
+const MAX_BYTES: u64 = 65_536;
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Theme {
     version: u8,
+    #[serde(default)]
+    design: Option<Box<super::composition::Design>>,
     #[serde(default)]
     advanced: Option<Advanced>,
     accent: u8,
@@ -53,7 +55,8 @@ struct Advanced {
 impl Theme {
     fn from_settings(s: &Settings) -> Self {
         Self {
-            version: 2,
+            version: 3,
+            design: Some(Box::new(super::composition::Design::capture(s))),
             advanced: Some(Advanced {
                 theme_colors: s.theme_colors,
                 theme_override: s.theme_override,
@@ -87,7 +90,7 @@ impl Theme {
         let t: Self = serde_json::from_slice(&bytes).ok()?;
         let valid = match (t.version, t.advanced) {
             (1, None) => true,
-            (2, Some(a)) => {
+            (2 | 3, Some(a)) => {
                 a.theme_shadow <= 100
                     && a.spectrum_count <= 512
                     && a.spectrum_width <= 12
@@ -96,6 +99,11 @@ impl Theme {
             _ => false,
         };
         (valid
+            && if t.version == 3 {
+                t.design.as_ref().is_some_and(|d| d.valid())
+            } else {
+                t.design.is_none()
+            }
             && (t.accent as usize) < crate::palette::THEMES.len()
             && t.radius <= 32
             && (40..=100).contains(&t.card_opacity)
@@ -105,6 +113,10 @@ impl Theme {
         .then_some(t)
     }
     pub(super) fn apply(self, s: &mut Settings) {
+        s.gradient.clear();
+        if let Some(design) = self.design {
+            design.apply(s);
+        }
         if let Some(a) = self.advanced {
             s.theme_colors = a.theme_colors;
             s.theme_override = a.theme_override;
@@ -133,6 +145,7 @@ impl Theme {
     }
 }
 pub(super) enum Reply {
+    Font(String),
     Paint(u8, [u8; 3]),
     Bind(String),
     Game(String, Option<crate::config::GameOptions>),
@@ -142,6 +155,7 @@ pub(super) enum Reply {
     Status(&'static str),
 }
 pub(super) enum Request {
+    Font,
     SaveLayout(Rect),
     OpenLayout,
     Bind,
@@ -167,9 +181,17 @@ pub(super) fn choose_color(owner: HWND, [r, g, b]: [u8; 3]) -> Reply {
     let [r, g, b, _] = dialog.rgbResult.to_le_bytes();
     Reply::Color([r, g, b])
 }
-fn choose_path(owner: HWND, save: bool, app: bool, layout: bool) -> Result<PathBuf, &'static str> {
+pub(super) fn choose_path(
+    owner: HWND,
+    save: bool,
+    app: bool,
+    layout: bool,
+    font: bool,
+) -> Result<PathBuf, &'static str> {
     let mut buf = vec![0u16; 32768];
-    let filter = crate::layer::wide(if app {
+    let filter = crate::layer::wide(if font {
+        "TrueType (*.ttf)\0*.ttf\0"
+    } else if app {
         "Приложения (*.exe)\0*.exe\0"
     } else {
         "Neon Tokyo (*.json)\0*.json\0"
@@ -189,8 +211,16 @@ fn choose_path(owner: HWND, save: bool, app: bool, layout: bool) -> Result<PathB
         nFilterIndex: 1,
         lpstrFile: buf.as_mut_ptr(),
         nMaxFile: buf.len() as u32,
-        lpstrDefExt: if app { w!("exe") } else { w!("json") },
-        lpstrTitle: if app {
+        lpstrDefExt: if font {
+            w!("ttf")
+        } else if app {
+            w!("exe")
+        } else {
+            w!("json")
+        },
+        lpstrTitle: if font {
+            w!("Шрифт Neon Tokyo (.ttf)")
+        } else if app {
             w!("Выберите приложение (.exe) без запуска")
         } else if layout && save {
             w!("Экспорт композиции Neon Tokyo")
@@ -231,6 +261,28 @@ fn choose_path(owner: HWND, save: bool, app: bool, layout: bool) -> Result<PathB
         .position(|v| *v == 0)
         .ok_or("Слишком длинный путь")?;
     let path = PathBuf::from(OsString::from_wide(&buf[..n]));
+    if font {
+        if n < 4
+            || buf[1] != 58
+            || buf[2] != 92
+            || !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("ttf"))
+        {
+            return Err("Выберите локальный файл .ttf");
+        }
+        let root = [buf[0], 58, 92, 0];
+        if !matches!(
+            unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) },
+            2 | 3 | 6
+        ) || !path
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= 16 * 1024 * 1024)
+        {
+            return Err("Нужен локальный шрифт .ttf до 16 МБ");
+        }
+        return Ok(path);
+    }
     if app {
         return if path
             .extension()
@@ -260,10 +312,18 @@ fn run(owner: HWND, request: Request, t: Theme, layout: Option<Layout>) -> Reply
         save,
         app,
         layout.is_some() || matches!(request, Request::OpenLayout),
+        matches!(request, Request::Font),
     ) {
         Ok(v) => v,
         Err(e) => return Reply::Status(e),
     };
+    if matches!(request, Request::Font) {
+        let path = path.to_string_lossy().into_owned();
+        if crate::draw::user_font(&path).is_none() {
+            return Reply::Status("Нужен шрифт TTF с кириллицей и цифрами");
+        }
+        return Reply::Font(path);
+    }
     if let Request::Game(options) = request {
         return Reply::Game(path.to_string_lossy().into_owned(), options);
     }
@@ -356,7 +416,7 @@ mod tests {
         cfg.set_game("C:/private/game.exe", Some(cfg.game_defaults()));
         cfg.custom_color = [32, 212, 116];
         let t = Theme::from_settings(&cfg);
-        let mut json = serde_json::to_value(t).unwrap();
+        let mut json = serde_json::to_value(&t).unwrap();
         assert!(json.get("auto_update").is_none());
         assert!(json.get("game_profiles").is_none());
         assert!(!json.to_string().contains("private"));
@@ -370,6 +430,9 @@ mod tests {
         assert_eq!(cfg.game_profiles.len(), 1);
         assert!(!cfg.auto_update);
         let mut legacy = json.clone();
+        legacy.as_object_mut().unwrap().remove("design");
+        legacy["version"] = 2.into();
+        assert!(parse(&legacy).is_some());
         legacy["version"] = 1.into();
         legacy.as_object_mut().unwrap().remove("advanced");
         assert!(parse(&legacy).is_some());

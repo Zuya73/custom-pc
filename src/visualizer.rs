@@ -9,6 +9,8 @@ pub(crate) fn stops(cfg: &Settings, phase: f32, levels: &[f32]) -> [crate::draw:
         return [[r, g, b, 255]; 5];
     }
     let base = [ICE, LILAC, PINK, LILAC, ICE].map(crate::palette::map);
+    let base: [_; 5] =
+        std::array::from_fn(|i| crate::palette::gradient_at(i as f32 / 4.).unwrap_or(base[i]));
     if !cfg.animations || !cfg.music_pulse {
         return base;
     }
@@ -142,6 +144,22 @@ pub fn paint(b: &mut Pixmap, levels: &[f32], cfg: &Settings, phase: f32) {
                 pixels[off..off + 4].copy_from_slice(&rgba);
             }
         };
+        if style == 5 {
+            let rx = radius.ceil() as i32;
+            for k in 0..10 {
+                let Some(alpha) = segment(height, k) else {
+                    break;
+                };
+                let y = 50 - k * 5;
+                for col in x - rx..x + rx {
+                    for row in y - 3..y {
+                        paint(col, row, alpha);
+                        paint(width - 1 - col, row, alpha);
+                    }
+                }
+            }
+            continue;
+        }
         if style == 1 || style == 4 {
             // Cubic B-spline. Shared tangents avoid seams on steep peaks.
             let sample = |idx: i32| {
@@ -341,6 +359,9 @@ pub(crate) fn next_track(s: &Settings) {
     })
 }
 pub(crate) fn mode(s: &Settings) -> u8 {
+    if s.eq_dashboard {
+        return 5;
+    }
     if s.spectrum_auto {
         (s.spectrum_style.min(4) + SONG.get()) % 5
     } else {
@@ -396,4 +417,23 @@ pub(crate) fn shape(style: u8, height: f32, bass: f32, u: f32, phase: f32) -> f3
         _ => 1.,
     };
     (height * scale).min(48.)
+}
+
+pub(crate) fn segment(height: f32, k: i32) -> Option<f32> {
+    let delta = height - k as f32 * 5.;
+    (delta > 0.).then(|| (0.70 + 0.03 * k as f32) * (delta / 3.).min(1.))
+}
+#[test]
+fn segmented_dashboard_has_gaps_and_falls_silent() {
+    let mut cfg = Settings::new(Default::default());
+    cfg.eq_dashboard = true;
+    let mut b = spectrum(765, &[1.; 64], &cfg, 0.);
+    assert!(b.data().iter().any(|&v| v != 0));
+    for row in [46, 50] {
+        assert!(b.data()[row * 765 * 4..(row + 1) * 765 * 4]
+            .iter()
+            .all(|&v| v == 0))
+    }
+    paint(&mut b, &[0.; 64], &cfg, 0.);
+    assert!(b.data().iter().all(|&v| v == 0));
 }

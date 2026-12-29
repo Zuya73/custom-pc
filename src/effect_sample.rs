@@ -643,6 +643,11 @@ pub(super) fn animate(f: &Fonts, cfg: &Settings, kind: usize, phase: f32) -> Pix
         13 => c.music_art(cfg, phase),
         14 => c.bands(cfg, phase),
         15 => c.composition(cfg),
+        16 => c.island(cfg, phase),
+        17 => c.location(cfg, phase),
+        18 => c.bindings(cfg),
+        19 => c.icons(cfg),
+        20 => c.servers(cfg),
         _ => c.shortcuts(cfg),
     }
     c.image
@@ -956,6 +961,159 @@ impl Canvas<'_> {
         self.left("Палитра и эффекты", 222., 113., 14., LILAC);
     }
 }
+impl Canvas<'_> {
+    fn island(&mut self, cfg: &Settings, phase: f32) {
+        self.status(
+            "Музыка",
+            if cfg.island {
+                "Капсула сверху"
+            } else {
+                "Капсула скрыта"
+            },
+            cfg.island,
+        );
+        let x = if cfg.island { 66. } else { 114. };
+        let y = if cfg.island { 46. } else { 63. };
+        let w = 412. - 2. * x;
+        self.tile([x, y, w, 48.], 23., INSET);
+        self.outline([x, y, w, 48.], 23.);
+        self.band([x + 9., y + 8., 32., 32.], 12.);
+        self.left("Night Drive", x + 53., y + 23., 15., WHITE);
+        if cfg.island {
+            for j in 0..11 {
+                let h = 7. + (j as f32 * 0.75 + phase * 4.).sin().abs() * 14.;
+                self.band([x + w - 76. + j as f32 * 5., y + 24. - h * 0.5, 3., h], 1.5);
+            }
+        }
+        if cfg.song_trail {
+            self.band([x + 30., y + 52., w - 60., 2.], 1.);
+        }
+        if cfg.player_hover {
+            for dir in [-1., 1.] {
+                self.tile([204.5 + dir * 3., y + 61., 3., 12.], 1., LILAC);
+                let x = 206. + dir * 28.;
+                let mut arrow = PathBuilder::new();
+                arrow.move_to(x + dir * 5., y + 67.);
+                arrow.line_to(x - dir * 4., y + 61.);
+                arrow.line_to(x - dir * 4., y + 73.);
+                arrow.close();
+                fill(&mut self.image, &arrow.finish().unwrap(), &solid(LILAC), T);
+                self.tile([x + dir * 6. - 1., y + 61., 2., 12.], 1., LILAC);
+            }
+        }
+    }
+    fn location(&mut self, cfg: &Settings, phase: f32) {
+        self.status("Эквалайзер", &format!("Ширина {} %", cfg.eq_span), true);
+        self.tile([20., 41., 372., 93.], 8., INSET);
+        self.tile([119., 124., 174., 7.], 3., PANEL);
+        let y = match cfg.eq_position {
+            1 => 127.,
+            2 => 67.,
+            3 => 67. + cfg.eq_y as f32 * 0.58,
+            _ => 121.,
+        };
+        let width = cfg.eq_span as f32 * 3.54;
+        let n = (width / 5.) as usize;
+        for i in 0..n {
+            let x = 206. - width / 2. + 5. * i as f32;
+            let height = 6.
+                + 12. * (phase * 3. + i as f32 * 0.22).sin().abs()
+                + 5. * (phase * 2. - i as f32 * 0.64).sin();
+            if cfg.eq_dashboard {
+                for j in 0..(height / 4.) as i32 + 1 {
+                    self.tile(
+                        [x, y - (j * 4) as f32 - 2., 3., 2.],
+                        0.5,
+                        [ICE, LILAC, PINK][(j / 2).min(2) as usize],
+                    );
+                }
+            } else {
+                self.band([x, y - height, 3., height], 1.5);
+            }
+        }
+    }
+    fn bindings(&mut self, cfg: &Settings) {
+        self.status("Автокомпозиции", "По событию", true);
+        for (i, (title, on)) in [
+            ("Обои", cfg.auto_wall),
+            ("Музыка", cfg.auto_artist),
+            ("Игра", cfg.auto_game),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x = 20. + i as f32 * 126.;
+            self.tile([x, 47., 119., 82.], 11., PANEL);
+            if on {
+                self.outline([x, 47., 119., 82.], 11.);
+                self.band([x + 31., 59., 57., 5.], 2.5);
+            }
+            self.label(title, x + 59., 82., 15., WHITE);
+            self.label(
+                if on { "Авто" } else { "Вручную" },
+                x + 59.,
+                109.,
+                13.,
+                if on { ICE } else { DIM },
+            );
+        }
+    }
+    fn icons(&mut self, cfg: &Settings) {
+        self.status(
+            "Чистый стол",
+            if cfg.clear_desktop {
+                "Ctrl + Alt + F9"
+            } else {
+                "Выключен"
+            },
+            cfg.clear_desktop,
+        );
+        self.folder(32., 63., true);
+        if cfg.icon_zoom {
+            self.outline([23., 52., 57., 50.], 9.);
+        }
+        self.label("Проекты", 51., 119., 13., WHITE);
+        if cfg.folder_peek {
+            self.tile([94., 44., 296., 86.], 10., PANEL);
+            self.outline([94., 44., 296., 86.], 10.);
+            for (n, title) in ["Фото", "Музыка", "Игры"].iter().enumerate() {
+                let x = 122. + n as f32 * 93.;
+                self.folder(x, 58., true);
+                self.label(title, x + 19., 108., 13., PALE);
+            }
+        } else {
+            self.label("Просмотр папок выключен", 235., 85., 14., SUB);
+        }
+    }
+    fn servers(&mut self, cfg: &Settings) {
+        self.status(
+            "Игры",
+            if cfg.audio_games {
+                "Звук · Игры"
+            } else {
+                "Звук · вручную"
+            },
+            cfg.audio_games,
+        );
+        for (i, title) in ["Squad", "Project Zomboid"].into_iter().enumerate() {
+            let y = 44. + i as f32 * 47.;
+            self.tile([19., y, 374., 40.], 9., PANEL);
+            self.left(title, 32., y + 19., 15., WHITE);
+            let set = !cfg.game_servers[i].is_empty();
+            self.label(
+                if set {
+                    "Адрес задан"
+                } else {
+                    "Нет адреса"
+                },
+                319.,
+                y + 19.,
+                13.,
+                if set { ICE } else { DIM },
+            );
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -964,7 +1122,7 @@ mod tests {
     fn live_previews_reflect_options() {
         let fonts = Fonts::load().unwrap();
         let mut s = Settings::new(crate::config::Rect::new(0, 0, 2560, 1440));
-        for kind in 10..=15 {
+        for kind in 10..=20 {
             let before = animate(&fonts, &s, kind, 0.28);
             match kind {
                 10 => {
@@ -988,9 +1146,22 @@ mod tests {
                     s.spectrum_auto = true;
                     s.eq_gain = [60, 140, 165];
                 }
-                _ => {
-                    s.extra = [true; 15];
+                15 => s.extra = [true; 15],
+                16 => {
+                    s.island = true;
+                    s.player_hover = true;
                 }
+                17 => {
+                    s.eq_dashboard = true;
+                    s.eq_position = 3;
+                    s.eq_y = 50;
+                }
+                18 => s.auto_game = true,
+                19 => {
+                    s.icon_zoom = true;
+                    s.folder_peek = true;
+                }
+                _ => s.audio_games = true,
             }
             let after = animate(&fonts, &s, kind, 0.28);
             assert!(after.data() != before.data(), "kind {kind}");

@@ -91,7 +91,7 @@ impl Settings {
     }
 }
 
-fn foreground_path() -> Option<String> {
+pub(crate) fn foreground_path() -> Option<String> {
     unsafe {
         let hwnd = GetForegroundWindow();
         let mut pid = 0;

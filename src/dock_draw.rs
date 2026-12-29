@@ -159,6 +159,7 @@ pub struct Motion {
     pub dividers: bool,
     pub icon_style: u8,
     pub progress: bool,
+    pub counts: bool,
     pub halo: u8,
     pub subdued: f32,
     halo_x: f32,
@@ -195,6 +196,7 @@ impl Motion {
             dividers: true,
             icon_style: 0,
             progress: true,
+            counts: true,
             halo: 50,
             subdued: 0.,
             halo_x: 0.,
@@ -678,7 +680,11 @@ fn paint_dock(
         let count = if alert {
             app.notifications as usize
         } else {
-            app.group_count()
+            if motion.counts {
+                app.group_count()
+            } else {
+                0
+            }
         };
         if motion.subdued < 1. && (alert || count > 1) {
             let alpha = (255. * (1. - motion.subdued) * opacity) as u8;
@@ -796,6 +802,48 @@ fn dock_preview_effects() {
         out.save_png(std::path::PathBuf::from(dir).join("dock-effects.png"))
             .unwrap();
     }
+}
+pub fn side_button(b: &mut Pixmap, x: f32, y: f32, favorite: bool, hot: bool) {
+    let t = Transform::identity();
+    let rect = round(x - 16., y - 17., 32., 34., 12.);
+    fill(
+        b,
+        &rect,
+        &solid([114, 78, 149, if hot { 155 } else { 54 }]),
+        t,
+    );
+    line(
+        b,
+        &rect,
+        &solid(if hot { LILAC } else { [179, 142, 255, 86] }),
+        1.,
+        t,
+    );
+    let mut path = PathBuilder::new();
+    if favorite {
+        for i in 0..10 {
+            let r = if i % 2 == 0 { 9.5 } else { 4.5 };
+            let angle = std::f32::consts::PI * (i as f32 / 5. - 0.5);
+            let (a, b) = (x + r * angle.cos(), y + r * angle.sin());
+            if i == 0 {
+                path.move_to(a, b)
+            } else {
+                path.line_to(a, b)
+            }
+        }
+        path.close();
+    } else {
+        for y in [y - 4., y + 2.] {
+            path.move_to(x - 6., y + 3.);
+            path.line_to(x, y - 2.);
+            path.line_to(x + 6., y + 3.);
+        }
+    }
+    let p = path.finish().unwrap();
+    if favorite && hot {
+        fill(b, &p, &solid(PINK), t)
+    }
+    line(b, &p, &solid(if hot { WHITE } else { PALE }), 1.5, t);
 }
 pub fn thermal(fonts: &Fonts, values: [Option<i32>; 2]) -> Pixmap {
     let mut b = plate(82, 46.);

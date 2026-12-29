@@ -24,12 +24,13 @@ pub(crate) fn solid(c: Ink) -> Paint<'static> {
     }
 }
 pub(crate) fn gradient(x: f32, y: f32, w: f32, h: f32, inks: &[Ink]) -> Paint<'static> {
-    let inks = crate::palette::gradient_inks(inks);
-    let stops = inks
-        .iter()
-        .enumerate()
-        .map(|(i, c)| GradientStop::new(i as f32 / (inks.len() - 1) as f32, color(*c)))
-        .collect();
+    let stops = crate::palette::custom_stops(inks).unwrap_or_else(|| {
+        let inks = crate::palette::gradient_inks(inks);
+        inks.iter()
+            .enumerate()
+            .map(|(i, c)| GradientStop::new(i as f32 / (inks.len() - 1) as f32, color(*c)))
+            .collect()
+    });
     Paint {
         shader: LinearGradient::new(
             Point::from_xy(x, y),
@@ -105,7 +106,7 @@ pub fn local() -> NaiveDateTime {
 mod clock;
 mod feedback;
 mod sky;
-pub(crate) use feedback::{alpha, bass};
+pub(crate) use feedback::{alpha, bass, user_font};
 #[derive(Clone, Copy, Default)]
 struct CardOptions {
     clock_12h: bool,
@@ -429,25 +430,27 @@ pub(crate) fn meters(
     cfg: &crate::config::Settings,
     vram: Option<crate::metrics::Memory>,
 ) {
-    if card_page(1) == 4 {
-        trends::thermal_head(b);
-        return;
-    }
-    if card_page(1) != 0 {
-        return;
-    }
-    let [a, c, d] = values;
-    trends::bars(
-        b,
-        [
-            a,
-            c,
-            d,
-            crate::metrics::memory_usage(vram).unwrap_or_default() as f32,
-        ],
-        cfg.metric_order,
-        cfg.gauge,
-    )
+    crate::palette::with_card(cfg, 1, false, || {
+        if card_page(1) == 4 {
+            trends::thermal_head(b);
+            return;
+        }
+        if card_page(1) != 0 {
+            return;
+        }
+        let [a, c, d] = values;
+        trends::bars(
+            b,
+            [
+                a,
+                c,
+                d,
+                crate::metrics::memory_usage(vram).unwrap_or_default() as f32,
+            ],
+            cfg.metric_order,
+            cfg.gauge,
+        )
+    })
 }
 impl Fonts {
     pub(crate) fn sample_bars(&self, b: &mut Pixmap, s: &crate::metrics::Snapshot) {
@@ -553,7 +556,15 @@ impl Glyphs {
 pub(crate) fn advance(font: &Font, ch: char, size: f32) -> f32 {
     GLYPHS.with_borrow_mut(|cache| cache.get(font, ch, size).0.advance_width)
 }
-type BackgroundKey = (i32, i32, u32, (bool, u8, bool), [Ink; 8], usize);
+type BackgroundKey = (
+    i32,
+    i32,
+    u32,
+    (bool, u8, bool),
+    [Ink; 8],
+    usize,
+    (u8, u8, Vec<[u8; 3]>),
+);
 // Preserve the rounded outline, shadow and gradient together. Individually
 // scaled widgets used to evict each other's background on every refresh.
 const BG_BYTES: usize = 2 * 1024 * 1024;
@@ -563,6 +574,11 @@ thread_local! {
     static BACKGROUND:std::cell::RefCell<Vec<(BackgroundKey,Pixmap)>>=const{std::cell::RefCell::new(Vec::new())};
 }
 pub(crate) fn card_background(r: BoxPx) -> Pixmap {
+    if crate::palette::isolated() {
+        return Pixmap::new(r.w as u32, r.h as u32).unwrap();
+    }
+    let detail = crate::palette::detail();
+    let (stroke, blur) = (detail.0, detail.1);
     let key = (
         r.w,
         r.h,
@@ -580,6 +596,7 @@ pub(crate) fn card_background(r: BoxPx) -> Pixmap {
         ]
         .map(crate::palette::map),
         crate::palette::gradient_inks(&[LILAC, PINK]).len(),
+        detail,
     );
     BACKGROUND.with_borrow_mut(|slot| {
         if let Some(i) = slot.iter().position(|(old, _)| old == &key) {
@@ -609,8 +626,16 @@ pub(crate) fn card_background(r: BoxPx) -> Pixmap {
             &gradient(155., 0., 67., 154., &[[40, 22, 57, 236], [16, 11, 30, 242]]),
             t,
         );
-        if crate::palette::frame_style().0 {
-            line(&mut b, &bg, &edge(412., 154.), 1.5, t);
+        if crate::palette::frame_style().0 && stroke > 0 {
+            let px = stroke as f32 * 0.1;
+            if blur > 0 {
+                for (width, factor) in [(9., 0.12), (6., 0.24), (3., 0.48)] {
+                    let mut ink = LILAC;
+                    ink[3] = (blur as f32 * factor) as u8;
+                    line(&mut b, &bg, &solid(ink), px + width * blur as f32 / 100., t);
+                }
+            }
+            line(&mut b, &bg, &edge(412., 154.), px, t);
         }
         if b.data().len() <= 1024 * 1024 {
             let mut used = b.data().len();
@@ -1728,4 +1753,15 @@ pub(crate) fn preview_player<T>(render: impl FnOnce() -> T) -> T {
     let image = render();
     PLAYER_BARS.set(old);
     image
+}
+
+pub(super) fn card_overlay(b: &Pixmap) -> Transform {
+    let z = if crate::palette::isolated() {
+        1.
+    } else {
+        crate::palette::zoom()
+    };
+    let (w, h) = (b.width() as f32, b.height() as f32);
+    Transform::from_scale(z * w / 412., z * h / 154.)
+        .post_translate(w * (1. - z) * 0.5, h * (1. - z) * 0.5)
 }

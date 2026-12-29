@@ -2,6 +2,14 @@
 // Never hide, resize or clip Explorer in custom mode.
 #[path = "dock_flyout.rs"]
 mod flyout;
+pub use flyout::mixer::{
+    bridge::{GameAudio, MixFeed},
+    Row as MixRow,
+};
+#[path = "dock_deck.rs"]
+mod deck;
+#[path = "dock_flight.rs"]
+mod flight;
 #[path = "dock_gallery.rs"]
 mod gallery;
 #[path = "dock_preview.rs"]
@@ -32,6 +40,7 @@ enum Hit {
     Dock(usize),
     Tray(usize),
     Weather,
+    Shelf(bool),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Geometry {
@@ -50,6 +59,11 @@ struct Geometry {
     icons: u8,
     columns: u8,
     halo: u8,
+    second: bool,
+    favorites: bool,
+    history: bool,
+    launch: bool,
+    counts: bool,
 }
 impl Default for Geometry {
     fn default() -> Self {
@@ -69,6 +83,11 @@ impl Default for Geometry {
             icons: 0,
             columns: 6,
             halo: 50,
+            second: true,
+            favorites: true,
+            history: false,
+            launch: true,
+            counts: true,
         }
     }
 }
@@ -90,6 +109,11 @@ impl Geometry {
             icons: cfg.dock_icons.min(5),
             columns: cfg.start_columns.clamp(4, 8),
             halo: cfg.halo.min(100),
+            second: cfg.dock_second,
+            favorites: cfg.dock_favorites,
+            history: cfg.start_history,
+            launch: cfg.dock_launch,
+            counts: cfg.dock_counts,
         }
     }
     fn thermal(self, width: i32) -> bool {
@@ -98,6 +122,11 @@ impl Geometry {
     fn limit(self, width: i32) -> usize {
         let width = if self.thermal(width) {
             width - 176
+        } else {
+            width
+        };
+        let width = if self.second || self.favorites {
+            width - 76
         } else {
             width
         };
@@ -162,6 +191,11 @@ impl Layout {
                 _ => 4,
             }));
         }
+        for favorite in [true, false] {
+            if self.tab(favorite).is_some_and(|l| (l..l + 34).contains(&x)) {
+                return Some(Hit::Shelf(favorite));
+            }
+        }
         let offset = x - self.dock - 10;
         if (0..88).contains(&offset) {
             return Some(Hit::Dock((offset / 44) as usize));
@@ -169,6 +203,15 @@ impl Layout {
         let app = offset - 88;
         (app >= 0 && app < self.geo.pitch * self.count as i32)
             .then_some(Hit::Dock(2 + (app.max(0) / self.geo.pitch) as usize))
+    }
+    fn tab(self, favorite: bool) -> Option<i32> {
+        if favorite {
+            self.geo.favorites.then_some(self.dock - 38)
+        } else {
+            self.geo
+                .second
+                .then_some(self.dock + 108 + self.count as i32 * self.geo.pitch + 4)
+        }
     }
     fn menu(self) -> Rect {
         // On e.g. 1080p at 175%, fit Start to the available work area.
@@ -339,6 +382,8 @@ pub struct Dock {
     maximized: bool,
     tip: Layer,
     preview: gallery::Gallery,
+    deck: deck::Deck,
+    flight: flight::Flight,
     effects: bool,
     flyout: flyout::Flyout,
     grab: Option<(HWND, usize, bool)>,
@@ -398,6 +443,8 @@ impl Dock {
             maximized: false,
             tip: Layer::new("Neon · Метка", false),
             preview: Default::default(),
+            deck: Default::default(),
+            flight: Default::default(),
             effects: true,
             flyout: flyout::Flyout::new(),
             grab: None,
@@ -484,12 +531,15 @@ impl Dock {
     pub fn invalidate(&mut self) {
         self.backdrop = None;
         self.launcher.invalidate();
+        self.deck.invalidate();
         self.motion.invalidate();
         self.dirty = true;
         self.menu_dirty = true;
         self.flyout.invalidate();
     }
     pub fn hide(&mut self) {
+        self.deck.hide();
+        self.flight.hide();
         self.windows = None;
         self.up();
         self.flyout.hide();
@@ -522,6 +572,9 @@ impl Dock {
             return;
         }
         self.open = false;
+        if let Some(kind) = self.launcher.pending_panel.take() {
+            self.flyout.toggle(kind);
+        }
         crate::feedback::play(crate::feedback::Cue::Close);
         self.opening = false;
         self.dirty = true;
@@ -533,6 +586,7 @@ impl Dock {
         }
     }
     pub fn toggle(&mut self, search: bool, fonts: &Fonts) {
+        self.deck.hide();
         if !self.enabled {
             return;
         }
@@ -574,6 +628,14 @@ impl Dock {
         self.apps.list().get(i.checked_sub(2)?)
     }
     pub fn key(&mut self, h: HWND, key: u32) {
+        if self.deck.owns(h) {
+            match key {
+                27 => self.deck.hide(),
+                0x21 | 0x22 => self.deck.scroll(key == 0x21),
+                _ => {}
+            }
+            return;
+        }
         if self.preview.owns(h) {
             if key == 27 {
                 self.preview.hide();
@@ -650,6 +712,10 @@ impl Dock {
         }
     }
     pub fn down(&mut self, h: HWND, p: POINT) {
+        if self.deck.owns(h) {
+            self.deck.down(h, p);
+            return;
+        }
         if self.preview.owns(h) {
             self.preview.down(p);
             return;
@@ -685,6 +751,7 @@ impl Dock {
         }
     }
     pub fn drag(&mut self, p: POINT) {
+        self.deck.drag(p, self.layout.bar);
         self.flyout.drag(p);
         if let Some((h, from, _)) = self.grab {
             if let Some(to) = self.slot(h, p).filter(|to| *to != from) {
@@ -697,6 +764,7 @@ impl Dock {
         }
     }
     pub fn up(&mut self) {
+        self.deck.up();
         self.motion.press(None);
         self.launcher.release();
         self.launcher.drag_state(false);
@@ -715,6 +783,11 @@ impl Dock {
         }
     }
     pub fn click(&mut self, h: HWND, p: POINT, fonts: &Fonts) {
+        if self.deck.owns(h) {
+            self.deck_click(p);
+            self.dirty = true;
+            return;
+        }
         if self.preview.owns(h) {
             if let Some(Hit::Dock(i)) = self.hover {
                 if let Some(app) = i.checked_sub(2).and_then(|i| self.apps.list().get(i)) {
@@ -733,6 +806,36 @@ impl Dock {
             self.overflow.hide();
         }
         if let Some((owner, i, moved)) = self.grab {
+            if owner == h {
+                let target = self.layout.hit(p);
+                if matches!(target, Some(Hit::Shelf(_))) || self.deck.group(p).is_some() {
+                    if let Some(app) = self.apps.list().get(i) {
+                        if let Some(Hit::Shelf(fav)) = target {
+                            if let Some(path) = dock_apps::personal::place(app, fav) {
+                                if !app.pinned() {
+                                    self.apps.toggle_pin(&path, false)
+                                }
+                                crate::feedback::play(crate::feedback::Cue::Tap);
+                            } else {
+                                self.notify("Не удалось закрепить приложение")
+                            }
+                        } else if let Some(g) = self.deck.group(p) {
+                            dock_apps::groups::assign(app, g);
+                        }
+                    }
+                    if moved {
+                        self.apps.reorder(i, self.original_slot)
+                    }
+                    self.grab = Some((h, self.original_slot, false));
+                    self.motion.icons_changed();
+                    self.dirty = true;
+                    self.menu_dirty = true;
+                    self.polled = Instant::now();
+                    self.up();
+                    self.deck.hide();
+                    return;
+                }
+            }
             if self.open && owner == h {
                 if let Some(group) = bounds(self.menu.hwnd).and_then(|r| {
                     let (x, y) = menu_point(r, p);
@@ -776,6 +879,10 @@ impl Dock {
             let (x, y) = menu_point(r, p);
             if let Some(i) = self.launcher.pin(x, y) {
                 self.motion.launch(i + 2);
+                if let Some(a) = self.apps.list().get(i) {
+                    self.flight
+                        .start(a, p, self.layout.bar, self.effects && self.geo.launch)
+                }
             }
             if self.launcher.click(x, y, self.apps.list()) {
                 self.close()
@@ -787,16 +894,23 @@ impl Dock {
             return;
         }
         let hit = self.layout.hit(p);
+        if self.deck.mode() == Some(false) && !matches!(hit, Some(Hit::Shelf(_))) {
+            self.deck.hide();
+            self.dirty = true;
+        }
         if let Some(Hit::Dock(i @ 0..=1)) = hit {
             self.toggle(i == 1, fonts);
             return;
         }
         self.close();
         match hit {
+            Some(Hit::Shelf(fav)) => self.deck_show(fav),
             Some(Hit::Weather) => open(crate::weather::URL),
             Some(Hit::Dock(i)) => {
                 if let Some(app) = self.apps.list().get(i - 2) {
                     self.motion.launch(i);
+                    self.flight
+                        .start(app, p, self.layout.bar, self.effects && self.geo.launch);
                     dock_apps::activate(app)
                 }
             }
@@ -817,6 +931,10 @@ impl Dock {
         }
     }
     pub fn context(&mut self, h: HWND) -> bool {
+        if self.deck.owns(h) {
+            self.deck_context(cursor());
+            return true;
+        }
         if self.preview.owns(h) {
             let target = self
                 .preview_app()
@@ -882,6 +1000,8 @@ impl Dock {
     fn label(&self, h: Hit) -> Option<&str> {
         match h {
             Hit::Weather => Some("Яндекс Погода"),
+            Hit::Shelf(true) => Some("Избранное · приложения и папки"),
+            Hit::Shelf(false) => Some("Второй ряд · перетащите значок сюда"),
             Hit::Dock(0) => Some("Пуск"),
             Hit::Dock(1) => Some("Поиск приложений"),
             Hit::Dock(i) => self.apps.list().get(i - 2).map(|a| a.name.as_str()),
@@ -969,6 +1089,17 @@ impl Dock {
             self.open,
         );
         part(&mut bg, &d, l.dock);
+        for favorite in [true, false] {
+            if let Some(x) = l.tab(favorite) {
+                art::side_button(
+                    &mut bg,
+                    x as f32 + 17.,
+                    24.,
+                    favorite,
+                    self.hover == Some(Hit::Shelf(favorite)) || self.deck.mode() == Some(favorite),
+                );
+            }
+        }
         if self.motion.subdued > 0. {
             bg.fill_rect(
                 tiny_skia::Rect::from_xywh(0., 0., l.logical_width as f32, 48.).unwrap(),
@@ -985,6 +1116,12 @@ impl Dock {
     fn tick_on(&mut self, shell: HWND, forecast: Option<&Forecast>) -> Option<Rect> {
         crate::launcher::check_timer(Instant::now());
         self.launcher.poll_picker();
+        if let Some(ok) = dock_apps::personal::poll() {
+            self.polled = Instant::now();
+            if !ok {
+                self.notify("Не удалось загрузить значок PNG или ICO")
+            }
+        }
         if let Some(rx) = &self.pending_drop {
             match rx.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -1040,6 +1177,10 @@ impl Dock {
             self.motion.dividers = self.geo.dividers;
             self.motion.icon_style = self.geo.icons;
             self.motion.progress = self.geo.progress;
+            self.motion.counts = self.geo.counts;
+            self.deck.hide();
+            self.apps.second = self.geo.second;
+            self.launcher.history(self.geo.history);
             self.motion.halo = self.geo.halo;
             self.launcher.columns = self.geo.columns as usize;
             self.launcher.icon_style = self.geo.icons;
@@ -1288,11 +1429,20 @@ impl Dock {
             self.paint_menu(fonts)
         }
         let animating = self.flyout.animate(fonts, r);
+        let deck_visible = self.deck.visible();
+        self.deck.animate(p, fonts);
+        if deck_visible != self.deck.visible() {
+            self.dirty = true
+        }
+        let flight = self
+            .flight
+            .step(self.apps.list(), r, self.geo.launch && animate);
         if !self.open
             && self.grab.is_none()
             && !self.overflow.visible()
             && !self.flyout.visible()
             && !self.shown_tip
+            && !self.deck.visible()
             && self.hov_time.elapsed().as_millis() > 440
         {
             if let Some(label) = h.and_then(|hit| self.label(hit)) {
@@ -1327,6 +1477,7 @@ impl Dock {
         let preview_fade = self.preview.animate(fonts, p);
         let tip_fade = self.tip.fade();
         menu_animating
+            || flight
             || preview_fade
             || tip_fade
             || tray_fading
@@ -1851,6 +2002,7 @@ impl Others {
                     || d.flyout.owns(h)
                     || d.overflow.owns(h)
                     || d.preview.owns(h)
+                    || d.deck.owns(h)
             })
             .unwrap_or(primary)
     }

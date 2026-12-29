@@ -40,6 +40,9 @@ pub struct Snapshot {
     pub gpu_clock: Option<u32>,
     pub gpu_hot: Option<i32>,
     pub drives: [Option<i32>; 4],
+    pub disk_activity: [Option<u32>; 4],
+    pub drive_secondary: [Option<i32>; 4],
+    pub battery: Option<u32>,
     pub power: [Option<u32>; 2],
     pub fans: [Option<u32>; 4],
     pub volumes: [Option<(char, u32, u32)>; 4],
@@ -265,6 +268,9 @@ fn parse(xml: &str) -> Snapshot {
         fps: value("SRTSSFPS", 5000.).filter(|n| *n > 0),
         gpu_clock: value("SGPU1CLK", 10000.),
         gpu_hot: temp("TGPU1HOT"),
+        disk_activity: ["SDSK1ACT", "SDSK2ACT", "SDSK3ACT", "SDSK4ACT"].map(pct),
+        drive_secondary: ["THDD1TS2", "THDD2TS2", "THDD3TS2", "THDD4TS2"].map(temp),
+        battery: pct("SBATT"),
         drives: ["THDD1", "THDD2", "THDD3", "THDD4"].map(temp),
         fans: ["FCHA1", "FCHA2", "FCHA4", "FCHA6"].map(|k| value(k, 30000.)),
         power: ["PCPUPKG", "PGPU1"].map(|k| value(k, 3000.)),
@@ -452,4 +458,12 @@ fn explicit_and_missing_frame_sensors() {
     assert_eq!((s.frametime_ms, s.low_one), (Some(7.2), Some(65)));
     assert_eq!(s.silicon, [None, None, None, Some(56)]);
     assert_eq!(s.volts[0], Some(1.12));
+}
+
+#[test]
+fn disk_counters_and_battery_filter() {
+    let s=parse("<id>SDSK1ACT</id><value>101</value><id>SDSK2ACT</id><value>14</value><id>THDD2TS2</id><value>44</value><id>SBATT</id><value>-1</value>");
+    assert_eq!(s.disk_activity, [None, Some(14), None, None]);
+    assert_eq!(s.drive_secondary, [None, Some(44), None, None]);
+    assert!(s.battery.is_none());
 }

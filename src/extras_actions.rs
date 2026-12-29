@@ -65,7 +65,10 @@ pub(super) fn network(b: &mut Pixmap, t: Transform, stats: &Snapshot) {
 #[derive(Default)]
 pub(super) struct State {
     pub(super) latency: bool,
-    pub(super) fps_graph: bool,
+    pub(super) pages: [u8; 15],
+    pub(super) servers: [servers::Server; 2],
+    pub(super) mixer: crate::dock::MixFeed,
+    pub(super) energy: history::Hour,
     pub(super) sensors: u8,
     pub(super) memory_sort: bool,
     pub(super) session: game::Summary,
@@ -153,6 +156,9 @@ fn shortcut(x: i32, y: i32) -> Option<usize> {
     (a % 119 < 112 && b % 42 < 36).then_some((a / 119 + b / 42 * 3) as usize)
 }
 impl Extras {
+    fn steam_rows(&self) -> Vec<&sources::Game> {
+        self.state.games(&self.sample)
+    }
     pub(crate) fn track(&mut self, t: &Track) {
         if self.enabled[10] {
             self.dirty[10] |= self.state.remember(t);
@@ -174,18 +180,34 @@ impl Extras {
         }
         let mut target = None;
         match i {
-            0 | 4 | 13 => {
+            4 if self.state.pages[4] == 2 && (53..141).contains(&y) && (22..390).contains(&x) => {
+                self.state.servers[((y - 53) / 44) as usize].request();
+                self.dirty[4] = true;
+            }
+            1 | 2 | 4 | 7 | 14 => {
+                let max = match i {
+                    4 | 14 => 3,
+                    2 => self.sample.batteries.len().div_ceil(3).clamp(1, 63) as u8 + 1,
+                    _ => 2,
+                };
+                self.state.pages[i] = (self.state.pages[i] + 1) % max;
+                self.dirty[i] = true;
+            }
+            3 | 6 if y < 50 => {
+                self.state.pages[i] ^= 1;
+                self.dirty[i] = true;
+            }
+            0 | 13 => {
                 match i {
                     0 => self.state.latency = !self.state.latency,
-                    4 => self.state.fps_graph = !self.state.fps_graph,
-                    _ => self.state.sensors = (self.state.sensors + 1) % 3,
+                    _ => self.state.sensors = (self.state.sensors + 1) % 4,
                 }
                 self.dirty[i] = true;
             }
             3 => target = Some("shell:Downloads".into()),
             5 => edit_notes(),
             6 if (55..139).contains(&y) && (22..390).contains(&x) => {
-                if let Some(game) = self.sample.games.get(((y - 55) / 28) as usize) {
+                if let Some(game) = self.steam_rows().get(((y - 55) / 28) as usize) {
                     target = Some(format!("steam://rungameid/{}", game.id));
                 }
             }
@@ -226,6 +248,15 @@ impl Extras {
     }
 }
 impl State {
+    pub(super) fn games<'a>(&self, sample: &'a Sample) -> Vec<&'a sources::Game> {
+        let mut rows: Vec<_> = sample.games.iter().collect();
+        if self.pages[6] > 0 {
+            rows.retain(|v| v.minutes.is_some_and(|n| n > 0));
+            rows.sort_by_key(|v| std::cmp::Reverse(v.minutes))
+        }
+        rows.truncate(3);
+        rows
+    }
     pub(super) fn remember(&mut self, t: &Track) -> bool {
         if !t.playing
             || t.title.trim().is_empty()
@@ -262,10 +293,22 @@ impl State {
         };
         match index {
             6 => {
-                if sample.games.is_empty() {
-                    label(b, "Нет установленных игр Steam", 206., 94., 16., PALE)
+                let games = self.games(sample);
+                if games.is_empty() {
+                    label(
+                        b,
+                        if self.pages[6] > 0 {
+                            "Нет данных о времени в играх"
+                        } else {
+                            "Нет установленных игр Steam"
+                        },
+                        206.,
+                        94.,
+                        16.,
+                        PALE,
+                    )
                 }
-                for (i, g) in sample.games.iter().enumerate() {
+                for (i, g) in games.iter().enumerate() {
                     let y = 69. + 28. * i as f32;
                     // The Windows UI font can lack U+25B6. Keep the play mark
                     // consistent in the live card and the settings preview.

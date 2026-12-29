@@ -161,7 +161,7 @@ pub(super) fn thermal_head(b: &mut Pixmap) {
     if k >= 1. || !crate::ui::animations_enabled() {
         return;
     }
-    let t = Transform::from_scale(b.width() as f32 / 412., b.height() as f32 / 154.);
+    let t = crate::draw::card_overlay(b);
     for (j, p) in head.into_iter().enumerate() {
         if p == 0 {
             continue;
@@ -331,7 +331,7 @@ pub(super) fn overview(f: &Fonts, b: &mut Pixmap, s: &crate::metrics::Snapshot) 
     }
 }
 pub(super) fn bars(b: &mut Pixmap, values: [f32; 4], order: u8, gauge: bool) {
-    let t = Transform::from_scale(b.width() as f32 / 412., b.height() as f32 / 154.);
+    let t = crate::draw::card_overlay(b);
     for n in 0..4 {
         let j = metric(n, order);
         let value = values[j].clamp(0., 100.);

@@ -21,13 +21,21 @@ struct Sample {
     bin: Option<(u64, u64)>,
     batteries: Vec<String>,
     downloads: Option<Vec<(String, String)>>,
+    folder: pages::Folder,
     notes: Vec<String>,
 }
 
 #[path = "extras_actions.rs"]
 mod actions;
+#[path = "extras_servers.rs"]
+mod servers;
+pub(crate) use servers::valid_server;
 #[path = "extras_charts.rs"]
 mod charts;
+#[path = "extras_history.rs"]
+mod history;
+#[path = "extras_pages.rs"]
+mod pages;
 #[path = "card_sample.rs"]
 mod samples;
 pub(crate) use samples::card_sample;
@@ -82,6 +90,7 @@ pub struct Extras {
     enabled: [bool; 15],
     area: Rect,
     low: std::collections::BTreeSet<String>,
+    fresh: bool,
     messages: Vec<String>,
 }
 impl Extras {
@@ -109,6 +118,7 @@ impl Extras {
             enabled: [false; 15],
             area: Rect::default(),
             low: Default::default(),
+            fresh: false,
             messages: Vec::new(),
         }
     }
@@ -121,10 +131,14 @@ impl Extras {
         self.probe_due = Instant::now();
     }
     pub fn metrics(&mut self) {
+        if self.state.pages[2] > 0 {
+            self.periodic[2] = true;
+        }
         for i in [0, 1, 4, 13] {
             self.periodic[i] = true
         }
         self.gaming.sampled = true;
+        self.fresh = true;
     }
     pub fn down(&mut self, h: HWND, p: POINT, cfg: &Settings) -> Option<(usize, i32, i32)> {
         self.press = None;
@@ -133,7 +147,8 @@ impl Extras {
             .iter()
             .position(|c| c.as_ref().is_some_and(|card| card.hwnd == h))?;
         let r = cfg.extra_pos[i]?;
-        self.press = Some((i, p, (p.x - r.x) * 412 / r.w, (p.y - r.y) * 154 / r.h));
+        let (x, y) = cfg.card_point(i + 4, r, (p.x, p.y));
+        self.press = Some((i, p, x * 412 / r.w, y * 154 / r.h));
         Some((4 + i, p.x - r.x, p.y - r.y))
     }
     pub fn drag(&mut self, i: usize, p: POINT, dx: i32, dy: i32, cfg: &mut Settings) {
@@ -171,7 +186,8 @@ impl Extras {
                     if self.enabled[2] {
                         update_battery_alerts(&mut self.low, &data.batteries, &mut self.messages);
                     }
-                    self.periodic[3] |= self.sample.downloads != data.downloads;
+                    self.periodic[3] |= self.sample.downloads != data.downloads
+                        || self.sample.folder != data.folder;
                     self.periodic[5] |= self.sample.notes != data.notes;
                     self.sample = data;
                     for i in [0, 2, 3, 5, 6, 7, 11, 12] {
@@ -225,7 +241,9 @@ impl Extras {
                 sample.bin = sources::bin();
             }
             if due[3] {
-                sample.downloads = downloads_folder().and_then(|path| latest(&path));
+                sample.folder = pages::Folder::default();
+                sample.downloads =
+                    downloads_folder().and_then(|path| latest(&path, &mut sample.folder));
             }
             if due[5] {
                 sample.notes = read_notes(&notes_path());
@@ -243,6 +261,19 @@ impl Extras {
         drag: Option<usize>,
     ) {
         let shown = std::array::from_fn(|i| !self.hidden(cfg, i + 4));
+        let audio = shown[7] && self.state.pages[7] != 0 && !self.covered[7];
+        self.periodic[7] |= self.state.mixer.sync(audio);
+        if self.fresh {
+            if cfg.extra[13] {
+                self.state.energy.record(Instant::now(), &stats);
+            }
+            self.fresh = false;
+        }
+        if shown[4] {
+            for (row, addr) in self.state.servers.iter_mut().zip(&cfg.game_servers) {
+                self.dirty[4] |= row.poll(addr)
+            }
+        }
         let updated = self.enabled != shown || self.area != area;
         if updated {
             self.enabled = shown;
@@ -434,7 +465,18 @@ fn render(
         17.,
         WHITE,
     );
+    let page = state.pages[index];
     let heading = match index {
+        1 if page == 1 => "Диски  ·  AIDA64".into(),
+        2 if page > 0 && usize::from(page) * 3 >= sample.batteries.len() => {
+            "Питание  ·  AIDA64".into()
+        }
+        3 if page > 0 => "Обзор папки".into(),
+        4 if page == 2 => "Серверы  ·  A2S".into(),
+        6 if page == 1 => "Больше всего часов".into(),
+        7 if page == 1 => "Микшер Windows".into(),
+        14 if page == 1 => "История  ·  FPS".into(),
+        14 if page == 2 => "История  ·  энергия".into(),
         0 => sample.ping.title(),
         6 => "Последние  ·  запуск".into(),
         7 => "Аудиосессии Windows".into(),
@@ -453,6 +495,7 @@ fn render(
             "AIDA64  ·  об/мин",
             "AIDA64  ·  охлаждение",
             "AIDA64  ·  питание",
+            "CPU + GPU  ·  энергия",
         ][state.sensors as usize]
             .into(),
         14 => state.session.title(fonts, s),
@@ -465,6 +508,9 @@ fn render(
         _ => "На этом ПК".into(),
     };
     label(&mut b, &heading, 302., 29., 14., LILAC);
+    if matches!(index, 1..=4 | 6 | 7 | 13 | 14) {
+        label(&mut b, "›", 151., 28., 21., ICE);
+    }
     fill(
         &mut b,
         &round(28., 49., 356., 1., 0.5),
@@ -473,7 +519,16 @@ fn render(
     );
     match index {
         0 if state.latency => charts::ping(&mut b, fonts, t, &sample.ping),
-        4 if state.fps_graph => charts::frames(&mut b, fonts, t, stats),
+        1 if page == 1 => pages::disks(&mut b, fonts, stats),
+        2 if page > 0 && usize::from(page) * 3 >= sample.batteries.len() => {
+            pages::battery(&mut b, fonts, stats, sample)
+        }
+        3 if page == 1 => pages::folder(&mut b, fonts, sample),
+        4 if page == 2 => servers::draw(&mut b, fonts, &state.servers),
+        4 if page == 1 => charts::frames(&mut b, fonts, t, stats),
+        7 if page == 1 => pages::audio(&mut b, fonts, state.mixer.rows()),
+        13 if state.sensors == 3 => state.energy.draw(&mut b, fonts, true),
+        14 if page > 0 => state.session.hour.draw(&mut b, fonts, page == 2),
         13 if state.sensors != 0 => charts::sensors(&mut b, fonts, stats, state.sensors),
         12 => sample.processes.draw(&mut b, fonts, state.memory_sort),
         13 => monitor::cooling(&mut b, fonts, stats),
@@ -633,7 +688,13 @@ fn render(
                     PALE,
                 );
             }
-            for (i, device) in sample.batteries.iter().take(3).enumerate() {
+            for (i, device) in sample
+                .batteries
+                .iter()
+                .skip(usize::from(page) * 3)
+                .take(3)
+                .enumerate()
+            {
                 let (name, charge) = device.rsplit_once("  ·  ").unwrap_or((device, "—"));
                 let mut title = String::new();
                 let mut width = 0.;
@@ -799,9 +860,10 @@ fn downloads_folder() -> Option<std::path::PathBuf> {
         let path = p.to_string().ok();
         CoTaskMemFree(Some(p.0.cast()));
         path.map(std::path::PathBuf::from)
+            .filter(|p| crate::desktop::local_path(p))
     }
 }
-fn latest(dir: &std::path::Path) -> Option<Vec<(String, String)>> {
+fn latest(dir: &std::path::Path, folder: &mut pages::Folder) -> Option<Vec<(String, String)>> {
     let mut recent: Vec<(std::time::SystemTime, std::ffi::OsString, u64)> = Vec::new();
     for file in std::fs::read_dir(dir).ok()?.flatten() {
         let Ok(meta) = file.metadata() else { continue };
@@ -811,11 +873,12 @@ fn latest(dir: &std::path::Path) -> Option<Vec<(String, String)>> {
         let Ok(modified) = meta.modified() else {
             continue;
         };
-        if recent.len() == 3 && recent[2].0 > modified {
-            continue;
-        }
         let name = file.file_name();
         if name.eq_ignore_ascii_case("desktop.ini") {
+            continue;
+        }
+        folder.record(meta.len(), &name);
+        if recent.len() == 3 && recent[2].0 > modified {
             continue;
         }
         recent.push((modified, name, meta.len()));
@@ -869,7 +932,9 @@ fn downloads_and_notes_local_only() {
     let file = dir.join("a.part");
     std::fs::write(&file, b"one\n\ntwo\nthree\nfour").unwrap();
     assert_eq!(read_notes(&file), vec!["one", "two", "three"]);
-    assert_eq!(latest(&dir).unwrap()[0].0, "↓ a.part");
+    let mut folder = pages::Folder::default();
+    assert_eq!(latest(&dir, &mut folder).unwrap()[0].0, "↓ a.part");
+    assert_eq!(folder.partial, 1);
     std::fs::remove_file(file).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }

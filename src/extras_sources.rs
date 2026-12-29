@@ -293,8 +293,20 @@ pub(super) fn games() -> Vec<Game> {
         }
     }
     games.sort_by_key(|g| (std::cmp::Reverse(g.last), g.id));
-    games.dedup_by_key(|g| g.id);
-    games.truncate(3);
+    let mut ids = std::collections::BTreeSet::new();
+    games.retain(|g| ids.insert(g.id));
+    // Keep only the two visible leaderboards in recurring worker snapshots.
+    let mut top: Vec<_> = games
+        .iter()
+        .filter(|g| g.minutes.is_some_and(|v| v > 0))
+        .collect();
+    top.sort_by_key(|g| std::cmp::Reverse(g.minutes));
+    let best = top.iter().take(3).map(|g| g.id).collect::<Vec<_>>();
+    let mut n = 0;
+    games.retain(|g| {
+        n += 1;
+        n <= 3 || best.contains(&g.id)
+    });
     games
 }
 #[test]
@@ -311,7 +323,7 @@ fn steam_fields_bound_to_app_and_user() {
 #[ignore = "read-only smoke test of Windows metadata"]
 fn local_metadata() {
     let g = games();
-    assert!(g.len() <= 3 && g.iter().all(|v| v.id > 0));
+    assert!(g.len() <= 6 && g.iter().all(|v| v.id > 0));
     let d = discord();
     let b = bin();
     eprintln!("Steam games: {}, with playtime: {}. Discord endpoint states available: {:?}. Recycle bin available: {}",g.len(),g.iter().filter(|v|v.minutes.is_some()).count(),d.map(|v|v.is_some()),b.is_some());

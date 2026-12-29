@@ -3,6 +3,8 @@
 mod calc;
 #[path = "dock_collections.rs"]
 mod collections;
+#[path = "dock_commands.rs"]
+mod commands;
 use crate::{
     dock_apps::{self, App},
     draw::{
@@ -267,7 +269,7 @@ pub struct Launcher {
     tool: calc::Tool,
     answer: Option<calc::Answer>,
     favorites: bool,
-    dirs: Vec<PathBuf>,
+    pub dirs: Vec<PathBuf>,
     favorite_index: usize,
     picker: Option<Receiver<Option<PathBuf>>>,
     backdrop: Option<(bool, Pixmap)>,
@@ -297,6 +299,8 @@ pub struct Launcher {
     focus: bool,
     failed: bool,
     recent: Vec<PathBuf>,
+    history: bool,
+    pub pending_panel: Option<usize>,
     power: Option<usize>,
     confirm: Option<usize>,
     approve: bool,
@@ -338,7 +342,7 @@ impl Launcher {
     fn favorite_file() -> PathBuf {
         crate::config::folder().join("favorite-folders.json")
     }
-    fn load_dirs(&mut self) {
+    pub fn load_dirs(&mut self) {
         self.dirs = fs::read(Self::favorite_file())
             .ok()
             .and_then(|b| serde_json::from_slice::<Vec<PathBuf>>(&b).ok())
@@ -361,7 +365,7 @@ impl Launcher {
         })()
         .is_err();
     }
-    fn favorite_open(&mut self, i: usize) -> bool {
+    pub fn favorite_open(&mut self, i: usize) -> bool {
         if let Some(path) = self.dirs.get(i) {
             self.failed = !path.is_dir() || !open(path);
             return !self.failed;
@@ -422,6 +426,8 @@ impl Launcher {
             focus: false,
             failed: false,
             recent: Vec::new(),
+            history: false,
+            pending_panel: None,
             power: None,
             confirm: None,
             approve: false,
@@ -480,6 +486,10 @@ impl Launcher {
         self.filter()
     }
     fn filter(&mut self) {
+        if self.commands() {
+            self.filter_commands();
+            return;
+        }
         self.answer = self.tool.eval(&self.query);
         if self.answer.is_some() {
             self.results.clear();
@@ -591,7 +601,9 @@ impl Launcher {
                     self.filter();
                 }
                 Update::Icon(path, icon) => {
-                    if !self.dirty && !(self.query.is_empty() && matches!(self.view, View::Folders))
+                    if !self.dirty
+                        && !self.commands()
+                        && !(self.query.is_empty() && matches!(self.view, View::Folders))
                     {
                         let n = self.per_page();
                         self.dirty = self
@@ -611,6 +623,9 @@ impl Launcher {
         let Some(&j) = self.results.get(i) else {
             return false;
         };
+        if self.commands() {
+            return self.run_command(j);
+        }
         if self.query.is_empty() && matches!(self.view, View::Folders) {
             self.view = View::Folder(self.folders[j].0.clone());
             self.filter();
@@ -620,9 +635,11 @@ impl Launcher {
         self.failed = !open(path);
         if !self.failed {
             crate::feedback::play(crate::feedback::Cue::Tap);
-            self.recent.retain(|p| p != path);
-            self.recent.insert(0, path.clone());
-            self.recent.truncate(4);
+            if self.history {
+                self.recent.retain(|p| p != path);
+                self.recent.insert(0, path.clone());
+                self.recent.truncate(4);
+            }
         }
         self.dirty = true;
         !self.failed
@@ -730,6 +747,9 @@ impl Launcher {
             .map(|(h, _)| *h)
     }
     pub fn entry(&self, x: i32, y: i32) -> Option<&Path> {
+        if self.commands() {
+            return None;
+        }
         if self.query.is_empty() && matches!(self.view, View::Folders) {
             return None;
         }
@@ -894,6 +914,10 @@ impl Launcher {
                 crate::ui::open_center();
                 return true;
             }
+            Some(Hit::Quick(0)) if self.commands() => {
+                self.query.clear();
+                self.filter()
+            }
             Some(Hit::Quick(0)) if !self.query.trim().is_empty() => {
                 crate::search::files(&self.query);
                 return true;
@@ -941,6 +965,7 @@ impl Launcher {
         {
             self.backdrop = None;
         }
+        let commands = self.commands();
         let mut b = self
             .backdrop
             .get_or_insert_with(|| {
@@ -996,7 +1021,7 @@ impl Launcher {
             label(
                 &mut b,
                 fonts,
-                "Приложения, файлы, расчёты · 15 км в м · 100 USD в RUB",
+                "Приложения, 15 км в м, 100 USD в RUB или /команда",
                 (73, 47, 520),
                 16.,
                 MUTED,
@@ -1210,7 +1235,9 @@ impl Launcher {
         }
         let page = self.selected / n;
         let pages = self.results.len().div_ceil(n);
-        let heading = if self.failed {
+        let heading = if commands {
+            "Быстрые команды"
+        } else if self.failed {
             "Не удалось открыть приложение"
         } else if self.query.is_empty() {
             match &self.view {
@@ -1284,6 +1311,20 @@ impl Launcher {
             let rect = [x, y, 318, 48];
             let hot = hit(Hit::Item(k), rect);
             let selected = k == self.selected;
+            if commands {
+                let (command, note) = commands::item(idx);
+                tile(&mut b, rect, hot, selected);
+                label(
+                    &mut b,
+                    fonts,
+                    command,
+                    (x + 16, y + 15, 290),
+                    15.,
+                    if hot || selected { WHITE } else { LILAC },
+                );
+                label(&mut b, fonts, note, (x + 16, y + 34, 290), 12., PALE);
+                continue;
+            }
             if self.query.is_empty() && matches!(self.view, View::Folders) {
                 let (name, count) = &self.folders[idx];
                 tile(&mut b, rect, hot, selected);
@@ -1355,7 +1396,9 @@ impl Launcher {
         }
         fill(&mut b, &round(28., 610., 648., 1., 0.5), &edge(648., 1.), T);
         for (i, &name) in QUICK.iter().enumerate() {
-            let name = if i == 0 && !self.query.trim().is_empty() {
+            let name = if i == 0 && commands {
+                "Назад"
+            } else if i == 0 && !self.query.trim().is_empty() {
                 "Поиск файлов"
             } else {
                 name

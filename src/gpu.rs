@@ -121,7 +121,29 @@ impl Frame {
                 .into_iter()
                 .take(if self.mode == 2 { 1 } else { 2 })
             {
-                if matches!(self.mode, 1 | 4) {
+                if self.mode == 5 {
+                    let rx = radius.ceil();
+                    let cx = (side + offset.x) as f32;
+                    for k in 0..10 {
+                        let Some(alpha) = crate::visualizer::segment(height, k) else {
+                            break;
+                        };
+                        let y = (offset.y + 50 - k * 5) as f32;
+                        brush.SetColor(&D2D1_COLOR_F {
+                            a: alpha * ink.a,
+                            ..ink
+                        });
+                        ctx.FillRectangle(
+                            &D2D_RECT_F {
+                                left: cx - rx,
+                                top: y - 3.,
+                                right: cx + rx,
+                                bottom: y,
+                            },
+                            &brush,
+                        );
+                    }
+                } else if matches!(self.mode, 1 | 4) {
                     let left = if side < width / 2 { -1. } else { 1. };
                     let px = (offset.x + side) as f32;
                     let baseline = offset.y as f32 + 51.;
@@ -382,8 +404,9 @@ fn hardware_frames() {
         std::thread::sleep(Duration::from_millis(8));
     }
     println!("hardware composition ready in {:?}", t.elapsed());
-    for mode in 0..5 {
-        cfg.spectrum_style = mode;
+    for mode in 0..=5 {
+        cfg.eq_dashboard = mode == 5;
+        cfg.spectrum_style = mode.min(4);
         for i in 0..10 {
             assert!(renderer.render(r, &bands, &cfg, i as f32 / 60., 200));
             std::thread::sleep(Duration::from_millis(7));

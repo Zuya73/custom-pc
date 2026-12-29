@@ -11,9 +11,11 @@ pub(super) struct Summary {
     pub(super) frames: u64,
     pub(super) samples: u64,
     pub(super) peak: [Option<i32>; 3],
+    pub(super) hour: history::Hour,
 }
 impl Summary {
     fn record(&mut self, s: &Snapshot) {
+        self.hour.record(Instant::now(), s);
         if let Some(v) = s.fps.filter(|v| *v > 0) {
             self.frames += u64::from(v);
             self.samples += 1;
@@ -160,6 +162,9 @@ impl Extras {
         self.gaming.active.map_or(cfg.game_hud, |v| v.hud)
     }
     pub(crate) fn game(&mut self, cfg: &Settings, fonts: &Fonts, s: &Snapshot, fullscreen: bool) {
+        if fullscreen && self.state.mixer.sync(false) {
+            self.dirty[7] = true;
+        }
         if !cfg.game_hud && !cfg.extra[14] && cfg.game_profiles.is_empty() {
             self.gaming.active = None;
             if self.gaming.session.is_some() || self.gaming.hud.is_some() {
@@ -226,6 +231,8 @@ impl Extras {
             g.sampled = false;
         }
         let Some(session) = g.session.as_mut().filter(|v| v.pid == pid) else {
+            // Samples collected in other foreground applications do not belong to this session.
+            g.sampled = false;
             if let Some(w) = g.hud.as_mut() {
                 w.hide()
             }
@@ -233,6 +240,11 @@ impl Extras {
         };
         if g.sampled {
             session.stats.record(s);
+            session.stats.seconds = (now - session.start).as_secs();
+            if cfg.extra[14] {
+                self.state.session = session.stats.clone();
+                self.periodic[14] = true;
+            }
             g.sampled = false
         }
         if !hud {

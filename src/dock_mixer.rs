@@ -8,6 +8,8 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
+#[path = "dock_audio_bridge.rs"]
+pub mod bridge;
 #[path = "dock_profiles.rs"]
 mod profiles;
 const PAGE: usize = 5;
@@ -17,14 +19,14 @@ const START: i32 = 26;
 const TRACK: i32 = 213;
 
 #[derive(Clone, PartialEq, Eq)]
-struct Row {
+pub struct Row {
     // Never use a PID or row index as an audio-session identifier.
     id: String,
-    name: String,
+    pub name: String,
     identity: Option<String>,
-    active: bool,
-    level: u8,
-    muted: bool,
+    pub active: bool,
+    pub level: u8,
+    pub muted: bool,
 }
 
 fn process_name(pid: u32) -> Option<String> {

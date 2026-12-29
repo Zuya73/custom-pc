@@ -171,11 +171,11 @@ pub fn icon(pic: &Pixmap) -> HICON {
 // Build the outline once per size. Animate just the affected BGRA pixels
 // without compositing another transparent topmost window or repainting text.
 struct EdgeMask {
-    bounds: (u32, u32, u32, bool, bool),
+    bounds: (u32, u32, u32, bool, bool, u8),
     pixels: Vec<(usize, u8, u8, [u8; 4])>,
 }
 impl EdgeMask {
-    fn new((w, h, radius, top, bottom): (u32, u32, u32, bool, bool)) -> Self {
+    fn new((w, h, radius, top, bottom, stroke): (u32, u32, u32, bool, bool, u8)) -> Self {
         use crate::draw::*;
         let mut b = Pixmap::new(w, h).unwrap();
         let p = round(5., 5., 402., 144., 17.);
@@ -183,7 +183,7 @@ impl EdgeMask {
             &mut b,
             &p,
             &solid(WHITE),
-            1.35,
+            stroke as f32 * 0.1,
             tiny_skia::Transform::from_scale(w as f32 / 412., h as f32 / 154.),
         );
         let mut pixels = Vec::new();
@@ -201,7 +201,7 @@ impl EdgeMask {
             }
         }
         Self {
-            bounds: (w, h, radius, top, bottom),
+            bounds: (w, h, radius, top, bottom, stroke),
             pixels,
         }
     }
@@ -291,7 +291,14 @@ impl Layer {
             return;
         };
         let (w, h) = surface.size;
-        let key = (w, h, crate::palette::radius(17.).to_bits(), seam.0, seam.1);
+        let key = (
+            w,
+            h,
+            crate::palette::radius(17.).to_bits(),
+            seam.0,
+            seam.1,
+            crate::palette::stroke(),
+        );
         if self.rim.as_ref().is_none_or(|r| r.bounds != key) {
             self.rim = Some(EdgeMask::new(key));
             self.new_base = true;
@@ -305,7 +312,11 @@ impl Layer {
         ]
         .map(crate::palette::map);
         let ramp: [[u8; 3]; 256] = std::array::from_fn(|i| {
-            let pos = (phase + i as f32 / 256.).fract() * 3.;
+            let u = (phase + i as f32 / 256.).fract();
+            if let Some([r, g, b, _]) = crate::palette::gradient_at(1. - (u * 2. - 1.).abs()) {
+                return [b, g, r];
+            }
+            let pos = u * 3.;
             let j = pos as usize;
             std::array::from_fn(|k| {
                 (stops[j][2 - k] as f32 * (1. - pos.fract())
@@ -708,8 +719,8 @@ mod rim_tests {
     #[test]
     fn animated_edges_skip_center_and_column_seams() {
         for (w, h) in [(268, 100), (412, 154), (618, 231)] {
-            let outer = EdgeMask::new((w, h, 17f32.to_bits(), false, false));
-            let joined = EdgeMask::new((w, h, 17f32.to_bits(), true, true));
+            let outer = EdgeMask::new((w, h, 17f32.to_bits(), false, false, 14));
+            let joined = EdgeMask::new((w, h, 17f32.to_bits(), true, true, 14));
             assert!(!joined.pixels.is_empty() && joined.pixels.len() < outer.pixels.len());
             assert!(outer.pixels.len() < (w * h / 8) as usize);
             for (index, _, _, _) in joined.pixels {

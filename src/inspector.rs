@@ -64,6 +64,11 @@ impl Sample {
                 "Плеер",
                 "Баланс частот",
                 "Композиция",
+                "Капсула",
+                "Эквалайзер",
+                "Автокомпозиции",
+                "Ярлыки и папки",
+                "Игровые серверы",
             ][i],
             Self::Lock => "Экран блокировки",
             Self::Scene => "Выбранный сценарий",
@@ -154,12 +159,17 @@ impl View {
             return match new_settings::sample(id, self.session.card) {
                 n @ 100..=105 => Panel(n - 100),
                 n @ 200..=218 => Widget(n - 200),
-                n @ 0..=15 => Effect(n),
+                n @ 0..=20 => Effect(n),
                 _ => Current,
             };
         }
         match self.tab {
             26 => Effect(10),
+            34 => Widget(self.session.card),
+            35 => Widget(0),
+            39 => Effect(18),
+            40 => Effect(19),
+            41 => Effect(20),
             22 => Widget(self.session.card),
             23 => Widget(3),
             1 => Panel([0, 1, 2, 5][self.page.min(3)]),
@@ -331,6 +341,21 @@ impl View {
             Sample::Effect(5) => {
                 related(19, &[GameHud, GameMode, Extra(14), Extra(13), Extra(12)]);
             }
+            Sample::Effect(16) => {
+                related(23, &[New(30), New(31), New(32), Cover]);
+            }
+            Sample::Effect(17) => {
+                related(3, &[Music, Media, Style, Height, Opacity]);
+            }
+            Sample::Effect(18) => {
+                related(0, &[Accent, Motion]);
+            }
+            Sample::Effect(19) => {
+                related(14, &[DesktopGlow, DesktopIcons]);
+            }
+            Sample::Effect(20) => {
+                related(19, &[GameHud, GameMode]);
+            }
             Sample::Effect(10) => {
                 related(17, &[FocusBorder, DockEffects]);
                 related(4, &[Radius, Background]);
@@ -417,7 +442,7 @@ impl View {
         };
         if let Sample::Widget(card) = self.sample(cfg, list) {
             self.session.card = card;
-            if row.1 == Action::PickCard && matches!(self.tab, 23 | 27) {
+            if row.1 == Action::PickCard && matches!(self.tab, 23 | 27 | 35) {
                 self.select(22);
             }
         }
@@ -746,7 +771,7 @@ impl View {
         }
         match self.sample(cfg, list) {
             Sample::Effect(0) => cfg.audio,
-            Sample::Effect(10 | 13 | 14) => true,
+            Sample::Effect(10 | 13 | 14 | 16 | 17) => true,
             Sample::Widget(3) => cfg.player_bars,
             Sample::Widget(_) => cfg.theme_flow && cfg.theme_edge,
             _ => false,
@@ -772,7 +797,7 @@ impl View {
             );
         } else if self.phase > 0.
             && self.compare.is_none()
-            && (matches!(sample, Sample::Effect(10 | 13 | 14))
+            && (matches!(sample, Sample::Effect(10 | 13 | 14 | 16 | 17))
                 || (sample == Sample::Effect(0) && s.audio))
             && s.animations
         {

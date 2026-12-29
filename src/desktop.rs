@@ -45,7 +45,15 @@ fn list_view() -> HWND {
     }
     null_mut()
 }
-fn geometry(h: HWND) -> Option<Vec<Rect>> {
+#[path = "desktop_peek.rs"]
+mod peek;
+pub(crate) use peek::local as local_path;
+#[derive(Clone, PartialEq, Eq)]
+struct Item {
+    rect: Rect,
+    title: String,
+}
+fn geometry(h: HWND, read_names: bool) -> Option<Vec<Item>> {
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
         struct Com;
@@ -76,17 +84,25 @@ fn geometry(h: HWND) -> Option<Vec<Rect>> {
             }
             let b = e.CurrentBoundingRectangle().ok()?;
             if b.right > b.left && b.bottom > b.top {
-                icons.push(Rect::new(b.left, b.top, b.right - b.left, b.bottom - b.top));
+                let title = if read_names {
+                    e.CurrentName().map(|s| s.to_string()).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                icons.push(Item {
+                    rect: Rect::new(b.left, b.top, b.right - b.left, b.bottom - b.top),
+                    title,
+                });
             }
         }
         Some(icons)
     }
 }
-fn hit(icons: &[Rect], p: POINT) -> Option<Rect> {
-    icons
-        .iter()
-        .copied()
-        .find(|r| p.x >= r.x - 2 && p.x < r.right() + 2 && p.y >= r.y - 2 && p.y < r.bottom() + 2)
+fn hit(icons: &[Item], p: POINT) -> Option<&Item> {
+    icons.iter().find(|item| {
+        let r = item.rect;
+        p.x >= r.x - 2 && p.x < r.right() + 2 && p.y >= r.y - 2 && p.y < r.bottom() + 2
+    })
 }
 fn rim(b: &mut Pixmap, r: Rect, origin: Rect, hot: bool) {
     let x = (r.x - origin.x) as f32;
@@ -113,12 +129,16 @@ fn rim(b: &mut Pixmap, r: Rect, origin: Rect, hot: bool) {
 }
 #[derive(Default)]
 pub struct Desktop {
+    clean_mode: bool,
+    clean_enabled: bool,
     list: usize,
     hidden: bool,
     down: bool,
     click: Option<(Instant, POINT)>,
-    snapshot: Option<Vec<Rect>>,
-    read: Option<Receiver<Option<Vec<Rect>>>>,
+    snapshot: Option<Vec<Item>>,
+    read: Option<Receiver<Option<Vec<Item>>>>,
+    peek: peek::Peek,
+    named: bool,
     next: Option<Instant>,
     borders: Option<Layer>,
     hover: Option<Layer>,
@@ -132,6 +152,30 @@ impl Drop for Desktop {
     }
 }
 impl Desktop {
+    pub fn clean(&self) -> bool {
+        self.clean_mode
+    }
+    pub fn toggle_clean(&mut self) {
+        self.click = None;
+        if self.clean_mode || self.hidden {
+            self.restore();
+            self.clean_mode = false;
+            self.next = None;
+            return;
+        }
+        let list = list_view();
+        if list.is_null() {
+            return;
+        }
+        self.list = list as usize;
+        if layer::visible(list) {
+            self.hidden = unsafe { ShowWindowAsync(list, SW_HIDE) != 0 };
+            self.clean_mode = self.hidden;
+        } else {
+            self.clean_mode = true;
+        }
+        self.clear()
+    }
     fn restore(&mut self) {
         if self.hidden && self.list != 0 && list_view() as usize == self.list {
             unsafe {
@@ -139,8 +183,10 @@ impl Desktop {
             }
         }
         self.hidden = false;
+        self.clean_mode = false;
     }
     fn clear(&mut self) {
+        self.peek.hide();
         if let Some(l) = &mut self.borders {
             l.hide();
         }
@@ -181,11 +227,22 @@ impl Desktop {
             });
         }
     }
-    pub fn tick(&mut self, c: &Settings, paused: bool) {
-        if !c.desktop_toggle && self.hidden {
+    pub fn tick(&mut self, c: &Settings, paused: bool, fonts: &draw::Fonts) {
+        let named = c.icon_zoom || c.folder_peek;
+        if self.named != named {
+            self.named = named;
+            self.next = None;
+            self.read = None;
+            self.peek.hide();
+        }
+        if self.clean_enabled && !c.clear_desktop && self.clean_mode
+            || !c.desktop_toggle && self.hidden && !self.clean_mode
+        {
             self.restore();
         }
-        if !(c.desktop_icons || c.desktop_glow || c.desktop_toggle) {
+        self.clean_enabled = c.clear_desktop;
+        let toggling = c.desktop_toggle || c.clear_desktop || self.clean_mode;
+        if !(c.desktop_icons || c.desktop_glow || toggling || named) {
             if self.list != 0 || !self.shadows.is_empty() {
                 *self = Self::default();
             }
@@ -199,7 +256,11 @@ impl Desktop {
             self.click = None;
             return;
         }
-        self.shadow(c);
+        if self.clean_mode {
+            self.shadows.clear()
+        } else {
+            self.shadow(c);
+        }
         let now = Instant::now();
         if self.next.is_none_or(|t| t <= now) {
             let foreground = crate::shell::desktop(unsafe { GetForegroundWindow() });
@@ -217,7 +278,7 @@ impl Desktop {
                 let (tx, rx) = std::sync::mpsc::channel();
                 self.read = Some(rx);
                 std::thread::spawn(move || {
-                    let _ = tx.send(geometry(id as HWND));
+                    let _ = tx.send(geometry(id as HWND, named));
                 });
             }
         }
@@ -235,7 +296,7 @@ impl Desktop {
             return;
         }
         let p = layer::cursor();
-        let button = if c.desktop_toggle {
+        let button = if toggling {
             unsafe { GetAsyncKeyState(VK_LBUTTON as i32) }
         } else {
             self.click = None;
@@ -243,13 +304,18 @@ impl Desktop {
         };
         let press = (button < 0 || button & 1 != 0) && !self.down;
         self.down = button < 0;
-        let hovered = self.snapshot.as_ref().and_then(|v| hit(v, p));
+        let hovered = self
+            .snapshot
+            .as_ref()
+            .and_then(|v| hit(v, p))
+            .map(|item| item.rect);
         let on_desktop =
             || unsafe { crate::shell::desktop(GetAncestor(WindowFromPoint(p), GA_ROOT)) };
-        if press && c.desktop_toggle {
+        if press && toggling {
             let prev = self.click.take();
             if on_desktop()
                 && (self.hidden
+                    || self.clean_mode
                     || (self.snapshot.is_some() && hovered.is_none() && layer::visible(list)))
             {
                 if prev.is_some_and(|(t, q)| unsafe {
@@ -257,7 +323,9 @@ impl Desktop {
                         && (q.x - p.x).abs() <= GetSystemMetrics(SM_CXDOUBLECLK)
                         && (q.y - p.y).abs() <= GetSystemMetrics(SM_CYDOUBLECLK)
                 }) {
-                    if self.hidden {
+                    if c.clear_desktop || self.clean_mode {
+                        self.toggle_clean();
+                    } else if self.hidden {
                         self.restore();
                         self.next = None;
                     } else if list_view() == list {
@@ -268,7 +336,7 @@ impl Desktop {
                 }
             }
         }
-        if self.hidden || self.snapshot.is_none() || !layer::visible(list) {
+        if self.clean_mode || self.hidden || self.snapshot.is_none() || !layer::visible(list) {
             self.clear();
             return;
         }
@@ -280,8 +348,8 @@ impl Desktop {
             let key = (a, crate::palette::map(draw::LILAC));
             if self.painted != Some(key) {
                 let mut b = Pixmap::new(a.w as u32, a.h as u32).unwrap();
-                for &r in self.snapshot.as_ref().unwrap() {
-                    rim(&mut b, r, a, false);
+                for item in self.snapshot.as_ref().unwrap() {
+                    rim(&mut b, item.rect, a, false);
                 }
                 if l.upload(a, &b, 255) {
                     self.painted = Some(key);
@@ -294,6 +362,16 @@ impl Desktop {
             self.borders = None;
             self.painted = None;
         }
+        let candidate = if named
+            && hovered.is_some()
+            && on_desktop()
+            && unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } >= 0
+        {
+            self.snapshot.as_ref().and_then(|v| hit(v, p))
+        } else {
+            None
+        };
+        self.peek.tick(candidate, list, c, fonts);
         let hot = hovered.filter(|r| c.desktop_glow && r.w < 512 && r.h < 512 && on_desktop());
         if hot != self.hot {
             self.hot = hot;
@@ -315,12 +393,15 @@ impl Desktop {
         }
     }
     pub fn animate(&mut self) -> bool {
-        self.hover.as_mut().is_some_and(Layer::fade)
+        self.hover.as_mut().is_some_and(Layer::fade) | self.peek.fade()
     }
 }
 #[test]
 fn label_is_not_empty_space() {
-    let icons = [Rect::new(-71, 12, 70, 78)];
+    let icons = [Item {
+        rect: Rect::new(-71, 12, 70, 78),
+        title: String::new(),
+    }];
     assert!(hit(&icons, POINT { x: -36, y: 81 }).is_some());
     assert!(hit(&icons, POINT { x: 20, y: 12 }).is_none());
 }
@@ -329,7 +410,7 @@ fn label_is_not_empty_space() {
 fn desktop_geometry() {
     let h = list_view();
     assert!(!h.is_null());
-    let rows = geometry(h).expect("desktop provider");
+    let rows = geometry(h, false).expect("desktop provider");
     println!("{} desktop item bounds", rows.len());
     assert!(!rows.is_empty());
 }

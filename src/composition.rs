@@ -4,18 +4,87 @@ use super::{Rect, Settings, SCALES};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Design {
+    gradient: Vec<[u8; 3]>,
+    widget_accent: [Option<[u8; 3]>; 19],
+    widget_radius: [Option<u8>; 19],
+    widget_zoom: [u8; 19],
+    widget_line: [u8; 19],
+    widget_blur: [u8; 19],
+    eq_position: u8,
+    eq_y: u8,
+    eq_span: u8,
+    eq_dashboard: bool,
+    island: bool,
+    song_trail: bool,
+    dock_second: bool,
+    dock_counts: bool,
+    dock_launch: bool,
+}
+impl Design {
+    pub(super) fn capture(s: &Settings) -> Self {
+        Self {
+            gradient: s.gradient.clone(),
+            widget_accent: s.widget_accent,
+            widget_radius: s.widget_radius,
+            widget_zoom: s.widget_zoom,
+            widget_line: s.widget_line,
+            widget_blur: s.widget_blur,
+            eq_position: s.eq_position,
+            eq_y: s.eq_y,
+            eq_span: s.eq_span,
+            eq_dashboard: s.eq_dashboard,
+            island: s.island,
+            song_trail: s.song_trail,
+            dock_second: s.dock_second,
+            dock_launch: s.dock_launch,
+            dock_counts: s.dock_counts,
+        }
+    }
+    pub(super) fn valid(&self) -> bool {
+        matches!(self.gradient.len(), 0 | 2..=256)
+            && self.widget_radius.iter().flatten().all(|n| *n <= 32)
+            && self.widget_zoom.iter().all(|n| (80..=100).contains(n))
+            && self.widget_line.iter().all(|n| *n <= 40)
+            && self.widget_blur.iter().all(|n| *n <= 100)
+            && self.eq_position <= 3
+            && self.eq_y <= 100
+            && (20..=100).contains(&self.eq_span)
+    }
+    pub(super) fn apply(&self, s: &mut Settings) {
+        s.gradient.clone_from(&self.gradient);
+        s.widget_accent = self.widget_accent;
+        s.widget_radius = self.widget_radius;
+        s.widget_zoom = self.widget_zoom;
+        s.widget_line = self.widget_line;
+        s.widget_blur = self.widget_blur;
+        s.eq_position = self.eq_position;
+        s.eq_y = self.eq_y;
+        s.eq_span = self.eq_span;
+        s.eq_dashboard = self.eq_dashboard;
+        s.island = self.island;
+        s.song_trail = self.song_trail;
+        s.dock_second = self.dock_second;
+        s.dock_counts = self.dock_counts;
+        s.dock_launch = self.dock_launch;
+    }
+}
+
 macro_rules! layout {
  ($($name:ident:$ty:ty),* $(,)?)=>{
  #[derive(Serialize,Deserialize)]
  #[serde(deny_unknown_fields)]
  pub(super) struct Layout {
+    #[serde(default)] design:Option<Box<Design>>,
     neon_composition:u8, frame:[i32;2], panels:[[i32;2];4], extras:[Option<[i32;2]>;15],
     $($name:$ty),*
  }
  impl Layout{
     pub(super) fn capture(s:&Settings, area:Rect)->Self{
         let origin=|r:Rect|[r.x-area.x,r.y-area.y];
-        Self{neon_composition:1, frame:[area.w,area.h],panels:s.panels.map(origin),extras:s.extra_pos.map(|r|r.map(origin)),$($name:s.$name),*}
+        Self{neon_composition:1,design:Some(Box::new(Design::capture(s))), frame:[area.w,area.h],panels:s.panels.map(origin),extras:s.extra_pos.map(|r|r.map(origin)),$($name:s.$name),*}
     }
     fn copy_fields(&self,s:&mut Settings){$(s.$name=self.$name;)*}
  }
@@ -37,7 +106,7 @@ layout!(
 );
 impl Layout {
     pub(super) fn read(input: impl Read) -> Option<Box<Self>> {
-        const LIMIT: u64 = 32768;
+        const LIMIT: u64 = 65536;
         let mut bytes = Vec::new();
         input.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
         if bytes.len() as u64 > LIMIT {
@@ -45,6 +114,7 @@ impl Layout {
         }
         let item: Box<Self> = serde_json::from_slice(&bytes).ok()?;
         (item.neon_composition == 1
+            && item.design.as_ref().is_none_or(|d| d.valid())
             && SCALES.contains(&item.scale)
             && item.frame.iter().all(|n| (1..=100_000).contains(n))
             && item
@@ -58,6 +128,10 @@ impl Layout {
     pub(super) fn apply(&self, cfg: &Settings, area: Rect) -> Option<Settings> {
         let mut s = cfg.clone();
         self.copy_fields(&mut s);
+        s.gradient.clear();
+        if let Some(design) = &self.design {
+            design.apply(&mut s);
+        }
         let place = |[x, y]: [i32; 2], i| {
             let (w, h) = s.card_size(i);
             let adapt = |v: i32, old: i32, new: i32, size: i32| {

@@ -1,5 +1,5 @@
 #[path = "dock_mixer.rs"]
-mod mixer;
+pub mod mixer;
 #[path = "dock_system.rs"]
 mod system;
 use super::*;

@@ -30,6 +30,8 @@ mod layout_editor;
 mod new_settings;
 #[path = "panel_sample.rs"]
 mod panel_sample;
+#[path = "studio.rs"]
+mod studio;
 #[path = "theme_file.rs"]
 mod theme_file;
 #[path = "settings_tools.rs"]
@@ -41,10 +43,29 @@ const W: i32 = 1190;
 const H: i32 = 602;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
+    BindWallpaper,
+    BindArtist,
+    BindGame,
+    Unbind,
+    Bench,
+    ClearNow,
     SaveWindows,
     RestoreWindows,
     LockArt,
     FolderThemes,
+}
+pub fn capture_layout(s: &Settings, area: Rect) -> Vec<u8> {
+    serde_json::to_vec(&composition::Layout::capture(s, area)).unwrap_or_default()
+}
+pub fn apply_layout(s: &Settings, area: Rect, bytes: &[u8]) -> Option<Settings> {
+    composition::Layout::read(bytes)?.apply(s, area)
+}
+pub fn choose_game() -> Option<String> {
+    theme_file::choose_path(std::ptr::null_mut(), false, true, false, false)
+        .ok()?
+        .into_os_string()
+        .into_string()
+        .ok()
 }
 const BASE_ORDER: [usize; 20] = [
     0, 4, 17, 12, 1, 18, 2, 10, 13, 16, 15, 5, 3, 14, 11, 19, 6, 7, 8, 9,
@@ -545,6 +566,9 @@ fn cycle<T: Copy + PartialEq>(choices: &[T], value: T, dir: i32) -> T {
 
 struct Session {
     log: journal::Page,
+    point: usize,
+    server: Option<studio::ServerEdit>,
+    redo: Vec<Settings>,
     history: std::collections::VecDeque<Settings>,
     command: Option<Command>,
     card: usize,
@@ -562,6 +586,9 @@ impl Session {
         Self {
             card: 0,
             log: Default::default(),
+            point: 0,
+            server: None,
+            redo: Vec::new(),
             history: Default::default(),
             command: None,
             editor: Default::default(),
@@ -585,11 +612,16 @@ impl Session {
         let initial = s.clone();
         let confirmed = self.confirm == Some(action);
         self.clear();
-        if matches!(action, Reset | Store | Recall | New(123)) && !confirmed {
+        if matches!(
+            action,
+            Reset | Store | Recall | New(123) | Invoke(Command::Unbind)
+        ) && !confirmed
+        {
             self.confirm = Some(action);
             self.message = match action {
                 New(123) => "Нажмите ещё раз, чтобы очистить журнал",
                 Reset => "Нажмите ещё раз для сброса настроек",
+                Invoke(Command::Unbind) => "Повторите для удаления активной или последней привязки",
                 Store => "Нажмите ещё раз для перезаписи профиля",
                 _ => "Нажмите ещё раз для загрузки профиля",
             };
@@ -633,6 +665,11 @@ impl Session {
                 s.widget_alpha[self.card] = 100;
                 s.widget_font[self.card] = 0;
                 s.widget_glow[self.card] = 0;
+                s.widget_line[self.card] = 14;
+                s.widget_blur[self.card] = 0;
+                s.widget_zoom[self.card] = 100;
+                s.widget_radius[self.card] = None;
+                s.widget_accent[self.card] = None;
             }
             DockWidth => s.dock_width = (s.dock_width + dir * 2).clamp(38, 58),
             DockHeight => s.dock_height = (s.dock_height + dir).clamp(40, 48),
@@ -670,6 +707,7 @@ impl Session {
             }
             EditorCard => self.editor.cycle(s, dir),
             Accent => {
+                s.gradient.clear();
                 s.theme_override = false;
                 s.accent = (s.accent as i32 + dir).rem_euclid(THEMES.len() as i32) as u8;
             }
@@ -809,6 +847,8 @@ enum Hit {
     Favorites,
     Star(usize),
     History,
+    Redo,
+    Try,
     Compare,
     Turn(i32),
     Close,
@@ -825,11 +865,14 @@ fn hit(x: i32, y: i32, list: &[Row]) -> Option<Hit> {
     if (16..193).contains(&x) && (52..78).contains(&y) {
         return Some(if x > 153 { Hit::Favorites } else { Hit::Search });
     }
-    if (16..193).contains(&x) && (542..586).contains(&y) {
-        return Some(Hit::Turn((x - 16) / 59));
+    if (16..193).contains(&x) && (502..586).contains(&y) {
+        return Some(Hit::Turn(i32::from(x >= 105) + 2 * i32::from(y >= 543)));
     }
     if (599..730).contains(&x) && (14..49).contains(&y) {
-        return Some(Hit::History);
+        return Some(if x < 665 { Hit::History } else { Hit::Redo });
+    }
+    if (484..593).contains(&x) && (14..49).contains(&y) {
+        return Some(Hit::Try);
     }
     if (981..1124).contains(&x) && (14..46).contains(&y) {
         return Some(Hit::Compare);
@@ -1130,15 +1173,20 @@ impl View {
                 if on { WHITE } else { PALE },
             )
         }
-        for (n, (x, name)) in [(16, "Стиль"), (75, "Экран"), (134, "Ещё")]
-            .into_iter()
-            .enumerate()
+        for (n, (x, name)) in [
+            (16, "Стиль"),
+            (106, "Виджеты"),
+            (16, "Панель"),
+            (106, "Система"),
+        ]
+        .into_iter()
+        .enumerate()
         {
             tile(
                 &mut b,
                 x,
-                546,
-                57,
+                505 + 41 * (n as i32 / 2),
+                87,
                 36,
                 if n == self.nav {
                     [88, 58, 120, 255]
@@ -1150,7 +1198,7 @@ impl View {
                 &mut b,
                 &f.semibold,
                 name,
-                ((x + 28) as f32, 563.),
+                ((x + 43) as f32, (522 + 41 * (n as i32 / 2)) as f32),
                 14.,
                 0.,
                 if n == self.nav { WHITE } else { MUTED },
@@ -1172,11 +1220,27 @@ impl View {
             14. * (495. / width.max(495.)),
             MUTED,
         );
-        tile(&mut b, 599, 16, 131, 31, [55, 39, 81, 224]);
+        tile(&mut b, 484, 16, 108, 31, [68, 44, 96, 230]);
+        label(&mut b, f, "Примерить", 502, 31, 13., PALE);
+        tile(&mut b, 667, 16, 63, 31, [55, 39, 81, 224]);
         label(
             &mut b,
             f,
-            "Отмена   Ctrl+Z",
+            "Ctrl+Y",
+            678,
+            31,
+            13.,
+            if self.session.redo.is_empty() {
+                MUTED
+            } else {
+                ICE
+            },
+        );
+        tile(&mut b, 599, 16, 63, 31, [55, 39, 81, 224]);
+        label(
+            &mut b,
+            f,
+            "Ctrl+Z",
             614,
             31,
             13.,
@@ -1383,6 +1447,7 @@ impl View {
             }
         }
         self.draw_inspector(&mut b, f, cfg, list);
+        studio::paint(self, &mut b, f, cfg);
         if self.tab == 20 {
             let colors = [
                 cfg.theme_colors[0],
@@ -1576,6 +1641,9 @@ impl View {
         if let Some((x, y)) = self.halo.filter(|_| !self.search.open && cfg.halo > 0) {
             tools::halo(&mut b, x, y, cfg.halo);
         }
+        if let Some(server) = &self.session.server {
+            server.paint(&mut b, f);
+        }
         if self.search.open {
             self.paint_search(&mut b, f, cfg);
         }
@@ -1614,6 +1682,7 @@ fn fit_image(img: Pixmap, r: Rect) -> Pixmap {
     dst
 }
 pub struct Center {
+    trying: bool,
     frames: layout_editor::Frames,
     window: Layer,
     rect: Rect,
@@ -1640,6 +1709,7 @@ impl Center {
         }
         Self {
             window,
+            trying: false,
             frames: Default::default(),
             rect: Rect::default(),
             view: None,
@@ -1658,6 +1728,11 @@ impl Center {
         let Some(c) = char::from_u32(code).filter(|c| !c.is_control()) else {
             return;
         };
+        if let Some(server) = &mut v.session.server {
+            server.push(c);
+            self.last = None;
+            return;
+        }
         if v.session.dialog.is_some() || !v.search.open && !c.is_alphanumeric() {
             return;
         }
@@ -1669,11 +1744,15 @@ impl Center {
         let Some(v) = self.view.as_mut() else {
             return;
         };
-        if v.search.open || v.session.dialog.is_some() {
+        if v.session.server.is_some() || v.search.open || v.session.dialog.is_some() {
             return;
         }
         let (x, y) = local(self.rect, p);
         v.wake = Instant::now();
+        if hit(x, y, &[]) == Some(Hit::Try) {
+            self.trying = self.window.present(self.rect, 0);
+            return;
+        }
         if v.compare.is_some() && (756..1168).contains(&x) && (86..236).contains(&y) {
             v.split_drag = true;
             v.compare = Some((x - 756).clamp(0, 412));
@@ -1681,6 +1760,13 @@ impl Center {
             return;
         }
         if v.tab == 15 && layout_editor::contains(x, y) {
+            if y < 430
+                && unsafe { GetAsyncKeyState(VK_CONTROL as i32) } < 0
+                && v.session.editor.protect(cfg, x, y)
+            {
+                self.last = None;
+                return;
+            }
             if v.session.editor.motion(cfg, x, y) {
                 self.last = None;
             }
@@ -1764,6 +1850,19 @@ impl Center {
         self.last = None;
         let previous = cfg.clone();
         let changed = match reply {
+            Reply::Font(path) => {
+                cfg.font_file = path;
+                v.session.message = "Локальный шрифт выбран";
+                true
+            }
+            Reply::Paint(6, rgb) => {
+                studio::recolor(cfg, v.session.point, rgb);
+                true
+            }
+            Reply::Paint(7, rgb) => {
+                cfg.widget_accent[v.session.card] = Some(rgb);
+                true
+            }
             Reply::Paint(target, rgb) => new_settings::paint_color(cfg, target, rgb),
             Reply::Status(msg) => {
                 v.session.message = msg;
@@ -1785,6 +1884,7 @@ impl Center {
                 true
             }
             Reply::Color(rgb) => {
+                cfg.gradient.clear();
                 cfg.theme_override = false;
                 cfg.custom_color = rgb;
                 cfg.accent = 5;
@@ -1816,6 +1916,7 @@ impl Center {
         h == self.window.hwnd
     }
     pub fn hide(&mut self) {
+        self.trying = false;
         self.window.hide();
         self.view = None;
         self.last = None;
@@ -1843,6 +1944,15 @@ impl Center {
         if let Some(view) = self.view.as_ref() {
             let show = view.slider.as_ref().map_or(cfg, |d| &d.draft);
             self.displayed = rows_for(view.tab, show, view.session.slot, view.session.card);
+            if view.tab == 33 {
+                let n = if show.gradient.is_empty() {
+                    3
+                } else {
+                    show.gradient.len()
+                };
+                self.displayed[0].2 =
+                    Control::Step(format!("{} / {}", (view.session.point + 1).min(n), n));
+            }
             let mut img = if view.slider.is_some() {
                 crate::palette::preview(show, || view.draw(show, f, &self.displayed))
             } else {
@@ -1870,9 +1980,22 @@ impl Center {
         if v.session.dialog.is_some() {
             return false;
         }
+        if self.trying {
+            self.trying = false;
+            self.window.present(self.rect, self.alpha);
+            return false;
+        }
+        if v.session.server.is_some() {
+            self.last = None;
+            return studio::server_click(&mut v.session, cfg, x, y);
+        }
         if v.search.open {
             self.last = None;
             return v.search_click(cfg, x, y);
+        }
+        if let Some(done) = studio::click(v, cfg, x, y) {
+            self.last = None;
+            return done;
         }
         if v.split_drag {
             v.split_drag = false;
@@ -1907,6 +2030,11 @@ impl Center {
                 true
             }
             Some(Hit::History) => v.session.undo(cfg),
+            Some(Hit::Redo) => v.session.redo(cfg),
+            Some(Hit::Try) => {
+                v.session.message = "Удерживайте «Примерить» мышью";
+                false
+            }
             Some(Hit::Compare) => {
                 v.compare = if v.compare.is_some() { None } else { Some(206) };
                 false
@@ -1954,8 +2082,16 @@ impl Center {
         };
         let list = rows_for(v.tab, cfg, v.session.slot, v.session.card);
         v.wake = Instant::now();
+        if v.session.server.is_some() {
+            self.last = None;
+            return studio::server_key(&mut v.session, cfg, key as u16);
+        }
         if unsafe { GetAsyncKeyState(VK_CONTROL as i32) } < 0 {
             match key as u16 {
+                VK_Y if !v.search.open => {
+                    self.last = None;
+                    return v.session.redo(cfg);
+                }
                 VK_F => {
                     v.search.start(false);
                     self.last = None;
@@ -2039,6 +2175,14 @@ impl Center {
         let Some(v) = self.view.as_mut() else {
             return false;
         };
+        if self.trying {
+            if unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } < 0 {
+                return true;
+            }
+            self.trying = false;
+            self.window.present(self.rect, self.alpha);
+            self.last = None;
+        }
         if v.tab == 31 && v.session.log.refresh() {
             self.last = None;
         }
@@ -2047,7 +2191,10 @@ impl Center {
         }
         let p = cursor();
         let (x, y) = local(self.rect, p);
-        if !v.search.open && unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } < 0 {
+        if v.session.server.is_none()
+            && !v.search.open
+            && unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } < 0
+        {
             if let Some(drag) = v.slider.as_mut() {
                 if drag.motion(cfg, x, area()) || self.last.is_none() {
                     self.redraw(cfg, f);

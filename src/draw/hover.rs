@@ -76,7 +76,7 @@ impl PlayerHover {
         let t = if compact {
             Transform::identity()
         } else {
-            Transform::from_scale(b.width() as f32 / 412., b.height() as f32 / 154.)
+            crate::draw::card_overlay(b)
         };
         if self.burst.is_some() && mask & 8 != 0 {
             let x = if compact { 234. } else { 306. };

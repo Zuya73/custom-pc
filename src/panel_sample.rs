@@ -197,7 +197,14 @@ impl Sample<'_> {
             48.
         };
         let pitch = if custom {
-            c.dock_width.clamp(38, 58) as f32
+            c.dock_width.clamp(
+                38,
+                if c.dock_favorites || c.dock_second {
+                    51
+                } else {
+                    58
+                },
+            ) as f32
         } else {
             44.
         };
@@ -224,6 +231,12 @@ impl Sample<'_> {
             );
         }
         self.card([206. - w / 2., y, w, h], custom || (!stock && c.dock));
+        if custom && c.dock_favorites {
+            crate::dock_draw::side_button(&mut self.b, 186. - w / 2., y + h / 2., true, false);
+        }
+        if custom && c.dock_second {
+            crate::dock_draw::side_button(&mut self.b, 226. + w / 2., y + h / 2., false, false);
+        }
         if custom && c.dock_dividers {
             for dx in [-1., 1.] {
                 self.rect([205. + dx * pitch, y + 12., 1.5, h - 24.], 0.7, &[LILAC]);
@@ -261,7 +274,17 @@ impl Sample<'_> {
                 self.rect([x - 15., y + h - 6., 30., 3.], 1.5, &[DIM]);
                 self.rect([x - 15., y + h - 6., 18., 3.], 1.5, &[ICE, PINK])
             }
-            if i == 5 && custom && c.dock_wheel {
+            if i == 4 && custom && c.dock_launch && c.animations && c.dock_effects {
+                for j in 0..3 {
+                    self.dot(
+                        x - 3. * j as f32,
+                        y - 4. - j as f32 * 6.,
+                        1.5 + j as f32 / 2.,
+                        LILAC,
+                    );
+                }
+            }
+            if i == 5 && custom && c.dock_counts {
                 self.dot(x + 10., y + 11., 7., PALE);
                 self.label(x + 10., y + 11., "2", 10., DARK);
             }
@@ -281,7 +304,10 @@ impl Sample<'_> {
         );
         self.rect([24., 14., 364., 30.], 14., &[DARK]);
         self.icon(42., 29., 18., 1);
-        self.label(150., 29., "Поиск приложений и файлов", 12., PALE);
+        self.label(155., 29., "Поиск приложений   /команда", 12., PALE);
+        if self.c.start_history {
+            self.label(335., 29., "Недавние", 12., LILAC);
+        }
         let active = self.c.dock_set.min(4) as usize;
         self.rect([24. + 76. * active as f32, 51., 65., 22.], 10., &[DIM]);
         for (i, name) in crate::dock_apps::groups::NAMES.iter().enumerate() {

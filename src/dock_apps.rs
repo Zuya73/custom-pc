@@ -3,6 +3,8 @@
 mod badges;
 #[path = "dock_groups.rs"]
 pub mod groups;
+#[path = "dock_personal.rs"]
+pub mod personal;
 use crate::layer::{cursor, wide};
 pub(crate) use badges::enabled as badges_enabled;
 pub(crate) use badges::notification_counts;
@@ -515,9 +517,20 @@ impl Cache {
 thread_local! {static PREFS_VERSION:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};}
 // Keep every pin accessible in Start, including those outside the selected
 // group. Running windows are never hidden by a pin filter.
+#[cfg(test)]
 fn arrange(apps: &mut [App], set: usize, limit: usize, group: impl Fn(&App) -> usize) -> usize {
-    let show = |a: &App| set == 0 || a.running || group(a) == set;
-    if set != 0 {
+    arrange_rows(apps, set, limit, group, false)
+}
+fn arrange_rows(
+    apps: &mut [App],
+    set: usize,
+    limit: usize,
+    group: impl Fn(&App) -> usize,
+    second: bool,
+) -> usize {
+    let show =
+        |a: &App| a.running || ((set == 0 || group(a) == set) && !(second && personal::second(a)));
+    if set != 0 || second {
         apps.sort_by_cached_key(|a| !show(a));
     }
     let visible = apps.iter().take(limit).take_while(|a| show(a)).count();
@@ -545,6 +558,7 @@ fn explorer_restart_rejects_stale_icons() {
         list: Vec::new(),
         visible: 0,
         set: 0,
+        second: false,
     };
     tx.send((0, vec![test_pin(0)])).unwrap();
     apps.explorer_changed();
@@ -579,6 +593,7 @@ pub struct Apps {
     list: Vec<App>,
     visible: usize,
     set: usize,
+    pub second: bool,
 }
 impl Apps {
     pub fn new() -> Self {
@@ -625,6 +640,7 @@ impl Apps {
             list: Vec::new(),
             visible: 0,
             set: 0,
+            second: false,
         }
     }
     pub fn explorer_changed(&mut self) {
@@ -638,7 +654,7 @@ impl Apps {
             }
         }
         self.prefs.sort(&mut self.list);
-        self.visible = arrange(&mut self.list, self.set, limit, groups::group);
+        self.visible = arrange_rows(&mut self.list, self.set, limit, groups::group, self.second);
     }
     pub fn visible(&self) -> usize {
         self.visible
@@ -674,7 +690,8 @@ impl Apps {
                 }
             }
             self.prefs.sort(&mut next);
-            let visible = arrange(&mut next, self.set, limit, groups::group);
+            let visible = arrange_rows(&mut next, self.set, limit, groups::group, self.second);
+            personal::decorate(&mut next);
             if next != self.list || self.visible != visible {
                 replace(&self.list[..self.visible], &next[..visible]);
                 self.visible = visible;
@@ -895,6 +912,7 @@ pub fn context(app: &App, owner: HWND) -> Option<(PathBuf, bool)> {
         if app.key().is_some() {
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             groups::submenu(menu, app);
+            personal::append(menu, app);
             AppendMenuW(
                 menu,
                 MF_STRING,
@@ -917,6 +935,10 @@ pub fn context(app: &App, owner: HWND) -> Option<(PathBuf, bool)> {
             10..=14 => {
                 groups::assign(app, (cmd - 10) as usize);
             }
+            21 if !app.pinned() && !personal::favorite(app) => {
+                return Some((personal::place(app, true)?, false))
+            }
+            20..=23 => personal::action(app, cmd),
             100.. => {
                 if let Some(&id) = app.siblings.get((cmd - 100) as usize) {
                     if belongs_to(id, app.pid) {
