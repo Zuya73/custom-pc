@@ -524,7 +524,7 @@ pub(super) fn change(session: &mut Session, s: &mut Settings, id: usize, dir: i3
             s.spectrum_color = false
         }
         70 => {
-            for j in 0..19 {
+            for j in CARD_IDS {
                 if i == j
                     || (s.column[i] && s.column[j])
                     || (s.stacks[i] != 0 && s.stacks[j] == s.stacks[i])

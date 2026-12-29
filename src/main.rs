@@ -31,8 +31,10 @@ mod motion;
 mod music;
 mod osd;
 mod pacing;
+mod radios;
 mod switcher;
 mod updates;
+mod wifi;
 mod workspace;
 
 mod notice;

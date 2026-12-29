@@ -45,6 +45,10 @@ impl Rect {
         }
     }
 }
+// IDs are persisted in settings, profiles, themes and layouts. Keep removed
+// slots vacant so old files cannot silently remap one card to another.
+pub(crate) const CARD_IDS: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 16, 17];
+const RETIRED_CARDS: [usize; 3] = [12, 14, 18];
 pub const SCALES: [i32; 15] = [
     65, 75, 80, 85, 90, 95, 100, 105, 110, 115, 120, 125, 130, 140, 150,
 ];
@@ -458,6 +462,11 @@ pub struct Settings {
     pub media_only: bool,
 }
 impl Settings {
+    // A covered card or an inactive stack page is still enabled.
+    pub(crate) fn weather_on_dock(&self) -> bool {
+        self.show_weather && self.hidden[2]
+    }
+
     pub fn new(area: Rect) -> Self {
         let mut s = Settings {
             dock_dividers: true,
@@ -675,7 +684,28 @@ impl Settings {
         s.normalize(area);
         Some(s)
     }
+    pub(crate) fn retire_cards(&mut self) {
+        self.favorites
+            .retain(|key| !matches!(key.as_str(), "Extra(8)" | "Extra(10)" | "Extra(14)"));
+        for i in RETIRED_CARDS {
+            self.extra[i - 4] = false;
+            self.extra_pos[i - 4] = None;
+            self.column[i] = false;
+            self.stacks[i] = 0;
+            self.widget_scale[i] = 0;
+            self.widget_interval[i] = 0;
+            self.widget_accent[i] = None;
+            self.widget_radius[i] = None;
+            self.widget_zoom[i] = default_widget_zoom()[i];
+            self.widget_line[i] = default_widget_line()[i];
+            self.widget_blur[i] = 0;
+            self.widget_font[i] = 0;
+            self.widget_glow[i] = 0;
+            self.widget_alpha[i] = default_widget_alpha()[i];
+        }
+    }
     pub(crate) fn normalize(&mut self, area: Rect) {
+        self.retire_cards();
         self.protected = self.protected.filter(|r| {
             r.x.unsigned_abs() < 100000
                 && r.y.unsigned_abs() < 100000
@@ -689,7 +719,7 @@ impl Settings {
         if self.gradient.len() < 2 {
             self.gradient.clear();
         }
-        for i in 0..19 {
+        for i in CARD_IDS {
             self.widget_line[i] = self.widget_line[i].min(40);
             self.widget_zoom[i] = self.widget_zoom[i].clamp(80, 100);
             self.widget_blur[i] = self.widget_blur[i].min(100);
@@ -727,14 +757,14 @@ impl Settings {
         self.spectrum_count = self.spectrum_count.min(512);
         self.spectrum_width = self.spectrum_width.min(12);
         self.spectrum_gap = self.spectrum_gap.min(20);
-        for i in 0..19 {
+        for i in CARD_IDS {
             if self.widget_scale[i] != 0 {
                 self.widget_scale[i] = self.widget_scale[i].clamp(65, 150);
             }
             self.widget_interval[i] = self.widget_interval[i].min(60);
         }
         self.sound_volume = self.sound_volume.min(100);
-        for i in 0..19 {
+        for i in CARD_IDS {
             self.stacks[i] = self.stacks[i].min(4);
             self.widget_font[i] = self.widget_font[i].min(2);
             self.widget_glow[i] = self.widget_glow[i].min(100);
@@ -1029,6 +1059,24 @@ impl Settings {
 mod tests {
     use super::*;
     #[test]
+    fn dock_weather_requires_a_disabled_widget() {
+        let mut s = Settings::new(Rect::new(0, 0, 2560, 1392));
+        for stack in [0, 1] {
+            s.stacks[2] = stack;
+            for (panel, hidden, expected) in [
+                (true, false, false),
+                (true, true, true),
+                (false, true, false),
+                (false, false, false),
+            ] {
+                s.show_weather = panel;
+                s.hidden[2] = hidden;
+                assert_eq!(s.weather_on_dock(), expected);
+            }
+        }
+    }
+
+    #[test]
     fn resizing() {
         let a = Rect::new(0, 0, 2560, 1392);
         let mut s = Settings::new(a);
@@ -1087,7 +1135,9 @@ mod desktop_tests {
         old["extra"] = serde_json::to_value([true; 12]).unwrap();
         old["extra_pos"] = serde_json::to_value([Some(Rect::new(75, 93, 412, 154)); 12]).unwrap();
         let s = Settings::decode(&serde_json::to_vec(&old).unwrap(), a).unwrap();
-        assert_eq!(s.extra[..12], [true; 12]);
+        for (i, &enabled) in s.extra[..12].iter().enumerate() {
+            assert_eq!(enabled, CARD_IDS.contains(&(i + 4)));
+        }
         assert_eq!(s.extra[12..], [false; 3]);
         assert_eq!(s.extra_pos[11].unwrap().x, 75);
         assert!(s.extra_pos[12].is_none());
@@ -1251,4 +1301,47 @@ fn protected_area_and_scaled_hits() {
         s.card_point(3, v, (v.x + 206 + 40, v.y + 77 + 32)),
         (256, 117)
     );
+}
+
+#[test]
+fn old_widget_slots_do_not_shift_or_reappear_after_loading() {
+    let area = Rect::new(0, 0, 2560, 1392);
+    let mut previous = Settings::new(area);
+    previous.extra.fill(true);
+    previous.favorites = [
+        "Extra(8)",
+        "Extra(9)",
+        "Extra(10)",
+        "Extra(14)",
+        "Extra(13)",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    for i in 4..19 {
+        previous.extra_pos[i - 4] = Some(Rect::new(50 * i as i32, 200, 412, 154));
+        previous.widget_alpha[i] = 60 + i as u8;
+    }
+    for i in RETIRED_CARDS {
+        previous.column[i] = true;
+        previous.stacks[i] = 2;
+        previous.widget_zoom[i] = 80;
+    }
+    let current = Settings::decode(&serde_json::to_vec(&previous).unwrap(), area).unwrap();
+    assert_eq!(current.favorites, ["Extra(9)", "Extra(13)"]);
+    assert_eq!(current.extra.iter().filter(|&&b| b).count(), 12);
+    for i in CARD_IDS.into_iter().skip(4) {
+        assert!(current.extra[i - 4]);
+        assert_eq!(current.extra_pos[i - 4], previous.extra_pos[i - 4]);
+        assert_eq!(current.widget_alpha[i], previous.widget_alpha[i]);
+    }
+    for i in RETIRED_CARDS {
+        assert!(!current.can_drag(i, false));
+        assert!(!current.extra[i - 4] && !current.column[i]);
+        assert!(current.extra_pos[i - 4].is_none());
+        assert_eq!(current.stacks[i], 0);
+        assert_eq!(current.widget_alpha[i], 100);
+        assert_eq!(current.widget_zoom[i], 100);
+    }
+    let again = Settings::decode(&serde_json::to_vec(&current).unwrap(), area).unwrap();
+    assert!(again == current);
 }

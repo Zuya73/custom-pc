@@ -132,6 +132,7 @@ impl Layout {
         if let Some(design) = &self.design {
             design.apply(&mut s);
         }
+        s.retire_cards();
         let place = |[x, y]: [i32; 2], i| {
             let (w, h) = s.card_size(i);
             let adapt = |v: i32, old: i32, new: i32, size: i32| {
@@ -148,12 +149,14 @@ impl Layout {
         let panels = std::array::from_fn(|i| place(self.panels[i], i));
         s.extra_pos = std::array::from_fn(|i| self.extras[i].map(|p| place(p, i + 4)));
         s.panels = panels;
+        s.retire_cards();
         let mut checked = s.clone();
         checked.normalize(area);
         // Normalization may arrange positions, but should never have to repair
         // untrusted control values. Never store a partially imported layout.
         let mut original = checked.clone();
         self.copy_fields(&mut original);
+        original.retire_cards();
         if original != checked {
             return None;
         }
@@ -165,6 +168,33 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_cards_do_not_reappear_on_layout_import() {
+        let area = Rect::new(0, 0, 1920, 1080);
+        let s = Settings::new(area);
+        let mut doc = serde_json::to_value(Layout::capture(&s, area)).unwrap();
+        for id in [12, 13, 14, 15, 18] {
+            doc["extra"][id - 4] = true.into();
+            doc["extras"][id - 4] = serde_json::json!([100, 300]);
+            doc["widget_alpha"][id] = 75.into();
+            doc["design"]["widget_radius"][id] = 13.into();
+        }
+        let applied = Layout::read(doc.to_string().as_bytes())
+            .unwrap()
+            .apply(&s, area)
+            .unwrap();
+        for id in [12, 14, 18] {
+            assert!(!applied.extra[id - 4]);
+            assert!(applied.extra_pos[id - 4].is_none());
+            assert_eq!(applied.widget_alpha[id], s.widget_alpha[id]);
+            assert!(applied.widget_radius[id].is_none());
+        }
+        for id in [13, 15] {
+            assert!(applied.extra[id - 4]);
+            assert_eq!(applied.widget_alpha[id], 75);
+            assert_eq!(applied.widget_radius[id], Some(13));
+        }
+    }
     #[test]
     fn layout_only_and_screen_relative() {
         let a = Rect::new(-2560, 0, 2560, 1440);

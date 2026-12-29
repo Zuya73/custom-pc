@@ -2,10 +2,7 @@
 //! device selection, notification permissions, and input method management.
 use super::*;
 use windows::Win32::System::WinRT::*;
-use windows_sys::Win32::{
-    Devices::Bluetooth::*,
-    Globalization::{GetLocaleInfoW, LOCALE_SLOCALIZEDDISPLAYNAME},
-};
+use windows_sys::Win32::Globalization::{GetLocaleInfoW, LOCALE_SLOCALIZEDDISPLAYNAME};
 
 pub const LANGUAGE: usize = 6;
 pub const OUTPUT: usize = 7;
@@ -17,6 +14,9 @@ const ROW: i32 = 55;
 #[derive(Clone)]
 pub enum Task {
     None,
+    Pair,
+    Center,
+    AudioLink(u128, bool),
     Back(usize),
     Output(String, String),
     Layout(isize),
@@ -24,6 +24,7 @@ pub enum Task {
     Shortcut(&'static [u16]),
 }
 struct Item {
+    battery: Option<u8>,
     title: String,
     detail: String,
     volume: Option<(u8, bool)>,
@@ -57,6 +58,7 @@ fn layouts() -> Items {
                 format!("Раскладка {code:08X}")
             };
             rows.push(Item {
+                battery: None,
                 volume: None,
                 title,
                 detail: if current == layout {
@@ -142,6 +144,7 @@ fn outputs() -> windows::core::Result<Vec<Item>> {
                 (_, None) => "Открыть настройки звука".into(),
             };
             rows.push(Item {
+                battery: None,
                 volume,
                 title,
                 detail,
@@ -154,131 +157,8 @@ fn outputs() -> windows::core::Result<Vec<Item>> {
     }
 }
 
-// The classic Bluetooth API omits LE peripherals. Read the local Windows
-// Bluetooth LE device inventory, with battery only where a driver publishes it.
-fn low_energy_devices() -> Vec<Item> {
-    use windows_sys::Win32::Devices::{DeviceAndDriverInstallation::*, Properties::*};
-    const BATTERY: DEVPROPKEY = DEVPROPKEY {
-        fmtid: windows_sys::core::GUID::from_u128(0x104ea319_6ee2_4701_bd47_8ddbf425bbe5),
-        pid: 2,
-    };
-    let mut rows = Vec::new();
-    unsafe {
-        let list = SetupDiGetClassDevsW(
-            null(),
-            w!("BTHLE"),
-            null_mut(),
-            DIGCF_PRESENT | DIGCF_ALLCLASSES,
-        );
-        if list == -1 {
-            return rows;
-        }
-        let mut info: SP_DEVINFO_DATA = std::mem::zeroed();
-        info.cbSize = std::mem::size_of_val(&info) as u32;
-        for i in 0..4096 {
-            if SetupDiEnumDeviceInfo(list, i, &mut info) == 0 {
-                break;
-            }
-            let mut ty = 0;
-            let mut name = [0u16; 256];
-            if SetupDiGetDevicePropertyW(
-                list,
-                &info,
-                &DEVPKEY_Device_FriendlyName,
-                &mut ty,
-                name.as_mut_ptr().cast(),
-                512,
-                null_mut(),
-                0,
-            ) == 0
-                || ty != DEVPROP_TYPE_STRING
-            {
-                continue;
-            }
-            let title = String::from_utf16_lossy(
-                &name[..name.iter().position(|v| *v == 0).unwrap_or(name.len())],
-            );
-            if title.trim().is_empty() {
-                continue;
-            }
-            let mut level = 0u8;
-            let detail = if SetupDiGetDevicePropertyW(
-                list,
-                &info,
-                &BATTERY,
-                &mut ty,
-                &mut level,
-                1,
-                null_mut(),
-                0,
-            ) != 0
-                && ty == DEVPROP_TYPE_BYTE
-                && level <= 100
-            {
-                format!("Bluetooth LE  ·  Заряд {level}%")
-            } else {
-                "Bluetooth LE".to_owned()
-            };
-            rows.push(Item {
-                volume: None,
-                title,
-                detail,
-                selected: false,
-                task: Task::Url("ms-settings:bluetooth"),
-            });
-        }
-        SetupDiDestroyDeviceInfoList(list);
-    }
-    rows
-}
-fn bluetooth() -> Items {
-    // Enumerate only remembered and connected classic devices. No active inquiry.
-    unsafe {
-        let mut query: BLUETOOTH_DEVICE_SEARCH_PARAMS = std::mem::zeroed();
-        query.dwSize = std::mem::size_of_val(&query) as u32;
-        query.fReturnAuthenticated = 1;
-        query.fReturnRemembered = 1;
-        query.fReturnConnected = 1;
-        let mut item: BLUETOOTH_DEVICE_INFO = std::mem::zeroed();
-        item.dwSize = std::mem::size_of_val(&item) as u32;
-        let handle = BluetoothFindFirstDevice(&query, &mut item);
-        let mut rows = low_energy_devices();
-        if handle.is_null() {
-            return Ok(rows);
-        }
-        loop {
-            let len = item
-                .szName
-                .iter()
-                .position(|v| *v == 0)
-                .unwrap_or(item.szName.len());
-            let name = if len == 0 {
-                "Bluetooth".to_string()
-            } else {
-                String::from_utf16_lossy(&item.szName[..len])
-            };
-            let selected = item.fConnected != 0;
-            rows.push(Item {
-                volume: None,
-                title: name,
-                detail: if selected {
-                    "Подключено".into()
-                } else {
-                    "Сопряжено".into()
-                },
-                selected,
-                task: Task::Url("ms-settings:bluetooth"),
-            });
-            if BluetoothFindNextDevice(handle, &mut item) == 0 {
-                break;
-            }
-        }
-        BluetoothFindDeviceClose(handle);
-        rows.sort_by_key(|r| !r.selected);
-        Ok(rows)
-    }
-}
-
+#[path = "dock_bluetooth.rs"]
+mod bluetooth;
 fn notifications() -> Items {
     let counts = crate::dock_apps::notification_counts(true)?;
     let mut ranked: Vec<_> = counts.into_iter().collect();
@@ -286,6 +166,7 @@ fn notifications() -> Items {
     Ok(ranked
         .into_iter()
         .map(|(title, n)| Item {
+            battery: None,
             volume: None,
             title,
             detail: format!("Уведомлений  ·  {n}"),
@@ -301,7 +182,7 @@ fn snapshot(kind: usize) -> Items {
         let rows = match kind {
             LANGUAGE => layouts(),
             OUTPUT => outputs().map_err(|_| "Устройства недоступны"),
-            BLUETOOTH => bluetooth(),
+            BLUETOOTH => bluetooth::devices(),
             NOTICES => notifications(),
             _ => Err("Недоступно"),
         };
@@ -311,6 +192,8 @@ fn snapshot(kind: usize) -> Items {
 }
 
 pub struct Panel {
+    audio_request: Option<Receiver<&'static str>>,
+    feedback: Option<(&'static str, Instant)>,
     kind: usize,
     rows: Vec<Item>,
     page: usize,
@@ -330,14 +213,48 @@ impl Panel {
             rows: Vec::new(),
             page: 0,
             pending: Some(rx),
+            audio_request: None,
+            feedback: None,
             refreshed: Instant::now(),
             status: "Загрузка…",
         }
     }
+    pub fn change_link(&mut self, id: u128, active: bool) {
+        if self.audio_request.is_some() {
+            return;
+        }
+        self.pending = None;
+        self.feedback = None;
+        let (tx, rx) = channel();
+        self.audio_request = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("neon-bt-audio".into())
+            .spawn(move || {
+                let _ = tx.send(bluetooth::audio::change(id, active));
+            });
+    }
     pub fn tick(&mut self) -> bool {
+        if let Some(rx) = &self.audio_request {
+            let message = match rx.try_recv() {
+                Ok(msg) => msg,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+                _ => "Ошибка аудиоустройства",
+            };
+            self.audio_request = None;
+            self.feedback = Some((message, Instant::now()));
+            self.refreshed = Instant::now() - Duration::from_secs(5);
+            return true;
+        }
+        if self
+            .feedback
+            .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(6))
+        {
+            self.feedback = None;
+            return true;
+        }
         let Some(pending) = &self.pending else {
             let refresh = match self.kind {
-                NOTICES => 4,
+                NOTICES | BLUETOOTH => 4,
                 OUTPUT => 2,
                 _ => return false,
             };
@@ -386,6 +303,7 @@ impl Panel {
     }
     pub fn height(&self) -> i32 {
         132 + ROW * self.rows.len().clamp(1, PAGE) as i32
+            + if self.kind == BLUETOOTH { 32 } else { 0 }
     }
     fn actions(&self) -> [(&'static str, Task); 2] {
         match self.kind {
@@ -400,10 +318,7 @@ impl Panel {
                     Task::Shortcut(&[VK_LWIN, VK_CONTROL, VK_V]),
                 ),
             ],
-            BLUETOOTH => [
-                ("Назад", Task::Back(1)),
-                ("Настройки Bluetooth", Task::Url("ms-settings:bluetooth")),
-            ],
+
             _ => [
                 ("Назад", Task::Back(3)),
                 ("Открыть в Windows", Task::Shortcut(&[VK_LWIN, VK_N])),
@@ -419,7 +334,10 @@ impl Panel {
                 self.scroll(false);
             }
         }
-        if (self.height() - 55..=self.height() - 19).contains(&y) {
+        if (self.height() - 55..self.height() - 19).contains(&y) {
+            if self.kind == BLUETOOTH {
+                return bluetooth::button_task(x);
+            }
             if (18..=131).contains(&x) {
                 return self.actions()[0].1.clone();
             }
@@ -439,10 +357,21 @@ impl Panel {
         let (title, details) = match self.kind {
             LANGUAGE => ("Язык ввода", "Для активного окна"),
             OUTPUT => ("Вывод звука", "Устройство · настройка громкости"),
-            BLUETOOTH => ("Bluetooth", "Сопряжённые устройства"),
+            BLUETOOTH => ("Bluetooth", "Сохранённые устройства"),
             _ => ("Уведомления", "По приложениям"),
         };
         let pages = self.pages();
+        let count;
+        let details = if self.kind == BLUETOOTH && !self.rows.is_empty() {
+            count = format!(
+                "Подключено {} из {}",
+                self.rows.iter().filter(|r| r.selected).count(),
+                self.rows.len()
+            );
+            &count
+        } else {
+            details
+        };
         let info = if pages > 1 {
             format!("{details}   ·   {} / {pages}", self.page + 1)
         } else {
@@ -489,6 +418,10 @@ impl Panel {
                 [129, 102, 181, if active { 110 } else { 43 }]
             };
             fill(b, &round(16., y as f32, 324., 49., 11.), &solid(color), T);
+            if self.kind == BLUETOOTH {
+                bluetooth::paint_row(b, f, item, y, active);
+                continue;
+            }
             circle(
                 b,
                 32.,
@@ -529,6 +462,15 @@ impl Panel {
         if self.rows.is_empty() {
             text(b, &f.semibold, self.status, (178., 94.), 14., 0., PALE);
         }
+        if self.kind == BLUETOOTH {
+            let info = if self.audio_request.is_some() {
+                Some("Изменяю подключение…")
+            } else {
+                self.feedback.map(|(msg, _)| msg)
+            };
+            bluetooth::footer(b, f, self.height(), hover, button, info);
+            return;
+        }
         let actions = self.actions();
         button(b, actions[0].0, 18, self.height() - 55, 113);
         button(b, actions[1].0, 139, self.height() - 55, 199);
@@ -544,6 +486,7 @@ mod tests {
             kind: LANGUAGE,
             rows: (0..7)
                 .map(|i| Item {
+                    battery: None,
                     volume: None,
                     title: i.to_string(),
                     detail: String::new(),
@@ -553,6 +496,8 @@ mod tests {
                 .collect(),
             page: 0,
             pending: None,
+            audio_request: None,
+            feedback: None,
             refreshed: Instant::now(),
             status: "",
         };

@@ -17,13 +17,13 @@ const NAMES: [&str; 19] = [
     "Заметки",
     "Steam",
     "Discord",
-    "Pomodoro",
+    "",
     "Быстрые действия",
-    "История музыки",
+    "",
     "Корзина",
     "Процессы",
     "Охлаждение и питание",
-    "Игровой отчёт",
+    "",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,13 +266,13 @@ impl View {
                         DayNames,
                         Toggle(s.relative_days),
                     ),
-                    ("Погода на панели", Weather, Toggle(s.show_weather)),
+                    ("Погода без виджета", Weather, Toggle(s.show_weather)),
                 ]),
-                3 | 14 => out.extend([
+                3 => out.extend([
                     ("Эквалайзер", Music, Toggle(s.audio)),
                     ("Пульс в такт музыке", MusicPulse, Toggle(s.music_pulse)),
                 ]),
-                8 | 18 => out.push(("Игровой HUD", GameHud, Toggle(s.game_hud))),
+                8 => out.push(("Игровой HUD", GameHud, Toggle(s.game_hud))),
                 9 => out.push(("Текст заметки", Notes, Button("Изменить"))),
                 _ => {}
             }
@@ -339,7 +339,7 @@ impl View {
                 related(14, &[Shortcuts, DesktopGlow]);
             }
             Sample::Effect(5) => {
-                related(19, &[GameHud, GameMode, Extra(14), Extra(13), Extra(12)]);
+                related(19, &[GameHud, GameMode, Extra(13), Extra(12)]);
             }
             Sample::Effect(16) => {
                 related(23, &[New(30), New(31), New(32), Cover]);
@@ -682,10 +682,12 @@ impl View {
             if sample == Sample::Scene {
                 cfg.preset(cfg.scene as usize);
             }
-            let visible = cfg.hidden.iter().filter(|v| !**v).count()
-                + cfg.extra.iter().filter(|v| **v).count();
+            let visible = layout_editor::visible_count(&cfg);
             for (i, (name, val)) in [
-                ("Включено виджетов", format!("{visible} из 19")),
+                (
+                    "Включено виджетов",
+                    format!("{visible} из {}", CARD_IDS.len()),
+                ),
                 ("Предел частоты кадров", format!("{} FPS", cfg.fps)),
                 (
                     "Эквалайзер",
@@ -864,7 +866,7 @@ impl View {
 mod tests {
     use super::*;
     #[test]
-    fn select_without_enable_and_edit_each_of_nineteen() {
+    fn select_without_enable_and_edit_every_active_card() {
         let area = Rect::new(0, 0, 2560, 1392);
         let mut s = Settings::new(area);
         s.hidden = [true; 4];
@@ -881,7 +883,7 @@ mod tests {
                 let y = 114 + 53 * n as i32;
                 assert_eq!(v.pick(&s, &list, 280, y), Some(Hit::Inspect(n)));
                 v.inspect(&list, n);
-                let i = ids.len();
+                let i = CARD_IDS[ids.len()];
                 assert_eq!(v.sample(&s, &list), Sample::Widget(i));
                 assert_eq!(v.session.card, i);
                 ids.push(i);
@@ -890,7 +892,7 @@ mod tests {
                 };
                 assert!(v.activate(&mut s, &list, idx, dir, area));
                 assert_eq!(s.widget_glow[i], 5);
-                assert_eq!(s.widget_glow.iter().filter(|v| **v == 5).count(), i + 1);
+                assert_eq!(s.widget_glow.iter().filter(|v| **v == 5).count(), ids.len());
                 assert_eq!(s.hidden, [true; 4]);
                 assert_eq!(s.extra, [false; 15]);
                 v.next_page(&s, &list);
@@ -901,7 +903,7 @@ mod tests {
                 assert!(matches!(visibility(i, &s).2, Control::Toggle(false)));
             }
         }
-        assert_eq!(ids.len(), 19);
+        assert_eq!(ids, CARD_IDS);
     }
 
     #[test]
@@ -989,7 +991,7 @@ mod tests {
             (11, 2, 0, "cursor"),
             (18, 3, 0, "lock"),
             (12, 0, 0, "scene"),
-            (19, 4, 0, "hud"),
+            (19, 3, 0, "hud"),
         ] {
             v.select(tab);
             let list = rows(tab, &s, 1);

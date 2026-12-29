@@ -50,6 +50,11 @@ mod sources;
 #[path = "extras_stack.rs"]
 mod stack;
 use actions::{Probe, State};
+fn extra_ids() -> impl Iterator<Item = usize> {
+    crate::config::CARD_IDS
+        .into_iter()
+        .filter_map(|id| id.checked_sub(4))
+}
 const NAMES: [&str; 15] = [
     "Сеть",
     "Диски",
@@ -59,13 +64,13 @@ const NAMES: [&str; 15] = [
     "Заметки",
     "Steam",
     "Discord",
-    "Pomodoro",
+    "",
     "Быстрые действия",
-    "История музыки",
+    "",
     "Корзина",
     "Процессы",
     "Охлаждение",
-    "Игровая сессия",
+    "",
 ];
 pub struct Extras {
     stacks: stack::Stacks,
@@ -137,7 +142,7 @@ impl Extras {
         for i in [0, 1, 4, 13] {
             self.periodic[i] = true
         }
-        self.gaming.sampled = true;
+
         self.fresh = true;
     }
     pub fn down(&mut self, h: HWND, p: POINT, cfg: &Settings) -> Option<(usize, i32, i32)> {
@@ -260,7 +265,10 @@ impl Extras {
         front: bool,
         drag: Option<usize>,
     ) {
-        let shown = std::array::from_fn(|i| !self.hidden(cfg, i + 4));
+        let mut shown = [false; 15];
+        for i in extra_ids() {
+            shown[i] = !self.hidden(cfg, i + 4);
+        }
         let audio = shown[7] && self.state.pages[7] != 0 && !self.covered[7];
         self.periodic[7] |= self.state.mixer.sync(audio);
         if self.fresh {
@@ -283,7 +291,7 @@ impl Extras {
             self.waiting = [true; 15];
             self.covered = [false; 15];
         }
-        self.periodic[8] |= self.state.timer.tick(Instant::now(), &mut self.messages);
+
         if self.enabled == [false; 15] {
             if updated {
                 for card in &mut self.cards {
@@ -295,7 +303,8 @@ impl Extras {
         let now = Instant::now();
         if now >= self.probe_due {
             self.probe_due = now + Duration::from_millis(250);
-            for (i, w) in self.cards.iter().enumerate() {
+            for i in extra_ids() {
+                let w = &self.cards[i];
                 let next = cfg.pause_covered
                     && self.enabled[i]
                     && w.as_ref()
@@ -308,7 +317,7 @@ impl Extras {
             }
         }
         if self.intervals != cfg.widget_interval {
-            for i in 0..15 {
+            for i in extra_ids() {
                 if self.intervals[i + 4] != cfg.widget_interval[i + 4] {
                     self.sample_due[i] = now;
                 }
@@ -322,7 +331,8 @@ impl Extras {
             self.front = front;
             self.placement = now + Duration::from_millis(250);
         }
-        for (i, name) in NAMES.iter().enumerate() {
+        for i in extra_ids() {
+            let name = NAMES[i];
             if !self.enabled[i] {
                 self.cards[i] = None;
                 continue;
@@ -375,7 +385,7 @@ pub(crate) fn layout(cfg: &Settings, area: Rect) -> [Rect; 15] {
     let mut copy = cfg.clone();
     copy.arrange_cards(area);
     for enabled in [true, false] {
-        for i in 0..15 {
+        for i in extra_ids() {
             if cfg.extra[i] != enabled {
                 continue;
             }
@@ -404,11 +414,8 @@ fn free_slot(cfg: &Settings, area: Rect, index: usize) -> Rect {
             .iter()
             .enumerate()
             .any(|(i, p)| !cfg.hidden[i] && touches(*p))
-            && !cfg
-                .extra_pos
-                .iter()
-                .enumerate()
-                .any(|(i, p)| i != index && cfg.extra[i] && p.is_some_and(touches))
+            && !extra_ids()
+                .any(|i| i != index && cfg.extra[i] && cfg.extra_pos[i].is_some_and(touches))
     };
     for column in 0..(area.w / base.w).max(1) {
         for row in 0..=(area.h - base.h).max(0) / step {
@@ -452,13 +459,13 @@ fn render(
             "ЗАМЕТКИ",
             "STEAM",
             "DISCORD",
-            "ФОКУС",
+            "",
             "ДЕЙСТВИЯ",
-            "МУЗЫКА",
+            "",
             "КОРЗИНА",
             "ПРОЦЕССЫ",
             "ДАТЧИКИ",
-            "СЕССИЯ",
+            "",
         ][index],
         77.,
         29.,
@@ -475,14 +482,13 @@ fn render(
         4 if page == 2 => "Серверы  ·  A2S".into(),
         6 if page == 1 => "Больше всего часов".into(),
         7 if page == 1 => "Микшер Windows".into(),
-        14 if page == 1 => "История  ·  FPS".into(),
-        14 if page == 2 => "История  ·  энергия".into(),
+
         0 => sample.ping.title(),
         6 => "Последние  ·  запуск".into(),
         7 => "Аудиосессии Windows".into(),
-        8 => state.timer.caption().into(),
+
         9 => "Быстрый доступ".into(),
-        10 => state.title(),
+
         11 => "Открыть  ›".into(),
         12 => {
             if state.memory_sort {
@@ -498,7 +504,7 @@ fn render(
             "CPU + GPU  ·  энергия",
         ][state.sensors as usize]
             .into(),
-        14 => state.session.title(fonts, s),
+
         1 => "Свободно   /   Всего".into(),
         2 => "Bluetooth".into(),
         3 => "Последние файлы".into(),
@@ -508,7 +514,7 @@ fn render(
         _ => "На этом ПК".into(),
     };
     label(&mut b, &heading, 302., 29., 14., LILAC);
-    if matches!(index, 1..=4 | 6 | 7 | 13 | 14) {
+    if matches!(index, 1..=4 | 6 | 7 | 13) {
         label(&mut b, "›", 151., 28., 21., ICE);
     }
     fill(
@@ -527,13 +533,13 @@ fn render(
         4 if page == 2 => servers::draw(&mut b, fonts, &state.servers),
         4 if page == 1 => charts::frames(&mut b, fonts, t, stats),
         7 if page == 1 => pages::audio(&mut b, fonts, state.mixer.rows()),
-        13 if state.sensors == 3 => state.energy.draw(&mut b, fonts, true),
-        14 if page > 0 => state.session.hour.draw(&mut b, fonts, page == 2),
+        13 if state.sensors == 3 => state.energy.draw(&mut b, fonts),
+
         13 if state.sensors != 0 => charts::sensors(&mut b, fonts, stats, state.sensors),
         12 => sample.processes.draw(&mut b, fonts, state.memory_sort),
         13 => monitor::cooling(&mut b, fonts, stats),
-        14 => state.session.draw(&mut b, fonts),
-        6..=11 => state.draw(&mut b, fonts, index, sample),
+
+        6 | 7 | 9 | 11 => state.draw(&mut b, fonts, index, sample),
         0 => {
             for (i, x) in [114., 298.].into_iter().enumerate() {
                 let color = [ICE, PINK][i];
@@ -746,13 +752,16 @@ fn render(
 fn free_slot_avoids_existing_cards() {
     let area = Rect::new(0, 0, 2560, 1392);
     let mut cfg = Settings::new(area);
-    cfg.extra = [true; 15];
+    for i in extra_ids() {
+        cfg.extra[i] = true;
+    }
     let positions = layout(&cfg, area);
-    for (i, p) in positions.into_iter().enumerate() {
+    for (slot, i) in extra_ids().enumerate() {
+        let p = positions[i];
         let r = free_slot(&cfg, area, i);
         assert_eq!(r, p);
-        assert_eq!(r.x, area.right() - 412 * (1 + (4 + i as i32) / 9));
-        assert_eq!(r.y, ((4 + i as i32) % 9) * 151);
+        assert_eq!(r.x, area.right() - 412 * (1 + (4 + slot as i32) / 9));
+        assert_eq!(r.y, ((4 + slot as i32) % 9) * 151);
         cfg.extra_pos[i] = Some(r);
     }
 }
@@ -764,7 +773,7 @@ fn preview_extra_cards() {
         return;
     };
     let fonts = Fonts::load().unwrap();
-    let mut image = Pixmap::new(2060, 462).unwrap();
+    let mut image = Pixmap::new(1648, 462).unwrap();
     let mut stats = crate::metrics::Metrics::new().sample();
     stats.traffic = std::array::from_fn(|i| {
         Some([
@@ -781,7 +790,7 @@ fn preview_extra_cards() {
         ..Default::default()
     };
     sample.ping.record(Some((1, Some(12))));
-    for i in 0..15 {
+    for (slot, i) in extra_ids().enumerate() {
         for scale in [65, 100, 150] {
             let r = Rect::new(0, 0, (412 * scale + 50) / 100, (154 * scale + 50) / 100);
             let card = render(&fonts, r, i, &stats, &sample, &State::default());
@@ -793,8 +802,8 @@ fn preview_extra_cards() {
             );
             if scale == 100 {
                 image.draw_pixmap(
-                    i as i32 / 3 * 412,
-                    i as i32 % 3 * 154,
+                    slot as i32 / 3 * 412,
+                    slot as i32 % 3 * 154,
                     card.as_ref(),
                     &tiny_skia::PixmapPaint::default(),
                     Transform::identity(),

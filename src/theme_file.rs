@@ -142,6 +142,7 @@ impl Theme {
         s.spectrum_style = self.spectrum_style;
         s.spectrum_height = self.spectrum_height;
         s.spectrum_opacity = self.spectrum_opacity;
+        s.retire_cards();
     }
 }
 pub(super) enum Reply {

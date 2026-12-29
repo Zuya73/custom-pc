@@ -127,7 +127,7 @@ fn player() -> Track {
 }
 fn extra(f: &Fonts, r: Rect, index: usize, stats: &Snapshot) -> Pixmap {
     let mut data = Sample::default();
-    let mut state = State::default();
+    let state = State::default();
     match index {
         0 => data.ping.record(Some((1, Some(12)))),
         2 => {
@@ -166,20 +166,6 @@ fn extra(f: &Fonts, r: Rect, index: usize, stats: &Snapshot) -> Pixmap {
             .into()
         }
         7 => data.discord = [Some(true), Some(false)],
-        10 => {
-            for (title, artist) in [
-                ("Лунная орбита", "Solstice FM"),
-                ("Рассвет", "Blue Avenue"),
-                ("Ночной экспресс", "Neon Avenue"),
-            ] {
-                state.remember(&Track {
-                    title: title.into(),
-                    artist: artist.into(),
-                    playing: true,
-                    ..Default::default()
-                });
-            }
-        }
         11 => data.bin = Some((17, 1342 << 20)),
         12 => {
             data.processes.rows = std::sync::Arc::new(
@@ -196,16 +182,6 @@ fn extra(f: &Fonts, r: Rect, index: usize, stats: &Snapshot) -> Pixmap {
                 .into(),
             )
         }
-        14 => {
-            state.session = game::Summary {
-                name: "Skyline Drift".into(),
-                seconds: 3952,
-                frames: 1340,
-                samples: 10,
-                peak: [Some(71), Some(68), Some(43)],
-                ..Default::default()
-            }
-        }
         _ => {}
     }
     render(f, r, index, stats, &data, &state)
@@ -214,7 +190,7 @@ pub(crate) fn card_sample(f: &Fonts, cfg: &Settings, i: usize) -> Pixmap {
     // Keep the 412x154 desktop layout intact and remove only the transparent
     // top/bottom margins. Per-card opacity normally lives on the native window.
     let mut result = Pixmap::new(412, 150).unwrap();
-    if i >= 19 {
+    if !crate::config::CARD_IDS.contains(&i) {
         return result;
     }
     let r = Rect::new(0, 0, 412, 154);
@@ -350,9 +326,12 @@ mod tests {
     fn all_sample_cards_are_distinct_and_respect_opacity() {
         let fonts = Fonts::load().unwrap();
         let mut cfg = Settings::new(Rect::new(0, 0, 1920, 1080));
-        let mut gallery = Pixmap::new(412 * 4, 150 * 5).unwrap();
+        let mut gallery = Pixmap::new(412 * 4, 150 * 4).unwrap();
         let mut previous = Vec::<Pixmap>::new();
-        for i in 0..19 {
+        for id in [12, 14, 18] {
+            assert!(card_sample(&fonts, &cfg, id).data().iter().all(|v| *v == 0));
+        }
+        for (slot, i) in crate::config::CARD_IDS.into_iter().enumerate() {
             let image = crate::extras::card_sample(&fonts, &cfg, i);
             assert_eq!((image.width(), image.height()), (412, 150));
             assert_ne!(image.pixel(206, 75).unwrap().alpha(), 0);
@@ -362,8 +341,8 @@ mod tests {
             assert!(faint.pixel(206, 75).unwrap().alpha() < image.pixel(206, 75).unwrap().alpha());
             cfg.widget_alpha[i] = 100;
             gallery.draw_pixmap(
-                i as i32 % 4 * 412,
-                i as i32 / 4 * 150,
+                slot as i32 % 4 * 412,
+                slot as i32 / 4 * 150,
                 image.as_ref(),
                 &PixmapPaint::default(),
                 Transform::identity(),
@@ -500,29 +479,30 @@ fn activity_pages() {
     values.drive_secondary = [None, Some(62), Some(57), Some(65)];
     values.disk_activity = [Some(18), Some(77), Some(5), Some(100)];
     values.battery = Some(75);
+    values.silicon = [Some(52), Some(41), Some(48), Some(54)];
+    values.gpu_fans = [Some(1130), Some(1070)];
+    values.volts = [Some(1.13), Some(1.22), Some(0.95), Some(12.04)];
+    values.clocks = [Some(3200), Some(10500)];
     state.servers[0].poll("squad.example.org:27015");
     state.servers[0].text = "22:51  74/100   ·   Gorodok".into();
     state.servers[1].poll("pz.example.org:16262");
     let start = Instant::now();
     for i in 0..1800 {
         let k = i as f32;
-        values.fps = Some((110. + 32. * (k / 40.).sin()) as u32);
         values.power = [Some(64), Some((90. + 84. * (k / 70.).cos()) as u32)];
         state
-            .session
-            .hour
+            .energy
             .record(start + Duration::from_secs(i * 2), &values);
     }
-    state.energy = state.session.hour.clone();
     for (n, (index, page)) in [
         (4, 2),
-        (14, 1),
-        (14, 2),
         (1, 1),
         (2, 1),
         (3, 1),
         (6, 1),
         (7, 1),
+        (13, 1),
+        (13, 2),
         (13, 3),
     ]
     .into_iter()

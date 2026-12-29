@@ -1109,19 +1109,11 @@ impl App {
         match self.cfg.panel_mode {
             PanelMode::Classic => self.shell.tick(&self.cfg),
             PanelMode::Custom => {
-                let card = self.widgets[2].hwnd;
-                let shown = visible(card)
-                    && bounds(card).is_some_and(|r| unsafe {
-                        WindowFromPoint(POINT {
-                            x: r.x + r.w / 2,
-                            y: r.y + r.h / 2,
-                        }) == card
-                    });
                 let span = self.dock.tick(
                     self.weather
                         .value
                         .as_ref()
-                        .filter(|_| self.cfg.show_weather && !shown),
+                        .filter(|_| self.cfg.weather_on_dock()),
                 );
                 self.win.sync(
                     if span.is_some() {
@@ -1550,7 +1542,7 @@ impl App {
             self.weather
                 .value
                 .as_ref()
-                .filter(|_| self.extras.hidden(&self.cfg, 2) && self.cfg.show_weather),
+                .filter(|_| self.cfg.weather_on_dock()),
         );
         let paused = crate::shell::fullscreen(unsafe { GetForegroundWindow() });
         if self.normal_session {
@@ -1604,11 +1596,10 @@ impl App {
         if paused {
             self.extras.hide_details();
             self.player.hide();
-            if !suspend || self.extras.game_hud(&self.cfg) || self.cfg.extra[14] {
+            if !suspend || self.extras.game_hud(&self.cfg) {
                 if !suspend {
                     let _ = self.music.tick();
                 }
-                self.extras.track(&self.music.track);
                 if let Ok(stats) = self.metrics.try_recv() {
                     self.stats = stats;
                     self.extras.metrics();
@@ -1675,7 +1666,6 @@ impl App {
         if changed {
             crate::health::record(crate::health::Event::Player(self.music.track.mask != 0));
         }
-        self.extras.track(&self.music.track);
         if changed {
             if self.music.track.key != track && !self.music.track.title.is_empty() {
                 crate::visualizer::next_track(&self.cfg);

@@ -134,12 +134,12 @@ mod tests {
     #[test]
     fn temporary_scene_restores_without_chaining() {
         let mut s = Settings::new(crate::config::Rect::new(0, 0, 1920, 1080));
-        s.extra[8] = true;
+        s.extra[9] = true;
         let before = s.clone();
         for id in 0..6 {
             assert!(s.switch_scene(Some(id)));
             assert!(!s.switch_scene(Some(id)));
-            assert_eq!(s.extra[8], id != 3);
+            assert_eq!(s.extra[9], id != 3);
             let mut saved = s.clone();
             saved.restore_scene();
             assert!(saved == before);

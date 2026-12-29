@@ -17,19 +17,22 @@ pub(super) const LABELS: [&str; 19] = [
     "Заметки",
     "Steam",
     "Discord",
-    "Pomodoro",
+    "",
     "Действия",
-    "История",
+    "",
     "Корзина",
     "Процессы",
     "Охлаждение",
-    "Отчёт",
+    "",
 ];
+pub(super) fn visible_count(s: &Settings) -> usize {
+    CARD_IDS.into_iter().filter(|&i| visible(s, i)).count()
+}
 fn visible(s: &Settings, i: usize) -> bool {
     if i < 4 {
         !s.hidden[i]
     } else {
-        s.extra[i - 4]
+        CARD_IDS.contains(&i) && s.extra[i - 4]
     }
 }
 fn screens() -> Vec<Rect> {
@@ -123,7 +126,7 @@ impl Editor {
         if visible(s, self.current) {
             Some(self.current)
         } else {
-            (0..19).find(|&i| visible(s, i))
+            CARD_IDS.into_iter().find(|&i| visible(s, i))
         }
     }
     pub(super) fn name(&self, s: &Settings) -> &'static str {
@@ -132,8 +135,8 @@ impl Editor {
     pub(super) fn cycle(&mut self, s: &Settings, dir: i32) {
         self.cancel();
         let from = self.selected(s).unwrap_or_default();
-        for j in 1..=19 {
-            let i = (from as i32 + dir * j).rem_euclid(19) as usize;
+        for j in 1..=CARD_IDS.len() {
+            let i = super::cycle(&CARD_IDS, from, dir * j as i32);
             if visible(s, i) {
                 self.current = i;
                 break;
@@ -165,7 +168,7 @@ impl Editor {
         true
     }
     fn pick(&mut self, s: &Settings, x: i32, y: i32, map: Map, rects: &[Rect; 19]) -> bool {
-        for i in (0..19).rev() {
+        for i in CARD_IDS.into_iter().rev() {
             if visible(s, i) && inside(map.project(rects[i]), x, y) {
                 self.current = i;
                 return true;
@@ -258,7 +261,7 @@ impl Editor {
                 if scale as i32 == s.card_scale(self.current) {
                     return false;
                 }
-                for j in 0..19 {
+                for j in CARD_IDS {
                     if j == self.current
                         || (s.column[self.current] && s.column[j])
                         || (group != 0 && s.stacks[j] == group)
@@ -271,7 +274,7 @@ impl Editor {
             return *s != old;
         }
         let mut changed = false;
-        for i in 0..19 {
+        for i in CARD_IDS {
             if i == self.current || (group != 0 && s.stacks[i] == group) {
                 changed |= if i < 4 {
                     std::mem::replace(&mut s.panels[i], r) != r
@@ -402,7 +405,11 @@ impl Editor {
                 }
             }
         }
-        for i in (0..19).filter(|i| Some(*i) != selected).chain(selected) {
+        for i in CARD_IDS
+            .into_iter()
+            .filter(|i| Some(*i) != selected)
+            .chain(selected)
+        {
             if !visible(s, i) {
                 continue;
             }

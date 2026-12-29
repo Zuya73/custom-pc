@@ -1,5 +1,4 @@
 use super::*;
-use crate::music::Track;
 use std::collections::VecDeque;
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Probe {
@@ -71,60 +70,6 @@ pub(super) struct State {
     pub(super) energy: history::Hour,
     pub(super) sensors: u8,
     pub(super) memory_sort: bool,
-    pub(super) session: game::Summary,
-    pub(super) timer: Timer,
-    tracks: VecDeque<(String, String)>,
-    page: usize,
-}
-pub(super) struct Timer {
-    until: Option<Instant>,
-    seconds: u64,
-    rest: bool,
-    sessions: u32,
-}
-impl Default for Timer {
-    fn default() -> Self {
-        Self {
-            until: None,
-            seconds: 1500,
-            rest: false,
-            sessions: 0,
-        }
-    }
-}
-impl Timer {
-    pub(super) fn caption(&self) -> &'static str {
-        if self.rest {
-            "Перерыв  ·  5 мин"
-        } else {
-            "Pomodoro  ·  25 мин"
-        }
-    }
-    pub(super) fn tick(&mut self, now: Instant, messages: &mut Vec<String>) -> bool {
-        let Some(end) = self.until else { return false };
-        let previous = self.seconds;
-        if now >= end {
-            self.until = None;
-            if self.rest {
-                messages.push("Перерыв окончен · можно начать новый цикл".into())
-            } else {
-                self.sessions += 1;
-                messages.push("Фокус завершён · время отдохнуть".into())
-            }
-            self.rest = !self.rest;
-            self.seconds = if self.rest { 300 } else { 1500 };
-            return true;
-        }
-        self.seconds = (end - now).as_secs_f64().ceil() as u64;
-        previous != self.seconds
-    }
-    fn toggle(&mut self, now: Instant) {
-        self.until = if self.until.is_some() {
-            None
-        } else {
-            Some(now + Duration::from_secs(self.seconds))
-        };
-    }
 }
 fn open(path: &str) -> bool {
     let s = crate::layer::wide(path);
@@ -159,14 +104,6 @@ impl Extras {
     fn steam_rows(&self) -> Vec<&sources::Game> {
         self.state.games(&self.sample)
     }
-    pub(crate) fn track(&mut self, t: &Track) {
-        if self.enabled[10] {
-            self.dirty[10] |= self.state.remember(t);
-        } else if !self.state.tracks.is_empty() {
-            self.state.tracks.clear();
-            self.state.page = 0;
-        }
-    }
     pub(crate) fn click(&mut self, h: HWND, p: POINT) -> bool {
         let Some((i, start, x, y)) = self.press.take() else {
             return false;
@@ -184,9 +121,9 @@ impl Extras {
                 self.state.servers[((y - 53) / 44) as usize].request();
                 self.dirty[4] = true;
             }
-            1 | 2 | 4 | 7 | 14 => {
+            1 | 2 | 4 | 7 => {
                 let max = match i {
-                    4 | 14 => 3,
+                    4 => 3,
                     2 => self.sample.batteries.len().div_ceil(3).clamp(1, 63) as u8 + 1,
                     _ => 2,
                 };
@@ -211,27 +148,10 @@ impl Extras {
                     target = Some(format!("steam://rungameid/{}", game.id));
                 }
             }
-            8 if (74..110).contains(&y) => {
-                let timer = &mut self.state.timer;
-                let now = Instant::now();
-                if (173..277).contains(&x) {
-                    if !timer.tick(now, &mut self.messages) || timer.until.is_some() {
-                        timer.toggle(now)
-                    }
-                } else if (284..387).contains(&x) {
-                    timer.until = None;
-                    timer.seconds = if timer.rest { 300 } else { 1500 };
-                }
-                self.dirty[i] = true;
-            }
             9 => {
                 if let Some(n) = shortcut(x, y) {
                     target = Some(SHORTCUTS[n].1.into())
                 }
-            }
-            10 if !self.state.tracks.is_empty() => {
-                self.state.page = (self.state.page + 1) % self.state.tracks.len().div_ceil(3);
-                self.dirty[i] = true;
             }
             11 => target = Some("shell:RecycleBinFolder".into()),
             12 => {
@@ -256,30 +176,6 @@ impl State {
         }
         rows.truncate(3);
         rows
-    }
-    pub(super) fn remember(&mut self, t: &Track) -> bool {
-        if !t.playing
-            || t.title.trim().is_empty()
-            || self.tracks.front().is_some_and(|(a, b)| {
-                a.chars().eq(t.title.chars().take(256)) && b.chars().eq(t.artist.chars().take(128))
-            })
-        {
-            return false;
-        }
-        self.tracks.push_front((
-            t.title.chars().take(256).collect(),
-            t.artist.chars().take(128).collect(),
-        ));
-        self.tracks.truncate(30);
-        self.page = 0;
-        true
-    }
-    pub(super) fn title(&self) -> String {
-        format!(
-            "История   {} / {}   ›",
-            self.page + 1,
-            self.tracks.len().div_ceil(3).max(1)
-        )
     }
     pub(super) fn draw(&self, b: &mut Pixmap, fonts: &Fonts, index: usize, sample: &Sample) {
         let s = b.width() as f32 / 412.;
@@ -339,46 +235,6 @@ impl State {
                     label(b, name, x, 108., 19., col);
                 }
             }
-            8 => {
-                let timer = &self.timer;
-                let v = timer.seconds;
-                label(
-                    b,
-                    &format!("{:02}:{:02}", v / 60, v % 60),
-                    98.,
-                    83.,
-                    34.,
-                    WHITE,
-                );
-                label(
-                    b,
-                    &format!("Завершено  ·  {}", timer.sessions),
-                    98.,
-                    117.,
-                    13.,
-                    PALE,
-                );
-                button(
-                    b,
-                    if timer.until.is_some() {
-                        "Пауза"
-                    } else {
-                        "Старт"
-                    },
-                    173.,
-                    74.,
-                    104.,
-                    PINK,
-                );
-                button(b, "Сброс", 284., 74., 103., ICE);
-                let width = 214. * v as f32 / if timer.rest { 300. } else { 1500. };
-                fill(
-                    b,
-                    &round(173., 120., width.max(2.), 4., 2.),
-                    &gradient(173., 0., 214., 0., &[ICE, PINK]),
-                    t,
-                );
-            }
             9 => {
                 for (i, (name, _)) in SHORTCUTS.iter().enumerate() {
                     button(
@@ -389,26 +245,6 @@ impl State {
                         112.,
                         [ICE, LILAC, PINK][i % 3],
                     );
-                }
-            }
-            10 => {
-                if self.tracks.is_empty() {
-                    label(b, "Включите музыку в плеере", 206., 93., 16., PALE)
-                }
-                for (i, (name, artist)) in
-                    self.tracks.iter().skip(3 * self.page).take(3).enumerate()
-                {
-                    let y = 69. + 28. * i as f32;
-                    label(
-                        b,
-                        &format!("{:02}", self.page * 3 + i + 1),
-                        42.,
-                        y,
-                        13.,
-                        PINK,
-                    );
-                    label(b, &shorten(fonts, name, s, 168.), 153., y, 15., WHITE);
-                    label(b, &shorten(fonts, artist, s, 113.), 321., y, 14., LILAC);
                 }
             }
             _ => {
@@ -441,21 +277,6 @@ impl State {
     }
 }
 #[test]
-fn timer_pause_and_finish_once() {
-    let now = Instant::now();
-    let mut t = Timer::default();
-    let mut m = Vec::new();
-    t.toggle(now);
-    let at = now + Duration::from_secs(10);
-    t.tick(at, &mut m);
-    t.toggle(at);
-    assert_eq!(t.seconds, 1490);
-    t.toggle(at);
-    assert!(t.tick(at + Duration::from_secs(1490), &mut m));
-    assert!(!t.tick(at + Duration::from_secs(1510), &mut m));
-    assert_eq!((t.rest, t.seconds, m.len()), (true, 300, 1));
-}
-#[test]
 fn route_history_and_hotspots() {
     let mut p = Probe::default();
     p.record(Some((1, Some(12))));
@@ -466,19 +287,4 @@ fn route_history_and_hotspots() {
     assert_eq!(shortcut(119, 65), Some(0));
     assert_eq!(shortcut(375, 122), Some(5));
     assert_eq!(shortcut(145, 60), None);
-}
-#[test]
-fn memory_history_deduplicates_and_bounds() {
-    let mut state = State::default();
-    let mut t = Track {
-        playing: true,
-        ..Default::default()
-    };
-    for n in 0..50 {
-        t.title = format!("Track {n}");
-        assert!(state.remember(&t));
-        assert!(!state.remember(&t));
-    }
-    assert_eq!(state.tracks.len(), 30);
-    assert_eq!(state.tracks[0].0, "Track 49");
 }

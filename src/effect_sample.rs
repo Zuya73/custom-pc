@@ -947,8 +947,7 @@ impl Canvas<'_> {
     fn composition(&mut self, cfg: &Settings) {
         self.status("Композиция", "Только оформление", true);
         self.tile([19., 45., 186., 86.], 9., INSET);
-        let visible =
-            cfg.hidden.iter().filter(|h| !**h).count() + cfg.extra.iter().filter(|h| **h).count();
+        let visible = super::layout_editor::visible_count(cfg);
         for i in 0..visible {
             let x = 162. - (i / 4) as f32 * 34.;
             let y = 53. + (i % 4) as f32 * 15.;
@@ -1146,7 +1145,10 @@ mod tests {
                     s.spectrum_auto = true;
                     s.eq_gain = [60, 140, 165];
                 }
-                15 => s.extra = [true; 15],
+                15 => {
+                    s.extra = [true; 15];
+                    s.retire_cards();
+                }
                 16 => {
                     s.island = true;
                     s.player_hover = true;

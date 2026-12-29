@@ -483,6 +483,33 @@ impl Slider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn card_order_and_saved_favorites_keep_their_ids() {
+        let area = Rect::new(0, 0, 1920, 1080);
+        let mut s = Settings::new(area);
+        s.favorites = vec![
+            "Extra(8)".into(),
+            "Extra(9)".into(),
+            "Extra(10)".into(),
+            "Extra(11)".into(),
+            "Extra(14)".into(),
+        ];
+        let mut v = View::new(&s);
+        v.search.start(true);
+        let favorites: Vec<_> = v
+            .search
+            .results(&s, &v.session)
+            .into_iter()
+            .map(|r| r.action)
+            .collect();
+        assert_eq!(favorites, [Action::Extra(9), Action::Extra(11)]);
+        for id in CARD_IDS {
+            assert_eq!(v.session.card, id);
+            assert!(!layout_editor::LABELS[id].is_empty());
+            v.session.change(&mut s, Action::PickCard, 1, area);
+        }
+        assert_eq!(v.session.card, 0);
+    }
 
     #[test]
     fn nested_search_favorite_and_undo() {

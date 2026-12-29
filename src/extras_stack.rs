@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::CARD_IDS;
 use crate::draw::{alpha, circle};
 
 #[derive(Default)]
@@ -52,7 +53,9 @@ fn enabled(cfg: &Settings, i: usize) -> bool {
     }
 }
 fn members(cfg: &Settings, g: usize) -> impl Iterator<Item = usize> + '_ {
-    (0..19).filter(move |&i| group(cfg, i) == Some(g) && enabled(cfg, i))
+    CARD_IDS
+        .into_iter()
+        .filter(move |&i| group(cfg, i) == Some(g) && enabled(cfg, i))
 }
 fn position(cfg: &Settings, i: usize) -> Option<Rect> {
     if i < 4 {
@@ -75,7 +78,7 @@ impl Stacks {
             .or_else(|| members(cfg, g).next())
     }
     fn sync(&mut self, cfg: &mut Settings, area: Rect) {
-        for i in 0..19 {
+        for i in CARD_IDS {
             if self.assigned[i] != cfg.stacks[i] {
                 if cfg.stacks[i] == 0 {
                     let original = self.original[i].take();
@@ -83,7 +86,9 @@ impl Stacks {
                     // A loaded stack can have identical saved rectangles. If the
                     // editor already chose a separate slot, keep that choice.
                     let occupied = |r: Rect| {
-                        (0..19).any(|j| i != j && enabled(cfg, j) && position(cfg, j) == Some(r))
+                        CARD_IDS
+                            .into_iter()
+                            .any(|j| i != j && enabled(cfg, j) && position(cfg, j) == Some(r))
                     };
                     if current.is_some_and(occupied) {
                         let restore = original.filter(|r| {
@@ -138,7 +143,7 @@ impl Stacks {
     }
 }
 fn move_group(cfg: &mut Settings, g: usize, r: Rect) {
-    for j in 0..19 {
+    for j in CARD_IDS {
         if group(cfg, j) == Some(g) && enabled(cfg, j) {
             set(cfg, j, r)
         }
@@ -287,7 +292,7 @@ impl Extras {
         }
     }
     pub(crate) fn place_group(&mut self, cfg: &Settings, i: usize, widgets: &mut [Layer; 4]) {
-        for j in 0..19 {
+        for j in CARD_IDS {
             if (j == i || cfg.column[i] && cfg.column[j]) && !self.hidden(cfg, j) {
                 if j < 4 {
                     widgets[j].place(cfg.panels[j], HWND_TOP)

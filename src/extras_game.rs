@@ -4,70 +4,12 @@ use windows_sys::Win32::{
     System::Threading::*,
     UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, HWND_TOPMOST},
 };
-#[derive(Clone, Default)]
-pub(super) struct Summary {
-    pub(super) name: String,
-    pub(super) seconds: u64,
-    pub(super) frames: u64,
-    pub(super) samples: u64,
-    pub(super) peak: [Option<i32>; 3],
-    pub(super) hour: history::Hour,
-}
-impl Summary {
-    fn record(&mut self, s: &Snapshot) {
-        self.hour.record(Instant::now(), s);
-        if let Some(v) = s.fps.filter(|v| *v > 0) {
-            self.frames += u64::from(v);
-            self.samples += 1;
-        }
-        for (old, v) in self.peak.iter_mut().zip([s.cpu_c, s.gpu_c, s.ram_c]) {
-            *old = (*old).max(v);
-        }
-    }
-    fn average(&self) -> Option<u64> {
-        (self.frames + self.samples / 2).checked_div(self.samples)
-    }
-    pub(super) fn title(&self, fonts: &Fonts, s: f32) -> String {
-        if self.name.is_empty() {
-            "Последняя игра".into()
-        } else {
-            shorten(fonts, &self.name, s, 159.)
-        }
-    }
-    pub(super) fn draw(&self, b: &mut Pixmap, fonts: &Fonts) {
-        let s = b.width() as f32 / 412.;
-        let label = |b: &mut Pixmap, txt: &str, x: f32, y: f32, size: f32, c| {
-            text(b, &fonts.semibold, txt, (x * s, y * s), size * s, 0., c)
-        };
-        if self.name.is_empty() {
-            label(b, "Итоги появятся после игры", 206., 80., 17., WHITE);
-            label(b, "Привязка игры в профиле Gaming", 206., 112., 14., PALE);
-            return;
-        }
-        let fps = self.average().map_or_else(|| "—".into(), |v| v.to_string());
-        label(b, &duration(self.seconds), 113., 75., 23., ICE);
-        label(b, &format!("Средний FPS  {fps}"), 290., 75., 17., WHITE);
-        label(b, "Пиковая температура", 206., 101., 13., PALE);
-        for (i, val) in self.peak.iter().enumerate() {
-            let v = val.map_or_else(|| "—".into(), |n| format!("{n}°"));
-            label(
-                b,
-                &format!("{}  {v}", ["CPU", "GPU", "RAM"][i]),
-                85. + 121. * i as f32,
-                126.,
-                15.,
-                [ICE, LILAC, PINK][i],
-            );
-        }
-    }
-}
 fn duration(t: u64) -> String {
     format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
 }
 struct Session {
     pid: u32,
     start: Instant,
-    stats: Summary,
 }
 #[derive(Default)]
 pub(super) struct Gaming {
@@ -75,7 +17,6 @@ pub(super) struct Gaming {
     hud: Option<Layer>,
     session: Option<Session>,
     due: Option<Instant>,
-    pub(super) sampled: bool,
     last_window: usize,
 }
 fn process(pid: u32) -> Option<String> {
@@ -165,7 +106,7 @@ impl Extras {
         if fullscreen && self.state.mixer.sync(false) {
             self.dirty[7] = true;
         }
-        if !cfg.game_hud && !cfg.extra[14] && cfg.game_profiles.is_empty() {
+        if !cfg.game_hud && cfg.game_profiles.is_empty() {
             self.gaming.active = None;
             if self.gaming.session.is_some() || self.gaming.hud.is_some() {
                 self.gaming = Gaming::default()
@@ -188,65 +129,22 @@ impl Extras {
         g.active = cfg.game_for(&current);
         let hud = g.active.map_or(cfg.game_hud, |v| v.hud);
         let identified = g.active.is_some()
-            || ((cfg.game_hud || cfg.extra[14])
-                && recognized(&current, &cfg.scene_apps[0], fullscreen, s.fps));
+            || (cfg.game_hud && recognized(&current, &cfg.scene_apps[0], fullscreen, s.fps));
         if g.session
             .as_ref()
             .is_some_and(|old| old.pid != pid && (identified || process(old.pid).is_none()))
         {
-            let mut session = g.session.take().unwrap();
-            session.stats.seconds = (now - session.start).as_secs();
-            let fps = session
-                .stats
-                .average()
-                .map_or_else(String::new, |v| format!(" · {v} FPS"));
-            let peaks = session.stats.peak[..2]
-                .iter()
-                .enumerate()
-                .filter_map(|(i, temp)| temp.map(|v| format!(" · {} {v}°", ["CPU", "GPU"][i])))
-                .collect::<String>();
-            self.messages.push(format!(
-                "Итоги · {}{fps}{peaks}",
-                duration(session.stats.seconds)
-            ));
-            self.state.session = session.stats;
-            self.dirty[14] = true;
+            g.session = None;
         }
         if g.session.is_none() && identified {
-            let name = std::path::Path::new(&current)
-                .file_stem()
-                .and_then(|v| v.to_str())
-                .unwrap_or("Игра")
-                .to_owned();
-            g.session = Some(Session {
-                pid,
-                start: now,
-                stats: Summary {
-                    name,
-                    ..Default::default()
-                },
-            });
-            // The currently displayed metrics may predate this game. Start
-            // aggregating when the next AIDA snapshot arrives.
-            g.sampled = false;
+            g.session = Some(Session { pid, start: now });
         }
-        let Some(session) = g.session.as_mut().filter(|v| v.pid == pid) else {
-            // Samples collected in other foreground applications do not belong to this session.
-            g.sampled = false;
+        let Some(session) = g.session.as_ref().filter(|v| v.pid == pid) else {
             if let Some(w) = g.hud.as_mut() {
                 w.hide()
             }
             return;
         };
-        if g.sampled {
-            session.stats.record(s);
-            session.stats.seconds = (now - session.start).as_secs();
-            if cfg.extra[14] {
-                self.state.session = session.stats.clone();
-                self.periodic[14] = true;
-            }
-            g.sampled = false
-        }
         if !hud {
             g.hud = None;
             return;
@@ -293,7 +191,7 @@ fn game_overrides_do_not_change_global_flags() {
     assert_eq!(extras.game_hud(&cfg), cfg.game_hud);
 }
 #[test]
-fn game_detection_and_sparse_fps() {
+fn game_detection_for_hud() {
     assert!(recognized(
         "C:/Steam/steamapps/common/Test/x.exe",
         "",
@@ -303,17 +201,6 @@ fn game_detection_and_sparse_fps() {
     assert!(recognized("C:/Games/X.exe", r"c:\games\x.exe", false, None));
     assert!(!recognized("chrome.exe", "", true, Some(60)));
     assert!(!recognized("explorer.exe", "", false, None));
-    let mut g = Summary::default();
-    assert_eq!(g.average(), None);
-    for fps in [Some(80), None, Some(110)] {
-        g.record(&Snapshot {
-            fps,
-            cpu_c: fps.map(|v| v as i32 / 2),
-            ..Default::default()
-        })
-    }
-    assert_eq!(g.average(), Some(95));
-    assert_eq!(g.peak, [Some(55), None, None]);
 }
 
 #[test]

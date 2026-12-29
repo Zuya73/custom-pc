@@ -1,5 +1,5 @@
 //! Geometry shared by the desktop and the settings layout editor.
-use super::{Rect, Settings};
+use super::{Rect, Settings, CARD_IDS};
 impl Settings {
     fn present_card(&self, i: usize) -> bool {
         if i < 4 {
@@ -24,9 +24,11 @@ impl Settings {
     }
     pub fn card_scale(&self, i: usize) -> i32 {
         let first = if self.column[i] {
-            (0..19).find(|&j| self.column[j] && self.present_card(j))
+            CARD_IDS
+                .into_iter()
+                .find(|&j| self.column[j] && self.present_card(j))
         } else if self.stacks[i] != 0 {
-            (0..19).find(|&j| {
+            CARD_IDS.into_iter().find(|&j| {
                 !self.column[j] && self.stacks[j] == self.stacks[i] && self.present_card(j)
             })
         } else {
@@ -45,9 +47,9 @@ impl Settings {
     }
     // A tall column wraps beside itself and remains one draggable group.
     fn arrange_column(&mut self, anchor: usize, target: Rect, area: Rect) {
-        let mut ids = [0usize; 19];
+        let mut ids = [0usize; CARD_IDS.len()];
         let mut len = 0;
-        for i in 0..19 {
+        for i in CARD_IDS {
             if self.column[i] && self.present_card(i) {
                 ids[len] = i;
                 len += 1
@@ -76,7 +78,7 @@ impl Settings {
         }
     }
     pub fn move_card(&mut self, i: usize, target: Rect, area: Rect) {
-        if i >= 19 {
+        if !CARD_IDS.contains(&i) {
             return;
         }
         let (w, h) = self.card_size(i);
@@ -85,7 +87,7 @@ impl Settings {
         if self.column[i] {
             self.arrange_column(i, r, area)
         } else if self.stacks[i] != 0 {
-            for j in 0..19 {
+            for j in CARD_IDS {
                 if !self.column[j] && self.stacks[j] == self.stacks[i] && self.present_card(j) {
                     self.put_card(j, r)
                 }
@@ -106,7 +108,7 @@ impl Settings {
         }
         let before: [Option<Rect>; 19] = std::array::from_fn(|i| self.card_rect(i));
         let mut anchor = (0..4).find(|&i| self.column[i] && self.locked[i] && self.present_card(i));
-        for i in 0..19 {
+        for i in CARD_IDS {
             let (w, h) = self.card_size(i);
             let existing = self.card_rect(i);
             if self.column[i] && self.present_card(i) && anchor.is_none() {
@@ -168,7 +170,7 @@ impl Settings {
         }
     }
     pub fn can_drag(&self, i: usize, separate: bool) -> bool {
-        i < 19
+        CARD_IDS.contains(&i)
             && !(0..4).any(|j| {
                 self.locked[j]
                     && (j == i
@@ -199,7 +201,8 @@ impl Settings {
         };
         let gap = i32::from(self.slot_gap);
         let already = self.column.iter().any(|v| *v);
-        let Some((j, anchor)) = (0..19)
+        let Some((j, anchor)) = CARD_IDS
+            .into_iter()
             .filter(|&j| {
                 j != i
                     && self.present_card(j)
@@ -235,7 +238,7 @@ impl Settings {
         };
         let mut top = false;
         let mut bottom = false;
-        for j in 0..19 {
+        for j in CARD_IDS {
             if j == i || !self.column[j] || !self.present_card(j) {
                 continue;
             }

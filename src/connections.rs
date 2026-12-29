@@ -115,18 +115,38 @@ pub(crate) fn batteries() -> Vec<String> {
     }
     devices
 }
-pub fn snapshot() -> Vec<String> {
-    let latency = match gateway() {
-        None => "нет ответа".to_string(),
-        Some(0) => "<1 мс".to_string(),
-        Some(v) => format!("{v} мс"),
-    };
-    let mut rows = vec![format!("Шлюз  ·  {latency}")];
-    let batteries = batteries();
-    if batteries.is_empty() {
-        rows.push("Bluetooth  ·  нет данных о заряде".into())
-    } else {
-        rows.extend(batteries.into_iter().take(3))
+/// Link rate is the negotiated Ethernet speed, independent of internet access.
+pub(crate) fn ethernet() -> Option<u64> {
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    unsafe {
+        let mut table = null_mut();
+        if GetIfTable2(&mut table) != 0 || table.is_null() {
+            return None;
+        }
+        let mut speed = None;
+        let size = (*table).NumEntries as usize;
+        if (1..=65536).contains(&size) {
+            let rows = std::slice::from_raw_parts(
+                std::ptr::addr_of!((*table).Table).cast::<MIB_IF_ROW2>(),
+                size,
+            );
+            for row in rows {
+                if row.Type != IF_TYPE_ETHERNET_CSMACD
+                    || row.InterfaceAndOperStatusFlags._bitfield & 1 == 0
+                {
+                    continue;
+                }
+                let mb = if row.OperStatus != IfOperStatusUp {
+                    0
+                } else if row.ReceiveLinkSpeed == u64::MAX {
+                    1
+                } else {
+                    (row.ReceiveLinkSpeed / 1_000_000).max(1)
+                };
+                speed = Some(speed.unwrap_or(0u64).max(mb));
+            }
+        }
+        FreeMibTable(table.cast());
+        speed
     }
-    rows
 }

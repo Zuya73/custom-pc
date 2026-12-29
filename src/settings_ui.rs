@@ -36,6 +36,7 @@ mod studio;
 mod theme_file;
 #[path = "settings_tools.rs"]
 mod tools;
+use crate::config::CARD_IDS;
 #[cfg(test)]
 use tools::TOTAL;
 use tools::{ORDER, PER_PAGE};
@@ -111,7 +112,7 @@ const HINTS: [&str; 20] = [
     "Включите дополнительные карточки рабочего стола",
     "Поведение Neon в играх и при переключении окон",
     "Автосцена действует, пока окно приложения активно",
-    "Сервисы, таймер и быстрый доступ",
+    "Steam, Discord, быстрые действия и корзина",
     "Системные события и управление ярлыками",
     "Тяните карточку или выберите её и нажмите на пустое место",
     "Индивидуальные параметры для каждой карточки",
@@ -293,7 +294,7 @@ fn rows_for(tab: usize, s: &Settings, slot: usize, card: usize) -> Vec<Row> {
                         Step(format!("{} px", s.dock_margin)),
                     ),
                     (
-                        "Погода при перекрытии виджета",
+                        "Погода на панели без виджета",
                         Weather,
                         Toggle(s.show_weather),
                     ),
@@ -378,9 +379,7 @@ fn rows_for(tab: usize, s: &Settings, slot: usize, card: usize) -> Vec<Row> {
         13 => list.extend([
             ("Steam", Extra(6), Toggle(s.extra[6])),
             ("Discord", Extra(7), Toggle(s.extra[7])),
-            ("Pomodoro", Extra(8), Toggle(s.extra[8])),
             ("Быстрые действия", Extra(9), Toggle(s.extra[9])),
-            ("История музыки", Extra(10), Toggle(s.extra[10])),
             ("Корзина", Extra(11), Toggle(s.extra[11])),
         ]),
         14 => list.extend([
@@ -476,7 +475,6 @@ fn rows_for(tab: usize, s: &Settings, slot: usize, card: usize) -> Vec<Row> {
         19 => list.extend([
             ("Процессы", Extra(12), Toggle(s.extra[12])),
             ("Охлаждение и питание", Extra(13), Toggle(s.extra[13])),
-            ("Игровой отчёт", Extra(14), Toggle(s.extra[14])),
             ("Игровой режим", GameMode, Toggle(s.game_mode)),
             ("Игровой HUD", GameHud, Toggle(s.game_hud)),
             (
@@ -648,7 +646,7 @@ impl Session {
             DateFormat => s.short_date = !s.short_date,
             DayNames => s.relative_days = !s.relative_days,
             Cover => s.hide_cover = !s.hide_cover,
-            PickCard => self.card = (self.card as i32 + dir).rem_euclid(19) as usize,
+            PickCard => self.card = cycle(&CARD_IDS, self.card, dir),
             Weight => {
                 s.widget_font[self.card] =
                     (s.widget_font[self.card] as i32 + dir).rem_euclid(3) as u8
@@ -718,7 +716,11 @@ impl Session {
             Snap => s.snap = !s.snap,
             Grid => s.grid = !s.grid,
             StepSize => s.grid_step = (s.grid_step + dir * 2).clamp(4, 48),
-            Extra(i) => s.extra[i] = !s.extra[i],
+            Extra(i) => {
+                if CARD_IDS.contains(&(i + 4)) {
+                    s.extra[i] = !s.extra[i];
+                }
+            }
             Notes => crate::extras::edit_notes(),
             VolumeOsd => s.volume_osd = !s.volume_osd,
             GameMode => s.game_mode = !s.game_mode,
@@ -2302,7 +2304,7 @@ mod tests {
         let mut s = Settings::new(a);
         let mut v = Session::new(&s);
         assert!(!v.change(&mut s, Action::PickCard, -1, a));
-        assert_eq!(v.card, 18);
+        assert_eq!(v.card, 17);
         for (action, dir) in [
             (Action::Weight, 1),
             (Action::Group, -1),
@@ -2313,10 +2315,10 @@ mod tests {
         }
         assert_eq!(
             (
-                s.widget_font[18],
-                s.stacks[18],
-                s.widget_alpha[18],
-                s.widget_glow[18]
+                s.widget_font[17],
+                s.stacks[17],
+                s.widget_alpha[17],
+                s.widget_glow[17]
             ),
             (1, 4, 95, 5)
         );
@@ -2332,10 +2334,10 @@ mod tests {
         assert!(v.change(&mut s, Action::ResetCard, 1, a));
         assert_eq!(
             (
-                s.widget_font[18],
-                s.stacks[18],
-                s.widget_alpha[18],
-                s.widget_glow[18]
+                s.widget_font[17],
+                s.stacks[17],
+                s.widget_alpha[17],
+                s.widget_glow[17]
             ),
             (0, 4, 100, 0)
         );

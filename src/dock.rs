@@ -1262,6 +1262,9 @@ impl Dock {
                 self.language = lang;
                 self.dirty = true;
             }
+        }
+        // Invalidate both the backdrop and the hit target on the same frame.
+        if due || reset || forecast.is_some() != self.weather.is_some() {
             let weather = forecast.map(|f| (f.temp, f.condition.clone(), f.from_cache));
             let minute = draw::local();
             if weather != self.weather || minute != self.minute {

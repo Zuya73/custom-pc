@@ -1,5 +1,7 @@
 #[path = "dock_mixer.rs"]
 pub mod mixer;
+#[path = "dock_quick.rs"]
+mod quick;
 #[path = "dock_system.rs"]
 mod system;
 use super::*;
@@ -77,8 +79,7 @@ pub struct Flyout {
     layer: Layer,
     kind: usize,
     notices: Vec<(String, String)>,
-    connections: Vec<String>,
-    pending: Option<Receiver<Vec<String>>>,
+    quick: quick::Quick,
     speed: Option<(f64, f64)>,
     alpha: u8,
     volume: Level,
@@ -107,8 +108,7 @@ impl Flyout {
             layer,
             kind: 0,
             notices: Vec::new(),
-            connections: Vec::new(),
-            pending: None,
+            quick: Default::default(),
             speed: None,
             alpha: 0,
             volume: None,
@@ -150,6 +150,7 @@ impl Flyout {
         self.up();
         self.mixer = None;
         self.panel = None;
+        self.quick.close();
         self.layer.hide();
         self.kind = 0;
     }
@@ -158,7 +159,7 @@ impl Flyout {
             6..=9 => self.panel.as_ref().map_or(187, system::Panel::height),
             5 => self.mixer.as_ref().map_or(182, mixer::Mixer::height),
             3 | 4 => 380,
-            1 => 310 + self.connections.len() as i32 * 24,
+            1 => self.quick.height(),
             _ => 160,
         };
         Rect::new(bar.right() - WIDTH - 8, bar.y - height - 8, WIDTH, height)
@@ -190,13 +191,12 @@ impl Flyout {
         self.up();
         self.mixer = (k == 5).then(mixer::Mixer::new);
         self.panel = (6..=9).contains(&k).then(|| system::Panel::new(k));
+        if self.kind == 1 {
+            self.quick.close()
+        }
         self.kind = k;
-        if k == 1 && self.pending.is_none() {
-            let (tx, rx) = channel();
-            self.pending = Some(rx);
-            std::thread::spawn(move || {
-                let _ = tx.send(crate::connections::snapshot());
-            });
+        if k == 1 {
+            self.quick.open()
         }
         self.opened = Instant::now();
         self.last_poll = self.opened;
@@ -228,6 +228,10 @@ impl Flyout {
         }
     }
     pub fn wheel(&mut self, up: bool) {
+        if self.kind == 1 {
+            self.dirty |= self.quick.scroll(up);
+            return;
+        }
         if let Some(panel) = self.panel.as_mut() {
             panel.scroll(up);
             self.dirty = true;
@@ -313,11 +317,28 @@ impl Flyout {
         if self.dragging {
             return;
         }
-        if let Some(panel) = self.panel.as_mut() {
-            let action = panel.click(x, y);
+        if self.kind == 1 || self.panel.is_some() {
+            let action = if self.kind == 1 {
+                self.quick.click(x, y)
+            } else {
+                self.panel.as_mut().unwrap().click(x, y)
+            };
             self.dirty = true;
             match action {
                 system::Task::None => (),
+                system::Task::AudioLink(id, connected) => {
+                    if let Some(panel) = self.panel.as_mut() {
+                        panel.change_link(id, connected)
+                    }
+                }
+                system::Task::Pair => {
+                    self.hide();
+                    quick::pair();
+                }
+                system::Task::Center => {
+                    self.hide();
+                    crate::ui::open_center()
+                }
                 system::Task::Back(k) => self.toggle(k),
                 system::Task::Output(id, title) => {
                     self.toggle(2);
@@ -387,58 +408,33 @@ impl Flyout {
             }
             return;
         }
-        if self.kind == 1 && (18..=337).contains(&x) && (196..=234).contains(&y) {
-            self.hide();
-            open("ms-availablenetworks:");
-            return;
-        }
+
         let column = match x {
             18..=119 => 0,
             127..=228 => 1,
             236..=337 => 2,
             _ => return,
         };
-        match (self.kind, y, column) {
-            (2, 104..=142, 0) => {
-                let _ = self.send.send(Action::Toggle);
-                return;
-            }
-            (2, 104..=142, 1) => {
-                if self.selected.is_some() {
+        if self.kind == 2 && (104..=142).contains(&y) {
+            match column {
+                0 => {
+                    let _ = self.send.send(Action::Toggle);
+                }
+                1 if self.selected.is_some() => {
                     self.hide();
                     open("ms-settings:sound");
-                } else {
-                    self.toggle(5);
                 }
-                return;
+                1 => self.toggle(5),
+                _ => self.toggle(system::OUTPUT),
             }
-            (2, 104..=142, 2) => {
-                self.toggle(system::OUTPUT);
-                return;
-            }
-            (1, 58..=96, 0) => open("ms-settings:network-wifi"),
-
-            (1, 58..=96, 1) => open("ms-settings:network-ethernet"),
-            (1, 58..=96, 2) => {
-                self.toggle(system::BLUETOOTH);
-                return;
-            }
-            (1, 104..=142, 0) => open("ms-settings:network-vpn"),
-            (1, 104..=142, 1) => open("ms-settings:network-status"),
-            (1, 104..=142, 2) => hotkey(&[VK_LWIN, VK_A]),
-            (1, 150..=188, 0) => {
-                self.toggle(5);
-                return;
-            }
-            (1, 150..=188, 1) => open("ms-settings:display"),
-            (1, 150..=188, 2) => crate::ui::open_center(),
-            _ => return,
         }
-        self.hide();
     }
     pub fn animate(&mut self, fonts: &Fonts, bar: Rect) -> bool {
         if !self.visible() {
             return false;
+        }
+        if self.kind == 1 {
+            self.dirty |= self.quick.tick();
         }
         if let Some(panel) = self.panel.as_mut() {
             self.dirty |= panel.tick();
@@ -478,17 +474,7 @@ impl Flyout {
             self.last_poll = Instant::now();
             let _ = self.send.send(Action::Read);
         }
-        if let Some(result) = self.pending.as_ref().map(Receiver::try_recv) {
-            match result {
-                Ok(rows) => {
-                    self.connections = rows;
-                    self.pending = None;
-                    self.dirty = true
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.pending = None,
-                _ => {}
-            }
-        }
+
         while let Ok(value) = self.recv.try_recv() {
             if value != self.volume {
                 self.volume = value;
@@ -506,7 +492,7 @@ impl Flyout {
         self.alpha = alpha;
         self.layer.place(r, HWND_TOPMOST);
         self.dirty = false;
-        t < 1. || self.dragging
+        t < 1. || self.dragging || (self.kind == 1 && self.quick.animating())
     }
     fn paint(&self, f: &Fonts, r: Rect) -> Pixmap {
         let mut b = Pixmap::new(WIDTH as u32, r.h as u32).unwrap();
@@ -732,56 +718,7 @@ impl Flyout {
                 button(&mut b, "Сегодня", 19, 325, 154);
                 button(&mut b, "Календарь Win", 183, 325, 154);
             }
-            _ => {
-                text(
-                    &mut b,
-                    &f.semibold,
-                    "Быстрые настройки",
-                    (178., 30.),
-                    18.,
-                    0.,
-                    WHITE,
-                );
-                let label = self.speed.map_or_else(
-                    || "Скорость сети  ·  нет данных".to_string(),
-                    |(a, b)| format!("↓ {a:.1}    ↑ {b:.1}  КБ/с").replace(".", ","),
-                );
-                text(&mut b, &f.semibold, &label, (178., 264.), 15., 0., ICE);
-                button(&mut b, "Доступные сети Wi-Fi", 18, 196, 319);
-                for (i, s) in self.connections.iter().enumerate() {
-                    text(
-                        &mut b,
-                        &f.semibold,
-                        s,
-                        (178., 292. + 24. * i as f32),
-                        14.,
-                        0.,
-                        PALE,
-                    );
-                }
-                for (i, item) in [
-                    "Wi-Fi",
-                    "Ethernet",
-                    "Bluetooth",
-                    "VPN",
-                    "Сеть",
-                    "Панель Win",
-                    "Микшер",
-                    "Экран",
-                    "Neon",
-                ]
-                .iter()
-                .enumerate()
-                {
-                    button(
-                        &mut b,
-                        item,
-                        18 + i as i32 % 3 * 109,
-                        58 + i as i32 / 3 * 46,
-                        101,
-                    );
-                }
-            }
+            _ => self.quick.paint(&mut b, f, self.hover, self.speed),
         }
         b
     }
@@ -797,12 +734,12 @@ fn flyout_render_test() {
     for kind in 1..=4 {
         popup.toggle(kind);
         if kind == 1 {
-            popup.connections = popup
-                .pending
-                .take()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap();
+            let start = Instant::now();
+            while !popup.quick.ready() {
+                assert!(start.elapsed() < Duration::from_secs(8));
+                popup.quick.tick();
+                std::thread::sleep(Duration::from_millis(12));
+            }
         }
         if kind == 2 {
             let value = popup
