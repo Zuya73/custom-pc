@@ -321,7 +321,20 @@ fn rows(tab: usize, s: &Settings, slot: usize) -> Vec<Row> {
         11 => list.extend([
             ("Громкость Neon", VolumeOsd, Toggle(s.volume_osd)),
             ("Игровой режим", GameMode, Toggle(s.game_mode)),
-            ("Курсор в окнах Neon", Cursors, Toggle(s.neon_cursors)),
+            (
+                "Курсор Neon",
+                Cursors,
+                Step(
+                    if !s.neon_cursors {
+                        "Выкл."
+                    } else if s.system_cursors {
+                        "Windows"
+                    } else {
+                        "Только Neon"
+                    }
+                    .into(),
+                ),
+            ),
             ("Переключатель Alt + Tab", Switcher, Toggle(s.switcher)),
             (
                 "Живая палитра Wallpaper Engine",
@@ -459,7 +472,18 @@ impl Session {
             Notes => crate::extras::edit_notes(),
             VolumeOsd => s.volume_osd = !s.volume_osd,
             GameMode => s.game_mode = !s.game_mode,
-            Cursors => s.neon_cursors = !s.neon_cursors,
+            Cursors => {
+                let mode = if !s.neon_cursors {
+                    0
+                } else if s.system_cursors {
+                    2
+                } else {
+                    1
+                };
+                let next = (mode + dir).rem_euclid(3);
+                s.neon_cursors = next != 0;
+                s.system_cursors = next == 2;
+            }
             Switcher => s.switcher = !s.switcher,
             LiveWallpaper => {
                 s.live_wallpaper = !(s.live_wallpaper && s.accent == 4);
@@ -1411,6 +1435,22 @@ impl Center {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cursor_scope_roundtrip() {
+        let a = Rect::new(0, 0, 1920, 1080);
+        let mut s = Settings::new(a);
+        let mut v = View::new(&s);
+        for (dir, local, system) in [
+            (1, true, false),
+            (1, true, true),
+            (1, false, false),
+            (-1, true, true),
+            (-1, true, false),
+        ] {
+            assert!(v.session.change(&mut s, Action::Cursors, dir, a));
+            assert_eq!((s.neon_cursors, s.system_cursors), (local, system));
+        }
+    }
     #[test]
     fn frame_rate_picker_wraps_high_refresh() {
         let a = Rect::new(0, 0, 2560, 1440);

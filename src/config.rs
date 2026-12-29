@@ -119,6 +119,8 @@ pub struct Settings {
     #[serde(default)]
     pub neon_cursors: bool,
     #[serde(default)]
+    pub system_cursors: bool,
+    #[serde(default)]
     pub switcher: bool,
     #[serde(default = "enabled")]
     pub live_wallpaper: bool,
@@ -201,6 +203,7 @@ impl Settings {
             volume_osd: true,
             game_mode: true,
             neon_cursors: false,
+            system_cursors: false,
             switcher: false,
             live_wallpaper: true,
             extra: [false; 12],

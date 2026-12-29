@@ -19,7 +19,9 @@ pub struct Indicators {
     at: Option<(Instant, Rect)>,
     alpha: u8,
     player: Option<Layer>,
-    controls: Option<(Rect, u8, bool, bool, i32)>,
+    controls: Option<(Rect, u8, bool, bool)>,
+    hover: draw::PlayerHover,
+    clean: Option<Pixmap>,
     last_over: Option<Instant>,
 }
 fn card(w: i32, h: i32) -> Pixmap {
@@ -55,6 +57,8 @@ impl Indicators {
             l.hide();
         }
         self.controls = None;
+        self.hover = Default::default();
+        self.clean = None;
         self.last_over = None;
     }
     pub fn tick(
@@ -103,8 +107,7 @@ impl Indicators {
             self.hide_player();
             return;
         }
-        let hot = key_at(r, p).map_or(-1, |x| (x - 105 + 33) / 67);
-        let state = (r, m.mask, m.playing, m.liked, hot);
+        let state = (r, m.mask, m.playing, m.liked);
         if self.controls == Some(state) {
             return;
         }
@@ -112,17 +115,10 @@ impl Indicators {
             .player
             .get_or_insert_with(|| Layer::new("Neon · Плеер", true));
         let mut b = card(267, 54);
-        if hot >= 0 {
-            draw::circle(
-                &mut b,
-                33. + hot as f32 * 67.,
-                27.,
-                23.,
-                [178, 138, 248, 112],
-                Transform::identity(),
-            );
-        }
+
         draw::player_buttons(&mut b, m, Transform::identity(), true);
+        self.clean = Some(b.clone());
+        self.hover.paint(&mut b, m.mask, true);
         let opening = self.controls.is_none() && c.animations;
         if l.upload(r, &b, if opening { 24 } else { 255 }) {
             l.place(r, HWND_TOPMOST);
@@ -196,7 +192,21 @@ impl Indicators {
         }
     }
     pub fn animate(&mut self) -> bool {
-        let fade = self.player.as_mut().is_some_and(Layer::fade);
+        let mut fade = self.player.as_mut().is_some_and(Layer::fade);
+        if let (Some((r, mask, _, _)), Some(l), Some(base)) =
+            (self.controls, &mut self.player, &self.clean)
+        {
+            let p = layer::cursor();
+            let target = key_at(r, p)
+                .filter(|_| unsafe { WindowFromPoint(p) } == l.hwnd)
+                .and_then(|x| draw::PlayerHover::hit(x, 117, mask));
+            if self.hover.update(Instant::now(), target) {
+                let mut b = base.clone();
+                self.hover.paint(&mut b, mask, true);
+                l.upload(r, &b, l.opacity());
+            }
+            fade |= self.hover.moving();
+        }
         if let (Some((t, r)), Some(l)) = (self.at, &mut self.badge) {
             let x = t.elapsed().as_secs_f32();
             if x >= 1.15 {

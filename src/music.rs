@@ -31,6 +31,13 @@ pub struct Track {
     #[serde(skip)]
     pub line: usize,
 }
+pub(crate) const BUTTON_X: [i32; 6] = [105, 172, 239, 306, 44, 368];
+pub(crate) fn button_at(x: i32, y: i32) -> Option<usize> {
+    if !(94..=141).contains(&y) {
+        return None;
+    }
+    BUTTON_X.iter().position(|v| (x - *v).abs() <= 26)
+}
 pub struct Music {
     link: Option<crate::link::Link>,
     album: Option<crate::link::Cover>,
@@ -165,13 +172,7 @@ impl Music {
             }
             return true;
         }
-        if !(94..=141).contains(&y) {
-            return false;
-        }
-        let Some(i) = [105, 172, 239, 306, 44, 368]
-            .iter()
-            .position(|v| (x - *v).abs() <= 26)
-        else {
+        let Some(i) = button_at(x, y) else {
             return false;
         };
         if self.track.mask & (1 << i) != 0 {

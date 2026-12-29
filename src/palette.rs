@@ -386,8 +386,11 @@ fn all_themes_keep_text_legible() {
     select(&s, None, None);
 }
 
-// Private client-area cursor. USER32 stays in control everywhere else,
-// including menus owned by Windows. Never replace a system cursor.
+#[path = "system_cursor.rs"]
+mod system_cursor;
+pub use system_cursor::CursorSession;
+
+// Cached local cursors are owned by Neon. System roles always use fresh handles.
 struct Pointer {
     handle: windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR,
     key: PointerKey,
@@ -430,11 +433,13 @@ fn pointer_image(size: i32) -> Option<tiny_skia::Pixmap> {
 }
 impl Pointer {
     fn new(key: PointerKey) -> Option<Self> {
-        let size = key.size;
+        let image = pointer_image(key.size)?;
+        Self::from_image(key, &image, 2, 2)
+    }
+    fn from_image(key: PointerKey, image: &tiny_skia::Pixmap, x: i32, y: i32) -> Option<Self> {
         use windows_sys::Win32::{Graphics::Gdi::DeleteObject, UI::WindowsAndMessaging::*};
-        let image = pointer_image(size)?;
         unsafe {
-            let icon = crate::layer::icon(&image);
+            let icon = crate::layer::icon(image);
             if icon.is_null() {
                 return None;
             }
@@ -445,8 +450,8 @@ impl Pointer {
                 return None;
             }
             info.fIcon = 0;
-            info.xHotspot = ((size + 8) / 16) as u32;
-            info.yHotspot = info.xHotspot;
+            info.xHotspot = ((x * key.size + 16) / 32) as u32;
+            info.yHotspot = ((y * key.size + 16) / 32) as u32;
             let handle = CreateIconIndirect(&info);
             DeleteObject(info.hbmMask);
             DeleteObject(info.hbmColor);

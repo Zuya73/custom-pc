@@ -500,6 +500,8 @@ pub(crate) fn animations_enabled() -> bool {
     enabled != 0
 }
 struct App {
+    hover: draw::PlayerHover,
+    system_cursor: Option<crate::palette::CursorSession>,
     updater: crate::updates::Updater,
     center: crate::settings_ui::Center,
     pressed: Option<(usize, POINT)>,
@@ -556,6 +558,8 @@ impl App {
         let stats = Default::default();
         let audio = audio::start(cfg.audio, cfg.media_only);
         let mut app = Self {
+            hover: Default::default(),
+            system_cursor: Default::default(),
             center: crate::settings_ui::Center::new(),
             extras: crate::extras::Extras::new(),
             pressed: None,
@@ -601,6 +605,9 @@ impl App {
     fn render(&mut self, i: usize) {
         if self.cfg.hidden[i] {
             self.widgets[i].hide();
+            if i == 3 {
+                self.hover = Default::default();
+            }
             self.fades[i] = None;
             return;
         }
@@ -641,6 +648,9 @@ impl App {
             let mut frame = image.clone();
             draw::meters(&mut frame, target);
             self.widgets[i].upload(r, &frame, 255);
+        } else if i == 3 {
+            self.hover
+                .upload(image, &mut self.widgets[3], r, self.music.track.mask);
         } else {
             self.widgets[i].upload(r, image, 255);
         }
@@ -648,6 +658,28 @@ impl App {
     fn animate_cards(&mut self) -> bool {
         let now = Instant::now();
         let mut active = false;
+        if !self.cfg.hidden[3] {
+            let r = self.cfg.panels[3];
+            let mask = self.music.track.mask;
+            let p = cursor();
+            let target = if self.drag.is_none()
+                && p.x >= r.x
+                && p.x < r.right()
+                && p.y >= r.y
+                && p.y < r.bottom()
+                && unsafe { WindowFromPoint(p) } == self.widgets[3].hwnd
+            {
+                draw::PlayerHover::hit((p.x - r.x) * 412 / r.w, (p.y - r.y) * 154 / r.h, mask)
+            } else {
+                None
+            };
+            if self.hover.update(now, target) && self.fades[3].is_none() {
+                if let Some(base) = &self.images[3] {
+                    self.hover.upload(base, &mut self.widgets[3], r, mask);
+                }
+            }
+            active = self.hover.moving();
+        }
         for i in 0..4 {
             let Some(f) = self.fades[i].as_mut() else {
                 continue;
@@ -676,6 +708,9 @@ impl App {
                         f.old_usage[j] + (v.unwrap_or_default() as f32 - f.old_usage[j]) * progress;
                 }
                 draw::meters(&mut f.frame, self.usage);
+            }
+            if i == 3 {
+                self.hover.paint(&mut f.frame, self.music.track.mask, false);
             }
             self.widgets[i].upload(self.cfg.panels[i], &f.frame, 255);
             if elapsed >= length {
@@ -868,12 +903,18 @@ impl App {
             self.toast.show(&self.fonts, msg)
         }
     }
+    fn sync_cursor(&mut self) {
+        if let Some(session) = &mut self.system_cursor {
+            session.sync(self.cfg.neon_cursors && self.cfg.system_cursors);
+        }
+    }
     fn apply_settings(&mut self) {
         if !self.cfg.notifications {
             self.toast.hide()
         }
         ANIMATIONS.set(self.cfg.animations);
         crate::palette::select(&self.cfg, self.music.track.accent, self.wall);
+        self.sync_cursor();
         self.panel_keys();
         self.shell.clean(None);
         if self.cfg.panel_mode != PanelMode::Custom {
@@ -1281,6 +1322,7 @@ impl App {
             self.wall = crate::palette::desktop_color().or(self.wall);
         }
         if crate::palette::select(&self.cfg, self.music.track.accent, self.wall) {
+            self.sync_cursor();
             self.repaint();
             self.others.each(|d| d.invalidate());
             self.dock.invalidate();
@@ -1327,6 +1369,10 @@ pub fn run(fonts: draw::Fonts, smoke: bool) -> bool {
             return false;
         }
         let mut app = App::new(fonts);
+        if !smoke {
+            app.system_cursor = Some(Default::default());
+            app.sync_cursor();
+        }
         let started = Instant::now();
         let mut last = None;
         let mut pending_move = None;

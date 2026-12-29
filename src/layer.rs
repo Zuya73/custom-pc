@@ -223,6 +223,9 @@ impl Layer {
             self.shown = false
         }
     }
+    pub(crate) fn opacity(&self) -> u8 {
+        self.alpha
+    }
     pub fn upload(&mut self, r: Rect, p: &Pixmap, alpha: u8) -> bool {
         let size = (p.width(), p.height());
         if size != (r.w as u32, r.h as u32) {

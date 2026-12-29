@@ -761,8 +761,11 @@ impl Fonts {
         b
     }
 }
+mod hover;
+pub(crate) use hover::PlayerHover;
 pub(crate) fn player_buttons(b: &mut Pixmap, m: &crate::music::Track, t: Transform, compact: bool) {
-    for (i, x) in [105., 172., 239., 306., 44., 368.].into_iter().enumerate() {
+    for (i, x) in crate::music::BUTTON_X.into_iter().enumerate() {
+        let x = x as f32;
         if compact && i >= 4 {
             break;
         }
