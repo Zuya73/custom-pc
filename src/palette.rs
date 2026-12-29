@@ -1,6 +1,6 @@
 use crate::{config::Settings, draw::Ink};
 use std::cell::Cell;
-pub const THEMES: [&str; 22] = [
+pub const THEMES: [&str; 23] = [
     "Neon",
     "Лёд",
     "Закат",
@@ -23,6 +23,7 @@ pub const THEMES: [&str; 22] = [
     "Toxic",
     "Obsidian",
     "Synthwave",
+    "По времени",
 ];
 // Each set defines a cool highlight, the main accent and a contrasting hot stop.
 const STOPS: [[u32; 3]; THEMES.len()] = [
@@ -48,6 +49,7 @@ const STOPS: [[u32; 3]; THEMES.len()] = [
     [0xe3ff82, 0xaaff46, 0x40f99f],
     [0xdbe6ff, 0x98a6bb, 0xbba7d8],
     [0x4af9ff, 0xc07dff, 0xff61b6],
+    [0; 3],
 ];
 fn rgb(v: u32) -> [u8; 3] {
     let [_, r, g, b] = v.to_be_bytes();
@@ -72,8 +74,32 @@ thread_local! { static START:Cell<Option<std::time::Instant>>=const{Cell::new(No
 fn fade_step(elapsed: std::time::Duration) -> u8 {
     (elapsed.as_millis() * 30 / 1000).min(STEPS as u128) as u8
 }
+fn daylight(hour: u16) -> u8 {
+    match hour {
+        6..=9 => 6,
+        10..=16 => 1,
+        17..=20 => 2,
+        _ => 20,
+    }
+}
+fn current_accent(index: u8) -> u8 {
+    if index == 22 {
+        let mut now = unsafe { std::mem::zeroed() };
+        unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now) };
+        return daylight(now.wHour);
+    }
+    index
+}
+#[test]
+fn daily_schedule() {
+    assert_eq!(
+        [0, 5, 6, 9, 10, 16, 17, 20, 21, 23].map(daylight),
+        [20, 20, 6, 6, 1, 1, 2, 2, 20, 20]
+    );
+}
 pub fn select(cfg: &Settings, cover: Option<[u8; 3]>, wall: Option<[u8; 3]>) -> bool {
-    let color = match cfg.accent {
+    let index = current_accent(cfg.accent);
+    let color = match index {
         1 => Some([71, 215, 255]),
         2 => Some([255, 126, 77]),
         3 => cover,
@@ -103,7 +129,7 @@ pub fn select(cfg: &Settings, cover: Option<[u8; 3]>, wall: Option<[u8; 3]>) -> 
     let next = Style {
         previous,
         step,
-        index: cfg.accent,
+        index,
         cursor: cfg.neon_cursors,
         live: cfg.live_wallpaper,
         color,

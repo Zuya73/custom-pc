@@ -69,9 +69,49 @@ const fn thresholds() -> [i32; 3] {
 const fn default_grid() -> i32 {
     12
 }
+#[path = "scenes.rs"]
+mod scenes;
+pub use scenes::{auto_scene, SCENES};
+const fn default_width() -> i32 {
+    44
+}
+const fn default_height() -> i32 {
+    48
+}
+const fn default_margin() -> i32 {
+    6
+}
 pub const FRAME_RATES: [u32; 6] = [30, 60, 90, 120, 144, 165];
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Settings {
+    #[serde(default = "enabled")]
+    pub caps_osd: bool,
+    #[serde(default = "enabled")]
+    pub language_osd: bool,
+    #[serde(default)]
+    pub desktop_toggle: bool,
+    #[serde(default)]
+    pub desktop_glow: bool,
+    #[serde(default)]
+    pub desktop_icons: bool,
+    #[serde(default)]
+    pub shortcuts: bool,
+    #[serde(default)]
+    pub clipboard_history: bool,
+    #[serde(default = "default_width")]
+    pub dock_width: i32,
+    #[serde(default = "default_height")]
+    pub dock_height: i32,
+    #[serde(default = "default_margin")]
+    pub dock_margin: i32,
+    #[serde(default)]
+    pub scene: u8,
+    #[serde(default)]
+    pub auto_scenes: bool,
+    #[serde(default)]
+    pub scene_apps: [String; 6],
+    #[serde(skip)]
+    pub(crate) active_scene: Option<Box<scenes::Restore>>,
     #[serde(default = "enabled")]
     pub volume_osd: bool,
     #[serde(default = "enabled")]
@@ -83,9 +123,9 @@ pub struct Settings {
     #[serde(default = "enabled")]
     pub live_wallpaper: bool,
     #[serde(default)]
-    pub extra: [bool; 6],
+    pub extra: [bool; 12],
     #[serde(default)]
-    pub extra_pos: [Option<Rect>; 6],
+    pub extra_pos: [Option<Rect>; 12],
     #[serde(default)]
     pub grid: bool,
     #[serde(default = "default_grid")]
@@ -144,13 +184,27 @@ pub struct Settings {
 impl Settings {
     pub fn new(area: Rect) -> Self {
         let mut s = Settings {
+            caps_osd: true,
+            language_osd: true,
+            desktop_toggle: false,
+            desktop_glow: false,
+            desktop_icons: false,
+            shortcuts: false,
+            clipboard_history: false,
+            dock_width: default_width(),
+            dock_height: default_height(),
+            dock_margin: default_margin(),
+            auto_scenes: false,
+            scene: 0,
+            scene_apps: Default::default(),
+            active_scene: None,
             volume_osd: true,
             game_mode: true,
             neon_cursors: false,
             switcher: false,
             live_wallpaper: true,
-            extra: [false; 6],
-            extra_pos: [None; 6],
+            extra: [false; 12],
+            extra_pos: [None; 12],
             grid: false,
             grid_step: default_grid(),
             snap: false,
@@ -222,9 +276,9 @@ impl Settings {
             if let Some(items) = value
                 .get_mut(field)
                 .and_then(serde_json::Value::as_array_mut)
-                .filter(|v| v.len() == 3)
+                .filter(|v| v.len() < 12)
             {
-                items.resize(6, default);
+                items.resize(12, default);
             }
         }
         let mut s = serde_json::from_value::<Self>(value).ok()?;
@@ -244,6 +298,10 @@ impl Settings {
         Some(s)
     }
     fn normalize(&mut self, area: Rect) {
+        self.scene = self.scene.min(5);
+        self.dock_width = self.dock_width.clamp(38, 58);
+        self.dock_height = self.dock_height.clamp(40, 48);
+        self.dock_margin = self.dock_margin.clamp(0, 28);
         if !FRAME_RATES.contains(&self.fps) {
             self.fps = sixty()
         }
@@ -392,6 +450,11 @@ impl Settings {
         }
     }
     pub fn save(&self) -> std::io::Result<()> {
+        if self.active_scene.is_some() {
+            let mut s = self.clone();
+            s.restore_scene();
+            return s.write_file("settings");
+        }
         self.write_file("settings")
     }
     pub fn save_profile(&self, slot: usize) -> std::io::Result<()> {
@@ -536,9 +599,59 @@ mod desktop_tests {
             value.as_object_mut().unwrap().remove(key);
         }
         let s = Settings::decode(&serde_json::to_vec(&value).unwrap(), a).unwrap();
-        assert_eq!(s.extra, [true, false, true, false, false, false]);
+        assert_eq!(&s.extra[..3], &[true, false, true]);
+        assert!(!s.extra[3..].contains(&true));
         assert_eq!(s.extra_pos[2].unwrap().x, 80);
         assert!(s.game_mode && s.volume_osd && !s.switcher && !s.neon_cursors);
+    }
+    #[test]
+    fn version_one_migration_preserves_extra_and_clamps_geometry() {
+        let area = Rect::new(0, 0, 1920, 1080);
+        let mut old = serde_json::to_value(Settings::new(area)).unwrap();
+        for key in [
+            "caps_osd",
+            "language_osd",
+            "desktop_toggle",
+            "desktop_glow",
+            "desktop_icons",
+            "shortcuts",
+            "clipboard_history",
+            "dock_width",
+            "dock_height",
+            "dock_margin",
+            "scene",
+            "auto_scenes",
+            "scene_apps",
+        ] {
+            old.as_object_mut().unwrap().remove(key);
+        }
+        old["extra"] = serde_json::json!([false, true, false, true, false, true]);
+        old["extra_pos"] =
+            serde_json::json!([null, null, null, null, null, Rect::new(203, 112, 412, 154)]);
+        let cfg = Settings::decode(&serde_json::to_vec(&old).unwrap(), area).unwrap();
+        assert_eq!(cfg.extra_pos[5].unwrap().x, 203);
+        assert!(cfg.extra[5] && !cfg.extra[6..].contains(&true));
+        assert!(cfg.language_osd && cfg.caps_osd);
+        assert!(
+            !cfg.desktop_glow
+                && !cfg.desktop_toggle
+                && !cfg.desktop_icons
+                && !cfg.clipboard_history
+                && !cfg.shortcuts
+                && !cfg.auto_scenes
+        );
+        assert_eq!(
+            (cfg.dock_width, cfg.dock_height, cfg.dock_margin),
+            (44, 48, 6)
+        );
+        old["dock_width"] = 100.into();
+        old["dock_height"] = 1.into();
+        old["dock_margin"] = (-3).into();
+        let cfg = Settings::decode(&serde_json::to_vec(&old).unwrap(), area).unwrap();
+        assert_eq!(
+            (cfg.dock_width, cfg.dock_height, cfg.dock_margin),
+            (58, 40, 0)
+        );
     }
     #[test]
     fn snapping_is_opt_in_and_monitor_relative() {

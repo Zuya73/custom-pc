@@ -309,7 +309,7 @@ impl Overlay {
 impl Osd {
     pub fn new() -> Self {
         Self {
-            layer: Layer::new("Neon · Звук", false),
+            layer: Layer::new("Neon · Звук", true),
             worker: None,
             view: None,
         }
@@ -317,6 +317,13 @@ impl Osd {
     pub fn hide(&mut self) {
         self.layer.hide();
         self.worker = None;
+        self.view = None;
+    }
+    pub fn owns(&self, h: windows_sys::Win32::Foundation::HWND) -> bool {
+        self.view.is_some() && self.layer.hwnd == h
+    }
+    pub fn dismiss(&mut self) {
+        self.layer.hide();
         self.view = None;
     }
     pub fn devices_changed(&mut self) {
@@ -441,7 +448,7 @@ fn paint(f: &Fonts, event: &Event, pulse: f32, position: f32) -> Pixmap {
                 } else {
                     "Громкость"
                 },
-                (77., 25.),
+                (103., 25.),
                 15.,
                 0.,
                 if *mute { PINK } else { WHITE },
@@ -450,11 +457,44 @@ fn paint(f: &Fonts, event: &Event, pulse: f32, position: f32) -> Pixmap {
                 &mut b,
                 &f.semibold,
                 &format!("{level}%"),
-                (285., 25.),
+                (260., 25.),
                 16.,
                 0.,
                 ICE,
             );
+            let mut speaker = PathBuilder::new();
+            speaker.move_to(26., 22.);
+            speaker.line_to(30., 22.);
+            speaker.line_to(36., 17.);
+            speaker.line_to(36., 33.);
+            speaker.line_to(30., 28.);
+            speaker.line_to(26., 28.);
+            speaker.close();
+            fill(&mut b, &speaker.finish().unwrap(), &solid(ICE), t);
+            let mut waves = PathBuilder::new();
+            if *mute {
+                waves.move_to(40., 22.);
+                waves.line_to(46., 28.);
+                waves.move_to(46., 22.);
+                waves.line_to(40., 28.);
+            } else {
+                waves.move_to(39., 21.);
+                waves.quad_to(44., 25., 39., 29.);
+                waves.move_to(42., 18.);
+                waves.quad_to(51., 25., 42., 32.);
+            }
+            line(
+                &mut b,
+                &waves.finish().unwrap(),
+                &solid(if *mute { PINK } else { ICE }),
+                1.6,
+                t,
+            );
+            let mut arrow = PathBuilder::new();
+            arrow.move_to(297., 23.);
+            arrow.line_to(303., 29.);
+            arrow.line_to(309., 23.);
+            line(&mut b, &arrow.finish().unwrap(), &solid(LILAC), 1.7, t);
             let length = 2.84 * position;
             fill(
                 &mut b,

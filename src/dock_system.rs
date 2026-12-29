@@ -26,6 +26,7 @@ pub enum Task {
 struct Item {
     title: String,
     detail: String,
+    volume: Option<(u8, bool)>,
     selected: bool,
     task: Task,
 }
@@ -56,6 +57,7 @@ fn layouts() -> Items {
                 format!("Раскладка {code:08X}")
             };
             rows.push(Item {
+                volume: None,
                 title,
                 detail: if current == layout {
                     "Текущая".into()
@@ -118,18 +120,17 @@ fn outputs() -> windows::core::Result<Vec<Item>> {
             };
             let title = device_name(&device).unwrap_or_else(|| format!("Устройство {}", i + 1));
             let selected = current.as_ref() == Some(&id);
-            let level = device
+            let volume = device
                 .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
                 .ok()
                 .and_then(|v| {
                     let level = (v.GetMasterVolumeLevelScalar().ok()? * 100.).round() as u8;
-                    let suffix = if v.GetMute().ok()?.as_bool() {
-                        " · без звука"
-                    } else {
-                        ""
-                    };
-                    Some(format!("{level}%{suffix}"))
+                    Some((level.min(100), v.GetMute().ok()?.as_bool()))
                 });
+            let level = volume.map(|(level, mute)| {
+                let suffix = if mute { " · без звука" } else { "" };
+                format!("{level}%{suffix}")
+            });
             let task = if level.is_some() {
                 Task::Output(id, title.clone())
             } else {
@@ -141,6 +142,7 @@ fn outputs() -> windows::core::Result<Vec<Item>> {
                 (_, None) => "Открыть настройки звука".into(),
             };
             rows.push(Item {
+                volume,
                 title,
                 detail,
                 selected,
@@ -218,6 +220,7 @@ fn low_energy_devices() -> Vec<Item> {
                 "Bluetooth LE".to_owned()
             };
             rows.push(Item {
+                volume: None,
                 title,
                 detail,
                 selected: false,
@@ -256,6 +259,7 @@ fn bluetooth() -> Items {
             };
             let selected = item.fConnected != 0;
             rows.push(Item {
+                volume: None,
                 title: name,
                 detail: if selected {
                     "Подключено".into()
@@ -282,6 +286,7 @@ fn notifications() -> Items {
     Ok(ranked
         .into_iter()
         .map(|(title, n)| Item {
+            volume: None,
             title,
             detail: format!("Уведомлений  ·  {n}"),
             selected: true,
@@ -331,11 +336,17 @@ impl Panel {
     }
     pub fn tick(&mut self) -> bool {
         let Some(pending) = &self.pending else {
-            if self.kind == NOTICES && self.refreshed.elapsed().as_secs() >= 4 {
+            let refresh = match self.kind {
+                NOTICES => 4,
+                OUTPUT => 2,
+                _ => return false,
+            };
+            if self.refreshed.elapsed().as_secs() >= refresh {
+                let kind = self.kind;
                 let (tx, rx) = channel();
                 self.pending = Some(rx);
                 std::thread::spawn(move || {
-                    let _ = tx.send(snapshot(NOTICES));
+                    let _ = tx.send(snapshot(kind));
                 });
             }
             return false;
@@ -427,7 +438,7 @@ impl Panel {
     pub fn paint(&self, b: &mut Pixmap, f: &Fonts, hover: Option<(i32, i32)>) {
         let (title, details) = match self.kind {
             LANGUAGE => ("Язык ввода", "Для активного окна"),
-            OUTPUT => ("Вывод звука", "Выберите регулятор"),
+            OUTPUT => ("Вывод звука", "Устройство · настройка громкости"),
             BLUETOOTH => ("Bluetooth", "Сопряжённые устройства"),
             _ => ("Уведомления", "По приложениям"),
         };
@@ -487,7 +498,33 @@ impl Panel {
                 T,
             );
             crate::launcher::label(b, f, &item.title, (46, y + 15, 280), 15., WHITE);
-            crate::launcher::label(b, f, &item.detail, (46, y + 34, 280), 13., PALE);
+            let label_width = if let Some((v, mute)) = item.volume {
+                let track_y = (y + 32) as f32;
+                fill(
+                    b,
+                    &round(248., track_y, 76., 4., 2.),
+                    &solid([183, 151, 232, 63]),
+                    T,
+                );
+                if v > 0 {
+                    fill(
+                        b,
+                        &round(248., track_y, (v as f32 * 0.76).max(4.), 4., 2.),
+                        &solid(if mute {
+                            PALE
+                        } else if item.selected {
+                            PINK
+                        } else {
+                            ICE
+                        }),
+                        T,
+                    );
+                }
+                196
+            } else {
+                280
+            };
+            crate::launcher::label(b, f, &item.detail, (46, y + 34, label_width), 13., PALE);
         }
         if self.rows.is_empty() {
             text(b, &f.semibold, self.status, (178., 94.), 14., 0., PALE);
@@ -507,6 +544,7 @@ mod tests {
             kind: LANGUAGE,
             rows: (0..7)
                 .map(|i| Item {
+                    volume: None,
                     title: i.to_string(),
                     detail: String::new(),
                     selected: false,

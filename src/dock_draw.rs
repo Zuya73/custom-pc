@@ -6,11 +6,11 @@ use crate::{
 };
 use tiny_skia::{PathBuilder, Pixmap, PixmapPaint, Transform};
 
-fn plate(width: u32) -> Pixmap {
+fn plate(width: u32, height: f32) -> Pixmap {
     let mut b = Pixmap::new(width, 48).unwrap();
     let w = width as f32;
     let t = Transform::identity();
-    let p = round(2., 2., w - 4., 44., 16.);
+    let p = round(2., 2. + (48. - height) / 2., w - 4., height - 4., 16.);
     line(&mut b, &p, &solid([187, 108, 239, 53]), 4., t);
     fill(
         &mut b,
@@ -68,19 +68,28 @@ fn highlight(b: &mut Pixmap, x: f32, w: f32, k: f32) {
     );
     line(b, &path, &solid([232, 193, 255, (48. * k) as u8]), 1., t);
 }
-fn indicator(b: &mut Pixmap, x: f32, active: bool) {
-    let t = Transform::identity();
+fn indicator(b: &mut Pixmap, x: f32, active: bool, inset: f32, alpha: f32) {
+    let t = Transform::from_translate(0., -inset);
     if active {
         fill(
             b,
             &round(x - 12., 39., 24., 5., 2.5),
-            &solid([233, 92, 213, 45]),
+            &solid([233, 92, 213, (45. * alpha) as u8]),
             t,
         );
         fill(
             b,
             &round(x - 10., 40., 20., 3., 1.5),
-            &gradient(x - 10., 40., 20., 0., &[ICE, LILAC, PINK]),
+            &gradient(
+                x - 10.,
+                40.,
+                20.,
+                0.,
+                &[ICE, LILAC, PINK].map(|mut c| {
+                    c[3] = (255. * alpha) as u8;
+                    c
+                }),
+            ),
             t,
         )
     } else {
@@ -99,7 +108,55 @@ fn hover_value(hover: Option<usize>, progress: f32, i: usize) -> f32 {
         0.
     }
 }
+// Saturated opaque pixels model the foreground colour of each icon.
+fn accent(icon: Option<&Pixmap>) -> [u8; 3] {
+    let mut sum = [0u32; 3];
+    let mut weights = 0;
+    if let Some(icon) = icon {
+        for p in icon.data().as_chunks::<4>().0.iter().step_by(3) {
+            if p[3] < 185 {
+                continue;
+            }
+            let delta = p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]);
+            if delta < 30 {
+                continue;
+            }
+            for c in 0..3 {
+                sum[c] += p[c] as u32 * delta as u32;
+            }
+            weights += delta as u32;
+        }
+    }
+    if weights == 0 {
+        return [LILAC[0], LILAC[1], LILAC[2]];
+    }
+    sum.map(|v| ((v / weights) as u8).saturating_add(12))
+}
+fn glow(b: &mut Pixmap, x: f32, y: f32, color: [u8; 3], k: f32) {
+    let [r, g, blue] = color;
+    for (radius, a) in [(19., 16.), (16., 21.), (13., 31.)] {
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color_rgba8(r, g, blue, (k * a) as u8);
+        fill(
+            b,
+            &PathBuilder::from_circle(x, y, radius).unwrap(),
+            &paint,
+            Transform::identity(),
+        );
+    }
+}
+struct Transition {
+    start: std::time::Instant,
+    entering: Vec<bool>,
+    leaving: Vec<(usize, Pixmap)>,
+}
 pub struct Motion {
+    transition: Option<Transition>,
+    colors: Vec<[u8; 3]>,
+    cursor: Option<f32>,
+    opacity: f32,
+    pitch: f32,
+    height: f32,
     plate: Option<Pixmap>,
     target: Option<usize>,
     levels: Vec<f32>,
@@ -109,6 +166,12 @@ pub struct Motion {
 impl Motion {
     pub fn new() -> Self {
         Self {
+            transition: None,
+            colors: Vec::new(),
+            cursor: None,
+            opacity: 0.,
+            pitch: 44.,
+            height: 48.,
             plate: None,
             target: None,
             levels: Vec::new(),
@@ -118,6 +181,81 @@ impl Motion {
     }
     pub fn invalidate(&mut self) {
         self.plate = None;
+        self.colors.clear();
+    }
+    pub fn icons_changed(&mut self) {
+        self.colors.clear();
+    }
+    pub fn replace(&mut self, old: &[App], new: &[App]) {
+        if !crate::ui::animations_enabled() {
+            self.transition = None;
+            return;
+        }
+        let entering: Vec<_> = new
+            .iter()
+            .map(|app| !old.iter().any(|a| a.same_slot(app)))
+            .collect();
+        let leaving: Vec<_> = old
+            .iter()
+            .enumerate()
+            .filter(|(_, app)| !new.iter().any(|a| a.same_slot(app)))
+            .filter_map(|(i, a)| Some((i, a.icon.clone()?)))
+            .collect();
+        if entering.contains(&true) || !leaving.is_empty() {
+            self.transition = Some(Transition {
+                start: std::time::Instant::now(),
+                entering,
+                leaving,
+            });
+        }
+    }
+    fn transition_progress(&self) -> f32 {
+        self.transition
+            .as_ref()
+            .map_or(1., |tr| (tr.start.elapsed().as_secs_f32() / 0.18).min(1.))
+    }
+    fn center(&self, i: usize) -> f32 {
+        98. + self.pitch * (i as f32 + 0.5)
+    }
+    pub fn configure(&mut self, pitch: i32, height: i32) {
+        self.pitch = pitch as f32;
+        self.height = height as f32;
+        self.cursor = None;
+        self.invalidate();
+    }
+    pub fn activity(&mut self, apps: &[App], open: bool, animate: bool) -> bool {
+        let goal = if open {
+            Some(32.)
+        } else {
+            apps.iter()
+                .position(|a| a.active && a.progress.is_none())
+                .map(|i| self.center(i))
+        };
+        let t = if animate {
+            1. - (-self.last.elapsed().as_secs_f32().min(0.03) * 22.).exp()
+        } else {
+            1.
+        };
+        let target = if goal.is_some() { 1. } else { 0. };
+        let mut moving = false;
+        self.opacity += (target - self.opacity) * t;
+        if (self.opacity - target).abs() < 0.01 {
+            self.opacity = target;
+        } else {
+            moving = true;
+        }
+        if let Some(goal) = goal {
+            let x = self.cursor.get_or_insert(goal);
+            *x += (goal - *x) * t;
+            if (*x - goal).abs() < 0.15 {
+                *x = goal
+            } else {
+                moving = true
+            }
+        } else if self.opacity == 0. {
+            self.cursor = None;
+        }
+        moving
     }
     pub fn launch(&mut self, slot: usize) {
         if crate::ui::animations_enabled() {
@@ -155,7 +293,10 @@ impl Motion {
         {
             self.pulse = None;
         }
-        moving || self.pulse.is_some()
+        if !animate || self.transition_progress() >= 1. {
+            self.transition = None;
+        }
+        moving || self.pulse.is_some() || self.transition.is_some()
     }
     fn level(&self, i: usize) -> f32 {
         self.levels.get(i).copied().unwrap_or_default()
@@ -170,6 +311,20 @@ impl Motion {
     }
 }
 #[test]
+fn active_mark_fades_and_color_comes_from_icon() {
+    let mut m = Motion::new();
+    m.last -= std::time::Duration::from_millis(12);
+    assert!(m.activity(&[], true, true));
+    assert!(m.opacity > 0. && m.opacity < 1.);
+    assert_eq!(m.cursor, Some(32.));
+    assert!(!m.activity(&[], false, false));
+    assert!(m.cursor.is_none());
+    let mut p = Pixmap::new(32, 32).unwrap();
+    p.fill(tiny_skia::Color::from_rgba8(25, 203, 72, 255));
+    let [r, g, b] = accent(Some(&p));
+    assert!(g > r && g > b);
+}
+#[test]
 fn dock_motion_respects_reduced_motion() {
     let mut m = Motion::new();
     m.last -= std::time::Duration::from_millis(15);
@@ -179,11 +334,18 @@ fn dock_motion_respects_reduced_motion() {
     assert_eq!((m.level(2), m.level(3)), (1., 0.));
 }
 pub fn dock(fonts: &Fonts, apps: &[App], motion: &mut Motion, open: bool) -> Pixmap {
-    let width = 108 + 44 * apps.len() as u32;
+    let width = 108 + motion.pitch as u32 * apps.len() as u32;
+    if motion.colors.len() != apps.len() {
+        motion.colors = apps.iter().map(|a| accent(a.icon.as_ref())).collect();
+    }
+    let inset = (48. - motion.height) / 2.;
     if motion.plate.as_ref().is_some_and(|p| p.width() != width) {
         motion.plate = None;
     }
-    let mut b = motion.plate.get_or_insert_with(|| plate(width)).clone();
+    let mut b = motion
+        .plate
+        .get_or_insert_with(|| plate(width, motion.height))
+        .clone();
     let t = Transform::identity();
     let k = motion.level(0);
     highlight(&mut b, 32., 38., if open { 1. } else { k });
@@ -200,9 +362,7 @@ pub fn dock(fonts: &Fonts, apps: &[App], motion: &mut Motion, open: bool) -> Pix
             fill(&mut b, &round(x, y, 13., 13., 0.9), &paint, win)
         }
     }
-    if open {
-        indicator(&mut b, 32., true)
-    }
+
     let k = motion.level(1);
     highlight(&mut b, 76., 38., k);
     let lift = Transform::from_translate(0., -2. * k);
@@ -218,14 +378,48 @@ pub fn dock(fonts: &Fonts, apps: &[App], motion: &mut Motion, open: bool) -> Pix
     handle.move_to(79., 27.);
     handle.line_to(85., 33.);
     line(&mut b, &handle.finish().unwrap(), &ink, 2.4, lift);
+    let t_in = 1. - (1. - motion.transition_progress()).powi(3);
+    if let Some(tr) = &motion.transition {
+        for (i, icon) in &tr.leaving {
+            let x = motion.center(*i).min(width as f32 - 29.);
+            let size = 32. - inset - 10. * t_in;
+            let scale = Transform::from_scale(size / 32., size / 32.)
+                .post_translate(x - size / 2., 23. - size / 2. + t_in * 3.);
+            b.draw_pixmap(
+                0,
+                0,
+                icon.as_ref(),
+                &PixmapPaint {
+                    opacity: 1. - t_in,
+                    quality: tiny_skia::FilterQuality::Bilinear,
+                    ..Default::default()
+                },
+                scale,
+                None,
+            );
+        }
+    }
     for (i, app) in apps.iter().enumerate() {
-        let x = 120. + 44. * i as f32;
+        let opacity = if motion
+            .transition
+            .as_ref()
+            .is_some_and(|tr| tr.entering.get(i) == Some(&true))
+        {
+            t_in
+        } else {
+            1.
+        };
+        let x = motion.center(i);
         let k = motion.level(i + 2);
         let pulse = motion.bounce(i + 2);
         highlight(&mut b, x, 38., if app.active { 0.63 + 0.37 * k } else { k });
         let y = 23. - 2. * k - 2.6 * pulse;
+        let intensity = if app.active { 0.58 + 0.42 * k } else { k };
+        if intensity > 0.01 {
+            glow(&mut b, x, y, motion.colors[i], intensity);
+        }
         if let Some(icon) = &app.icon {
-            let size = 32. + k * 4. - pulse * 3.;
+            let size = 32. + k * 4. - pulse * 3. - inset - 8. * (1. - opacity);
             let scale = Transform::from_scale(size / 32., size / 32.)
                 .post_translate(x - size / 2., y - size / 2.);
             b.draw_pixmap(
@@ -233,6 +427,7 @@ pub fn dock(fonts: &Fonts, apps: &[App], motion: &mut Motion, open: bool) -> Pix
                 0,
                 icon.as_ref(),
                 &PixmapPaint {
+                    opacity,
                     quality: tiny_skia::FilterQuality::Bicubic,
                     ..Default::default()
                 },
@@ -266,20 +461,20 @@ pub fn dock(fonts: &Fonts, apps: &[App], motion: &mut Motion, open: bool) -> Pix
         if let Some(v) = app.progress {
             fill(
                 &mut b,
-                &round(x - 16., 41., 32., 3., 1.5),
+                &round(x - 16., 41. - inset, 32., 3., 1.5),
                 &solid([90, 70, 116, 255]),
                 t,
             );
             if v > 0 {
                 fill(
                     &mut b,
-                    &round(x - 16., 41., (0.32 * v as f32).max(3.), 3., 1.5),
+                    &round(x - 16., 41. - inset, (0.32 * v as f32).max(3.), 3., 1.5),
                     &gradient(x - 16., 41., 32., 0., &[ICE, PINK]),
                     t,
                 )
             }
-        } else if app.running || app.active {
-            indicator(&mut b, x, app.active)
+        } else if (app.running || app.active) && (!app.active || open) {
+            indicator(&mut b, x, false, inset, 1.);
         }
         // A neutral lavender count represents grouped windows, not unread items.
         let alert = app.notifications > 0;
@@ -310,6 +505,15 @@ pub fn dock(fonts: &Fonts, apps: &[App], motion: &mut Motion, open: bool) -> Pix
             );
         }
     }
+    if let Some(x) = motion.cursor {
+        indicator(
+            &mut b,
+            x.clamp(32., width as f32 - 22.),
+            true,
+            inset,
+            motion.opacity,
+        );
+    }
     b
 }
 
@@ -320,7 +524,7 @@ pub fn tray(
     language: &str,
     expanded: bool,
 ) -> Pixmap {
-    let mut b = plate(254);
+    let mut b = plate(254, 48.);
     let t = Transform::identity();
     fill(
         &mut b,

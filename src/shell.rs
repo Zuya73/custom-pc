@@ -288,6 +288,7 @@ pub struct Shell {
     tray: Layer,
     start: Layer,
     bars: Layer,
+    gpu: crate::gpu::Spectrum,
     spectrum: Option<tiny_skia::Pixmap>,
     last_active: HWND,
     menu: HWND,
@@ -295,6 +296,7 @@ pub struct Shell {
     overflow_since: Option<Instant>,
     drawn: Vec<Rect>,
     span: Option<Rect>,
+    pub music_zone: Option<Rect>,
     levels: Levels,
     previous: Instant,
 }
@@ -317,6 +319,7 @@ impl Shell {
             tray: Layer::new("Neon · Трей", false),
             start: Layer::new("Neon · Меню", false),
             bars: Layer::new("Neon · Спектр", false),
+            gpu: Default::default(),
             spectrum: None,
             last_active: null_mut(),
             menu: null_mut(),
@@ -324,6 +327,7 @@ impl Shell {
             overflow_since: None,
             drawn: vec![],
             span: None,
+            music_zone: None,
             levels: [0.; BANDS],
             previous: Instant::now(),
         }
@@ -479,11 +483,16 @@ impl Shell {
             }
         }
     }
+    pub fn spectrum_at(&self, h: HWND) -> bool {
+        self.bars.hwnd == h || self.gpu.owns(h)
+    }
     pub fn animate(&mut self, target: &Levels, cfg: &Settings, phase: f32) -> bool {
         let fading = self.start.fade() | self.tray.fade() | self.logo.fade();
         let dt = self.previous.elapsed().as_secs_f32().min(0.085);
         self.previous = Instant::now();
+        self.music_zone = None;
         let Some(r) = self.span.filter(|r| cfg.audio && r.w > 320) else {
+            self.gpu.hide();
             self.bars.hide();
             self.levels.fill(0.);
             return fading;
@@ -496,8 +505,15 @@ impl Shell {
             peak = peak.max(*v);
         }
         if peak < 0.019 {
+            self.gpu.hide();
             self.bars.hide();
             return fading;
+        }
+        self.music_zone = Some(r);
+        let alpha = ((peak * 1600.).min(255.) * cfg.spectrum_opacity.min(100) as f32 / 100.) as u8;
+        if self.gpu.render(r, &self.levels, cfg, phase, alpha) {
+            self.bars.hide();
+            return true;
         }
         if self
             .spectrum
@@ -507,6 +523,7 @@ impl Shell {
             self.spectrum = tiny_skia::Pixmap::new(r.w as u32, 54);
         }
         let Some(frame) = &mut self.spectrum else {
+            self.gpu.hide();
             self.bars.hide();
             return fading;
         };

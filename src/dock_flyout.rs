@@ -161,6 +161,25 @@ impl Flyout {
         };
         Rect::new(bar.right() - WIDTH - 8, bar.y - height - 8, WIDTH, height)
     }
+    #[cfg(test)]
+    pub(super) fn verify_output_panel(&mut self) {
+        assert_eq!(self.kind, system::OUTPUT);
+        let start = Instant::now();
+        while !self.panel.as_mut().unwrap().tick() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(8));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let r = self.rect(Rect::new(0, 1080, 1920, 0));
+        assert_eq!(r.bottom(), 1072);
+        let pix = self.paint(&Fonts::load().unwrap(), r);
+        assert_eq!(pix.height(), r.h as u32);
+        assert!(!visible(self.layer.hwnd));
+    }
+    pub fn outputs(&mut self) {
+        if self.kind != system::OUTPUT {
+            self.toggle(system::OUTPUT);
+        }
+    }
     pub fn toggle(&mut self, k: usize) {
         if k == self.kind {
             self.hide();

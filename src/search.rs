@@ -3,7 +3,7 @@ use windows_sys::{
     core::w,
     Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
 };
-pub fn settings() -> [(&'static str, &'static str); 16] {
+pub fn settings() -> [(&'static str, &'static str); 26] {
     [
         ("Звук", "ms-settings:sound"),
         ("Дисплей и масштаб", "ms-settings:display"),
@@ -21,6 +21,19 @@ pub fn settings() -> [(&'static str, &'static str); 16] {
         ("Центр обновления Windows", "ms-settings:windowsupdate"),
         ("Мышь", "ms-settings:mousetouchpad"),
         ("Автозагрузка приложений", "ms-settings:startupapps"),
+        ("Панель задач", "ms-settings:taskbar"),
+        (
+            "Фон рабочего стола",
+            "ms-settings:personalization-background",
+        ),
+        ("Камера", "ms-settings:privacy-webcam"),
+        ("Микрофон", "ms-settings:privacy-microphone"),
+        ("Цвета Windows", "ms-settings:colors"),
+        ("Ночной свет", "ms-settings:nightlight"),
+        ("Подключённые устройства", "ms-settings:connecteddevices"),
+        ("Буфер обмена", "ms-settings:clipboard"),
+        ("Фокусировка", "ms-settings:quiethours"),
+        ("Информация о системе", "ms-settings:about"),
     ]
 }
 fn uri(query: &str) -> String {

@@ -73,11 +73,13 @@ impl Theme {
     }
 }
 pub(super) enum Reply {
+    Bind(String),
     Color([u8; 3]),
     Import(Theme),
     Status(&'static str),
 }
 pub(super) enum Request {
+    Bind,
     Color,
     Export,
     Import,
@@ -99,9 +101,13 @@ fn choose_color(owner: HWND, [r, g, b]: [u8; 3]) -> Reply {
     let [r, g, b, _] = dialog.rgbResult.to_le_bytes();
     Reply::Color([r, g, b])
 }
-fn choose_path(owner: HWND, save: bool) -> Result<PathBuf, &'static str> {
+fn choose_path(owner: HWND, save: bool, app: bool) -> Result<PathBuf, &'static str> {
     let mut buf = vec![0u16; 32768];
-    let filter = crate::layer::wide("Тема Neon Tokyo (*.json)\0*.json\0");
+    let filter = crate::layer::wide(if app {
+        "Приложения (*.exe)\0*.exe\0"
+    } else {
+        "Тема Neon Tokyo (*.json)\0*.json\0"
+    });
     if save {
         let suggested = crate::layer::wide("Neon Tokyo.json");
         buf[..suggested.len()].copy_from_slice(&suggested);
@@ -113,8 +119,10 @@ fn choose_path(owner: HWND, save: bool) -> Result<PathBuf, &'static str> {
         nFilterIndex: 1,
         lpstrFile: buf.as_mut_ptr(),
         nMaxFile: buf.len() as u32,
-        lpstrDefExt: w!("json"),
-        lpstrTitle: if save {
+        lpstrDefExt: if app { w!("exe") } else { w!("json") },
+        lpstrTitle: if app {
+            w!("Выберите приложение для автоматической сцены")
+        } else if save {
             w!("Экспорт темы Neon Tokyo")
         } else {
             w!("Импорт темы Neon Tokyo")
@@ -149,6 +157,16 @@ fn choose_path(owner: HWND, save: bool) -> Result<PathBuf, &'static str> {
         .position(|v| *v == 0)
         .ok_or("Слишком длинный путь")?;
     let path = PathBuf::from(OsString::from_wide(&buf[..n]));
+    if app {
+        return if path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
+        {
+            Ok(path)
+        } else {
+            Err("Выберите приложение .exe")
+        };
+    }
     if !path
         .extension()
         .is_some_and(|s| s.eq_ignore_ascii_case("json"))
@@ -162,10 +180,14 @@ fn run(owner: HWND, request: Request, t: Theme) -> Reply {
         return choose_color(owner, t.custom_color);
     }
     let save = matches!(request, Request::Export);
-    let path = match choose_path(owner, save) {
+    let app = matches!(request, Request::Bind);
+    let path = match choose_path(owner, save, app) {
         Ok(v) => v,
         Err(e) => return Reply::Status(e),
     };
+    if app {
+        return Reply::Bind(path.to_string_lossy().into_owned());
+    }
     if save {
         if path
             .parent()

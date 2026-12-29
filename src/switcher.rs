@@ -111,6 +111,8 @@ impl Slide {
     }
 }
 pub struct Switcher {
+    live: crate::dock::preview::Preview,
+    waiting: bool,
     view: Option<Layer>,
     rows: Vec<Entry>,
     selected: usize,
@@ -124,6 +126,8 @@ pub struct Switcher {
 impl Switcher {
     pub fn new() -> Self {
         Self {
+            live: crate::dock::preview::Preview::new(),
+            waiting: false,
             view: None,
             rows: Vec::new(),
             selected: 0,
@@ -139,6 +143,8 @@ impl Switcher {
         if let Some(view) = &mut self.view {
             view.hide();
         }
+        self.live.hide();
+        self.waiting = false;
         self.rows.clear();
         self.icons = None;
         self.viewport = None;
@@ -157,6 +163,27 @@ impl Switcher {
         if self.rows.is_empty() {
             return false;
         }
+        if self.waiting && self.last.elapsed() >= Duration::from_millis(72) {
+            self.waiting = false;
+            if let Some((r, _, _)) = self.viewport {
+                let area = layer::work_for(r);
+                let free = area.right() - r.right() - 24;
+                let scale = (free * 48 / 276).clamp(0, 74);
+                let row = &self.rows[self.selected];
+                if scale >= 36
+                    && same_window(row.window, row.pid)
+                    && self.live.show(
+                        row.window,
+                        r.right() + 12 + 276 * scale / 96,
+                        r.y + r.h / 2 + 160 * scale / 96,
+                        scale,
+                    )
+                {
+                    self.live.passive();
+                }
+            }
+        }
+        let preview = self.live.animate();
         let dirty = self.collect_icons();
         if dirty || self.slide.is_some() {
             self.paint(f, false);
@@ -166,7 +193,11 @@ impl Switcher {
                 view.present(rect, alpha);
             }
         }
-        self.opening.is_some() || self.slide.is_some() || self.rows.iter().any(|e| e.requested)
+        self.waiting
+            || preview
+            || self.opening.is_some()
+            || self.slide.is_some()
+            || self.rows.iter().any(|e| e.requested)
     }
     fn alpha(&mut self) -> u8 {
         let Some(start) = self.opening else {
@@ -274,6 +305,8 @@ impl Switcher {
                 to,
                 start: Instant::now(),
             });
+        self.live.hide();
+        self.waiting = true;
         self.viewport = Some((rect, start, self.selected - start));
         self.paint(f, first);
     }
@@ -429,12 +462,15 @@ fn live_switcher_preview() {
         std::thread::sleep(Duration::from_millis(6));
     }
     assert_eq!(last_alpha, 255);
+    assert!(!s.waiting);
+    println!("DWM preview attached: {}", !s.live.source().is_null());
     assert!(s.rows.iter().any(|e| e.finished));
     s.input(2, &f);
     assert_eq!(advance(s.selected, s.rows.len(), false), pos);
     s.input(4, &f);
     assert!(s.rows.is_empty() && !layer::visible(h));
     assert!(s.icons.is_none() && s.slide.is_none() && s.viewport.is_none());
+    assert!(s.live.source().is_null());
     assert!(!s.tick(&f));
 }
 

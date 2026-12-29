@@ -1,7 +1,7 @@
 //! One native, keyboard-accessible control surface. Drawing and hit testing use
 //! the same row model, so switching panel modes cannot leave invisible targets.
 use crate::{
-    config::{PanelMode, Rect, Settings, FRAME_RATES, SCALES},
+    config::{PanelMode, Rect, Settings, FRAME_RATES, SCALES, SCENES},
     draw::{
         circle, edge, fill, gradient, line, round, solid, text, Fonts, Ink, ICE, LILAC, PALE, PINK,
         WHITE,
@@ -16,12 +16,15 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+#[path = "layout_editor.rs"]
+mod layout_editor;
 #[path = "theme_file.rs"]
 mod theme_file;
 const W: i32 = 752;
 const H: i32 = 534;
-const ORDER: [usize; 12] = [0, 4, 1, 2, 10, 5, 3, 11, 6, 7, 8, 9];
-const TABS: [&str; 12] = [
+const ORDER: [usize; 16] = [0, 4, 12, 1, 2, 10, 13, 15, 5, 3, 14, 11, 6, 7, 8, 9];
+const NAV: i32 = 25;
+const TABS: [&str; 16] = [
     "Оформление",
     "Панель задач",
     "Виджеты",
@@ -34,8 +37,12 @@ const TABS: [&str; 12] = [
     "Восстановление",
     "Ещё виджеты",
     "Управление",
+    "Сценарии",
+    "Инструменты",
+    "Рабочий стол",
+    "Редактор",
 ];
-const HINTS: [&str; 12] = [
+const HINTS: [&str; 16] = [
     "Цвета, анимация и производительность",
     "Ctrl + Alt + Пробел открывает «Пуск» в режиме Neon",
     "Карточки можно перемещать прямо на рабочем столе",
@@ -52,6 +59,10 @@ const HINTS: [&str; 12] = [
     "Можно вернуть панель Windows и оставить виджеты",
     "Включите дополнительные карточки рабочего стола",
     "Поведение Neon в играх и при переключении окон",
+    "Автосцена действует, пока окно приложения активно",
+    "Сервисы, таймер и быстрый доступ",
+    "Системные события и управление ярлыками",
+    "Тяните карточку или выберите её и нажмите на пустое место",
 ];
 const STYLES: [&str; 5] = ["Зеркало", "Волна", "Спектр", "Частицы", "Сияние"];
 
@@ -59,6 +70,22 @@ const MUTED: Ink = [184, 170, 208, 255];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
+    DockWidth,
+    DockHeight,
+    DockMargin,
+    Scene,
+    ApplyScene,
+    Bind,
+    Unbind,
+    AutoScenes,
+    DesktopToggle,
+    DesktopGlow,
+    DesktopIcons,
+    Shortcuts,
+    Clipboard,
+    Caps,
+    Language,
+    EditorCard,
     Accent,
     Color,
     Radius,
@@ -155,6 +182,21 @@ fn rows(tab: usize, s: &Settings, slot: usize) -> Vec<Row> {
                 ]),
                 PanelMode::Custom => list.extend([
                     (
+                        "Ширина ячейки",
+                        DockWidth,
+                        Step(format!("{} px", s.dock_width)),
+                    ),
+                    (
+                        "Высота панели",
+                        DockHeight,
+                        Step(format!("{} px", s.dock_height)),
+                    ),
+                    (
+                        "Отступ от края",
+                        DockMargin,
+                        Step(format!("{} px", s.dock_margin)),
+                    ),
+                    (
                         "Погода при перекрытии виджета",
                         Weather,
                         Toggle(s.show_weather),
@@ -230,6 +272,43 @@ fn rows(tab: usize, s: &Settings, slot: usize) -> Vec<Row> {
             ("Шаг сетки", StepSize, Step(format!("{} px", s.grid_step))),
             ("Выровнять по сетке", SnapNow, Button("Применить")),
         ]),
+        12 => list.extend([
+            ("Сценарий", Scene, Step(SCENES[s.scene as usize].into())),
+            ("Применить сейчас", ApplyScene, Button("Применить")),
+            ("Автосцены по приложению", AutoScenes, Toggle(s.auto_scenes)),
+            ("Привязать к программе", Bind, Button("Выбрать .exe")),
+            ("Убрать привязку", Unbind, Button("Отвязать")),
+        ]),
+        13 => list.extend([
+            ("Steam", Extra(6), Toggle(s.extra[6])),
+            ("Discord", Extra(7), Toggle(s.extra[7])),
+            ("Pomodoro", Extra(8), Toggle(s.extra[8])),
+            ("Быстрые действия", Extra(9), Toggle(s.extra[9])),
+            ("История музыки", Extra(10), Toggle(s.extra[10])),
+            ("Корзина", Extra(11), Toggle(s.extra[11])),
+        ]),
+        14 => list.extend([
+            ("Индикация Caps Lock", Caps, Toggle(s.caps_osd)),
+            ("Индикация языка ввода", Language, Toggle(s.language_osd)),
+            (
+                "Скрывать значки по двойному клику",
+                DesktopToggle,
+                Toggle(s.desktop_toggle),
+            ),
+            ("Подсветка ярлыков", DesktopGlow, Toggle(s.desktop_glow)),
+            ("Оформление значков", DesktopIcons, Toggle(s.desktop_icons)),
+            (
+                "Группы ярлыков · Ctrl+Alt+B",
+                Shortcuts,
+                Toggle(s.shortcuts),
+            ),
+            (
+                "Буфер обмена · Ctrl+Alt+V",
+                Clipboard,
+                Toggle(s.clipboard_history),
+            ),
+        ]),
+        15 => list.push(("Выбранная карточка", EditorCard, Step("—".into()))),
         10 => list.extend([
             ("Сеть", Extra(0), Toggle(s.extra[0])),
             ("Диски", Extra(1), Toggle(s.extra[1])),
@@ -296,6 +375,7 @@ fn cycle<T: Copy + PartialEq>(choices: &[T], value: T, dir: i32) -> T {
 }
 
 struct Session {
+    editor: layout_editor::Editor,
     owner: HWND,
     dialog: Option<std::sync::mpsc::Receiver<theme_file::Reply>>,
     before: Settings,
@@ -307,6 +387,7 @@ struct Session {
 impl Session {
     fn new(cfg: &Settings) -> Self {
         Self {
+            editor: Default::default(),
             owner: std::ptr::null_mut(),
             dialog: None,
             before: cfg.clone(),
@@ -340,6 +421,32 @@ impl Session {
             (n as i32 + dir * amount).clamp(min, max) as u8
         };
         match action {
+            DockWidth => s.dock_width = (s.dock_width + dir * 2).clamp(38, 58),
+            DockHeight => s.dock_height = (s.dock_height + dir).clamp(40, 48),
+            DockMargin => s.dock_margin = (s.dock_margin + dir).clamp(0, 28),
+            Caps => s.caps_osd = !s.caps_osd,
+            Language => s.language_osd = !s.language_osd,
+            DesktopToggle => s.desktop_toggle = !s.desktop_toggle,
+            DesktopGlow => s.desktop_glow = !s.desktop_glow,
+            DesktopIcons => s.desktop_icons = !s.desktop_icons,
+            Shortcuts => s.shortcuts = !s.shortcuts,
+            Clipboard => s.clipboard_history = !s.clipboard_history,
+            Scene => s.scene = (s.scene as i32 + dir).rem_euclid(6) as u8,
+            ApplyScene => {
+                s.restore_scene();
+                s.preset(s.scene as usize);
+                self.message = "Сценарий применён · откат в разделе восстановления";
+            }
+            AutoScenes => s.auto_scenes = !s.auto_scenes,
+            Unbind => {
+                s.scene_apps[s.scene as usize].clear();
+                self.message = "Привязка удалена";
+            }
+            Bind => {
+                self.dialog = Some(theme_file::start(self.owner, theme_file::Request::Bind, s));
+                self.message = "Выберите программу без запуска";
+            }
+            EditorCard => self.editor.cycle(s, dir),
             Accent => s.accent = (s.accent as i32 + dir).rem_euclid(THEMES.len() as i32) as u8,
             Notifications => s.notifications = !s.notifications,
             Radius => s.radius = step(s.radius, 1, 0, 32),
@@ -468,8 +575,8 @@ fn hit(x: i32, y: i32, list: &[Row]) -> Option<Hit> {
         return Some(Hit::Close);
     }
     if (16..193).contains(&x) && y >= 78 {
-        let i = (y - 78) / 31;
-        if i < TABS.len() as i32 && (y - 78) % 31 < 29 {
+        let i = (y - 78) / NAV;
+        if i < TABS.len() as i32 && (y - 78) % NAV < NAV - 1 {
             return Some(Hit::Tab(ORDER[i as usize]));
         }
     }
@@ -610,6 +717,7 @@ fn grid_preview(b: &mut Pixmap, f: &Fonts, cfg: &Settings) {
     );
 }
 struct View {
+    usage: layout_editor::Usage,
     diag: Diagnostics,
     session: Session,
     tab: usize,
@@ -619,6 +727,7 @@ struct View {
 impl View {
     fn new(cfg: &Settings) -> Self {
         Self {
+            usage: Default::default(),
             diag: Diagnostics::default(),
             session: Session::new(cfg),
             tab: 0,
@@ -627,6 +736,7 @@ impl View {
         }
     }
     fn select(&mut self, tab: usize) {
+        self.session.editor.cancel();
         self.tab = tab;
         self.focus = None;
         self.session.clear();
@@ -666,7 +776,7 @@ impl View {
         label(&mut b, f, "НАСТРОЙКИ", 29, 65, 11., LILAC);
         for (position, &i) in ORDER.iter().enumerate() {
             let name = TABS[i];
-            let y = 78 + 31 * position as i32;
+            let y = 78 + NAV * position as i32;
             let on = i == self.tab;
             if on || self.hover == Some(Hit::Tab(i)) {
                 tile(
@@ -674,7 +784,7 @@ impl View {
                     16,
                     y,
                     177,
-                    29,
+                    NAV - 1,
                     if on {
                         [75, 48, 105, 230]
                     } else {
@@ -709,7 +819,7 @@ impl View {
             );
             b.draw_pixmap(
                 24,
-                450,
+                464,
                 sample.as_ref(),
                 &tiny_skia::PixmapPaint {
                     opacity: cfg.spectrum_opacity as f32 / 100.,
@@ -719,11 +829,9 @@ impl View {
                 None,
             );
         } else if cfg.panel_mode == PanelMode::Stock {
-            label(&mut b, f, "Панель Windows", 28, 468, 13., MUTED);
-            label(&mut b, f, "Активна", 28, 492, 15., ICE);
+            label(&mut b, f, "Панель Windows", 28, 502, 14., ICE);
         } else {
-            label(&mut b, f, "Панель Windows", 28, 468, 13., MUTED);
-            label(&mut b, f, "Ctrl + Alt + F12", 28, 492, 15., ICE);
+            label(&mut b, f, "Сток · Ctrl+Alt+F12", 28, 502, 13., ICE);
         }
         tile(&mut b, 206, 25, 1, H - 50, [170, 130, 220, 53]);
         label(&mut b, f, TABS[self.tab], 229, 32, 23., WHITE);
@@ -834,6 +942,11 @@ impl View {
                     );
                 }
                 Control::Step(value) => {
+                    let value = if *action == Action::EditorCard {
+                        self.session.editor.name(cfg)
+                    } else {
+                        value.as_str()
+                    };
                     for (x, dir, symbol) in [(551, -1, "−"), (684, 1, "+")] {
                         tile(
                             &mut b,
@@ -889,8 +1002,17 @@ impl View {
                 }
             }
         }
+        if self.tab == 15 {
+            self.session.editor.draw(&mut b, f, cfg);
+        }
         if self.tab == 5 {
             grid_preview(&mut b, f, cfg);
+        }
+        if self.tab == 12 {
+            layout_editor::scenario(&mut b, f, cfg);
+        }
+        if self.tab == 1 && cfg.panel_mode == PanelMode::Custom {
+            layout_editor::dock(&mut b, cfg);
         }
         let info = match self.tab {
             11 => Some((
@@ -903,7 +1025,7 @@ impl View {
                 "Экономия отключает переходы и оставляет спектр для медиа.",
                 "Сбалансированный режим включает переходы и весь звук.",
             )),
-            1 if cfg.panel_mode != PanelMode::Classic => Some((
+            1 if cfg.panel_mode == PanelMode::Stock => Some((
                 "Режимы панели",
                 "Neon включает своё меню, док и правый блок.",
                 "Классика добавляет цветные рамки к панели Windows.",
@@ -960,15 +1082,7 @@ impl View {
                 13.,
                 MUTED,
             );
-            label(
-                &mut b,
-                f,
-                "Пороги влияют только на уведомления и цвет показаний.",
-                230,
-                444,
-                13.,
-                MUTED,
-            );
+            label(&mut b, f, &self.usage.caption, 230, 444, 13., MUTED);
         }
         if let Some((head, a, bottom)) = info {
             if self.tab == 0 {
@@ -985,7 +1099,13 @@ impl View {
         label(
             &mut b,
             f,
-            self.session.message,
+            match self.tab {
+                14 => "Текст из истории Windows читается при открытии",
+                4 if cfg.accent == 22 && self.session.dialog.is_none() => {
+                    "06 Сакура   ·   10 Лёд   ·   17 Закат   ·   21 Obsidian"
+                }
+                _ => self.session.message,
+            },
             231,
             498,
             13.,
@@ -1060,6 +1180,20 @@ impl Center {
         let Some(v) = self.view.as_mut() else {
             return false;
         };
+        if v.tab == 6 && v.usage.update() {
+            self.last = None;
+        }
+        if v.tab == 15
+            && v.session.editor.dragging()
+            && unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } >= 0
+        {
+            self.last = None;
+            let p = cursor();
+            return v
+                .session
+                .editor
+                .finish(cfg, p.x - self.rect.x, p.y - self.rect.y);
+        }
         let Some(dialog) = v.session.dialog.as_ref() else {
             return false;
         };
@@ -1074,6 +1208,11 @@ impl Center {
             Reply::Status(msg) => {
                 v.session.message = msg;
                 false
+            }
+            Reply::Bind(path) => {
+                cfg.bind_scene(path);
+                v.session.message = "Приложение привязано · автосцены включены";
+                true
             }
             Reply::Color(rgb) => {
                 cfg.custom_color = rgb;
@@ -1132,6 +1271,16 @@ impl Center {
             SetFocus(self.window.hwnd);
         }
         let list = rows(v.tab, cfg, v.session.slot);
+        if v.tab == 15
+            && (v.session.editor.dragging()
+                || layout_editor::contains(p.x - self.rect.x, p.y - self.rect.y))
+        {
+            self.last = None;
+            return v
+                .session
+                .editor
+                .click(cfg, p.x - self.rect.x, p.y - self.rect.y);
+        }
         let changed = match hit(p.x - self.rect.x, p.y - self.rect.y, &list) {
             Some(Hit::Close) => {
                 self.hide();
@@ -1207,6 +1356,19 @@ impl Center {
         };
         let p = cursor();
         if unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } < 0 {
+            if v.tab == 15
+                && (v.session.editor.dragging()
+                    || (layout_editor::contains(p.x - self.rect.x, p.y - self.rect.y)
+                        && unsafe { WindowFromPoint(p) } == self.window.hwnd))
+            {
+                if v.session
+                    .editor
+                    .motion(cfg, p.x - self.rect.x, p.y - self.rect.y)
+                {
+                    self.redraw(cfg, f);
+                }
+                return true;
+            }
             if let Some((x, y)) = self.drag {
                 if (p.x - x, p.y - y) != (self.rect.x, self.rect.y) {
                     let next = Rect::new(p.x - x, p.y - y, W, H).fit(area());
@@ -1264,7 +1426,7 @@ mod tests {
     fn sidebar_routes_every_page() {
         for (i, &id) in ORDER.iter().enumerate() {
             assert_eq!(ORDER.iter().filter(|&&other| other == id).count(), 1);
-            assert!(hit(30, 92 + 31 * i as i32, &[]) == Some(Hit::Tab(id)));
+            assert!(hit(30, 92 + NAV * i as i32, &[]) == Some(Hit::Tab(id)));
         }
     }
     #[test]
@@ -1326,6 +1488,9 @@ mod tests {
         let mut v = View::new(&s);
         for tab in 0..TABS.len() {
             v.select(tab);
+            if tab == 6 {
+                v.usage.update();
+            }
             let image = v.draw(&s, &f, &rows(v.tab, &s, v.session.slot));
             assert_eq!(image.width(), W as u32);
             if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {

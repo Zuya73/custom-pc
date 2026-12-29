@@ -28,9 +28,43 @@ pub struct Snapshot {
     pub volumes: [Option<(char, u32, u32)>; 4],
     pub network: Option<(f64, f64)>,
     pub uptime: u64,
+    pub traffic: [Option<[f32; 2]>; 30],
+    pub thermal: Thermal,
     pub history: [[Option<u8>; 3]; 30],
 }
 
+// Per-minute maxima, oldest first. Zero means missing. Encode °C+41
+// so missing samples (including system sleep) never look like cold sensors.
+#[derive(Clone, Copy, Debug)]
+pub struct Thermal(pub [[u8; 3]; 60]);
+impl Default for Thermal {
+    fn default() -> Self {
+        Self([[0; 3]; 60])
+    }
+}
+impl Thermal {
+    fn record(&mut self, elapsed: u64, values: [Option<i32>; 3]) {
+        let shift = elapsed.min(60) as usize;
+        self.0.rotate_left(shift);
+        self.0[60 - shift..].fill([0; 3]);
+        for (v, c) in self.0[59].iter_mut().zip(values) {
+            if let Some(temp) = c.filter(|t| (-40..=150).contains(t)) {
+                *v = (*v).max((temp + 41) as u8)
+            }
+        }
+    }
+}
+#[test]
+fn hour_peaks_skip_missing_minutes() {
+    let mut t = Thermal::default();
+    t.record(0, [Some(50), None, Some(40)]);
+    t.record(0, [Some(40), Some(70), None]);
+    t.record(2, [None; 3]);
+    assert_eq!(t.0[57], [91, 111, 81]);
+    assert_eq!(t.0[58], [0; 3]);
+    t.record(60, [None; 3]);
+    assert_eq!(t.0, [[0; 3]; 60]);
+}
 use std::time::{Duration, Instant};
 use windows_sys::{
     core::w,
@@ -272,17 +306,28 @@ impl Metrics {
             let started = Instant::now();
             let mut history = [[None; 3]; 30];
             let mut next = started;
+            let mut traffic = [None; 30];
+            let mut thermal = Thermal::default();
+            let mut minute = 0;
             loop {
                 let mut s = metrics.sample();
                 let now = Instant::now();
                 if now >= next {
                     let elapsed = 1 + (now - next).as_secs() / 2;
                     let shift = (elapsed as usize).min(history.len());
+                    traffic.rotate_left(shift);
+                    traffic[30 - shift..].fill(None);
+                    traffic[29] = s.network.map(|(a, b)| [a as f32, b as f32]);
                     history.rotate_left(shift);
                     history[30 - shift..].fill([None; 3]);
                     history[29] = s.usage.map(|n| n.map(|v| v as u8));
                     next = now + Duration::from_secs(2);
                 }
+                let elapsed = (now - started).as_secs() / 60;
+                thermal.record(elapsed - minute, [s.cpu_c, s.gpu_c, s.ram_c]);
+                minute = elapsed;
+                s.thermal = thermal;
+                s.traffic = traffic;
                 s.history = history;
                 if tx.send(s).is_err() {
                     break;

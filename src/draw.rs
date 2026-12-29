@@ -757,82 +757,89 @@ impl Fonts {
             }
             circle(&mut b, 36. + width, 85.5, 3.2, WHITE, t);
         }
-        for (i, x) in [105., 172., 239., 306., 44., 368.].into_iter().enumerate() {
-            let y = 117.;
-            let enabled = m.mask & (1 << i) != 0;
-            if !enabled && i >= 4 {
-                continue;
+        player_buttons(&mut b, m, t, false);
+        b
+    }
+}
+pub(crate) fn player_buttons(b: &mut Pixmap, m: &crate::music::Track, t: Transform, compact: bool) {
+    for (i, x) in [105., 172., 239., 306., 44., 368.].into_iter().enumerate() {
+        if compact && i >= 4 {
+            break;
+        }
+        let y = if compact { 27. } else { 117. };
+        let x = if compact { x - 72. } else { x };
+        let enabled = m.mask & (1 << i) != 0;
+        if !enabled && i >= 4 {
+            continue;
+        }
+        let c = if !enabled {
+            [121, 103, 145, 255]
+        } else if i == 3 || (i == 4 && m.shuffle) || (i == 5 && m.repeat) {
+            PINK
+        } else {
+            WHITE
+        };
+        if i == 1 && enabled {
+            let path = round(x - 22., y - 22., 44., 44., 22.);
+            fill(
+                b,
+                &path,
+                &gradient(x - 20., y - 20., 40., 40., &[LILAC, [208, 88, 189, 255]]),
+                t,
+            )
+        } else {
+            circle(b, x, y, 20., [104, 81, 134, 75], t);
+        }
+        let mut p = PathBuilder::new();
+        if i >= 4 {
+            for sign in [-1., 1.] {
+                let start = if i == 4 { -1. } else { -sign };
+                let end = if i == 4 { 1. } else { sign };
+                let h = y + sign * 6.;
+                p.move_to(x + start * 9., if i == 4 { y - sign * 6. } else { y });
+                if i == 4 {
+                    p.cubic_to(x, y - sign * 6., x, h, x + 7., h);
+                } else {
+                    p.quad_to(x + start * 9., h, x + start * 4., h);
+                }
+                p.line_to(x + end * 9., h);
+                p.move_to(x + end * 6., h - 3.);
+                p.line_to(x + end * 9., h);
+                p.line_to(x + end * 6., h + 3.);
             }
-            let c = if !enabled {
-                [121, 103, 145, 255]
-            } else if i == 3 || (i == 4 && m.shuffle) || (i == 5 && m.repeat) {
-                PINK
+            line(b, &p.finish().unwrap(), &solid(c), 1.8, t);
+        } else if i == 3 {
+            p.move_to(x, y + 9.);
+            p.cubic_to(x - 19., y - 3., x - 6., y - 15., x, y - 6.);
+            p.cubic_to(x + 6., y - 15., x + 19., y - 3., x, y + 9.);
+            p.close();
+            let path = p.finish().unwrap();
+            if m.liked {
+                fill(b, &path, &solid(c), t)
             } else {
-                WHITE
-            };
-            if i == 1 && enabled {
-                let path = round(x - 22., y - 22., 44., 44., 22.);
+                line(b, &path, &solid(c), 2., t)
+            }
+        } else if i == 1 && m.playing {
+            for dx in [-6., 2.] {
+                fill(b, &round(x + dx, y - 8., 4., 16., 1.), &solid(c), t)
+            }
+        } else {
+            let d = if i == 0 { -1. } else { 1. };
+            let e = if i == 1 { 9. } else { 6. };
+            p.move_to(x + d * e, y);
+            p.line_to(x - 6. * d, y - e);
+            p.line_to(x - 6. * d, y + e);
+            p.close();
+            fill(b, &p.finish().unwrap(), &solid(c), t);
+            if i != 1 {
                 fill(
-                    &mut b,
-                    &path,
-                    &gradient(x - 20., y - 20., 40., 40., &[LILAC, [208, 88, 189, 255]]),
+                    b,
+                    &round(x + 7. * d - 1., y - 7., 2.5, 14., 1.),
+                    &solid(c),
                     t,
                 )
-            } else {
-                circle(&mut b, x, y, 20., [104, 81, 134, 75], t);
-            }
-            let mut p = PathBuilder::new();
-            if i >= 4 {
-                for sign in [-1., 1.] {
-                    let start = if i == 4 { -1. } else { -sign };
-                    let end = if i == 4 { 1. } else { sign };
-                    let h = y + sign * 6.;
-                    p.move_to(x + start * 9., if i == 4 { y - sign * 6. } else { y });
-                    if i == 4 {
-                        p.cubic_to(x, y - sign * 6., x, h, x + 7., h);
-                    } else {
-                        p.quad_to(x + start * 9., h, x + start * 4., h);
-                    }
-                    p.line_to(x + end * 9., h);
-                    p.move_to(x + end * 6., h - 3.);
-                    p.line_to(x + end * 9., h);
-                    p.line_to(x + end * 6., h + 3.);
-                }
-                line(&mut b, &p.finish().unwrap(), &solid(c), 1.8, t);
-            } else if i == 3 {
-                p.move_to(x, y + 9.);
-                p.cubic_to(x - 19., y - 3., x - 6., y - 15., x, y - 6.);
-                p.cubic_to(x + 6., y - 15., x + 19., y - 3., x, y + 9.);
-                p.close();
-                let path = p.finish().unwrap();
-                if m.liked {
-                    fill(&mut b, &path, &solid(c), t)
-                } else {
-                    line(&mut b, &path, &solid(c), 2., t)
-                }
-            } else if i == 1 && m.playing {
-                for dx in [-6., 2.] {
-                    fill(&mut b, &round(x + dx, y - 8., 4., 16., 1.), &solid(c), t)
-                }
-            } else {
-                let d = if i == 0 { -1. } else { 1. };
-                let e = if i == 1 { 9. } else { 6. };
-                p.move_to(x + d * e, y);
-                p.line_to(x - 6. * d, y - e);
-                p.line_to(x - 6. * d, y + e);
-                p.close();
-                fill(&mut b, &p.finish().unwrap(), &solid(c), t);
-                if i != 1 {
-                    fill(
-                        &mut b,
-                        &round(x + 7. * d - 1., y - 7., 2.5, 14., 1.),
-                        &solid(c),
-                        t,
-                    )
-                }
             }
         }
-        b
     }
 }
 
@@ -843,6 +850,7 @@ fn card_page(i: usize) -> usize {
     CARD_PAGES.get().get(i).copied().unwrap_or_default()
 }
 pub(crate) mod events;
+mod trends;
 pub(crate) fn clock_click(x: i32, y: i32) {
     if card_page(0) == 2 && (208..=390).contains(&x) && (107..=142).contains(&y) {
         events::toggle_timer();
@@ -853,7 +861,7 @@ pub(crate) fn clock_click(x: i32, y: i32) {
 pub(crate) fn cycle_card(i: usize) {
     let mut pages = CARD_PAGES.get();
     if let Some(page) = pages.get_mut(i) {
-        *page = (*page + 1) % [3, 4, 2][i];
+        *page = (*page + 1) % [3, 5, 2][i];
         CARD_PAGES.set(pages)
     }
 }
@@ -1009,6 +1017,7 @@ impl Fonts {
                     &multi(&stats.fans.map(|v| v.map(|n| n as i32)), "об/м"),
                 );
             }
+            (1, 4) => trends::thermal(self, b, &stats),
             (1, 3) => {
                 label(b, "Свободно", 72., 27., 16., PALE);
                 label(
@@ -1048,6 +1057,9 @@ impl Fonts {
                     label(b, "Нет данных о погоде", 206., 76., 16., PALE);
                     return;
                 };
+                if page == 5 {
+                    return trends::week(self, b, f, offline);
+                }
                 let d = &f.details;
                 if let Some(day) = page
                     .checked_sub(2)
@@ -1214,7 +1226,7 @@ impl Fonts {
 
 #[test]
 fn card_pages_wrap() {
-    for (i, count) in [3, 4, 2].into_iter().enumerate() {
+    for (i, count) in [3, 5, 2].into_iter().enumerate() {
         for n in 0..count {
             assert_eq!(card_page(i), n);
             cycle_card(i);
@@ -1256,6 +1268,7 @@ fn live_widget_pages() {
     assert_eq!(forecast.at.date(), crate::weather::now().date());
     assert!(forecast.details.periods.iter().all(|day| day.len() == 4));
     assert!(forecast.details.feels.is_some());
+    assert_eq!(forecast.details.extended.iter().flatten().count(), 4);
     assert_eq!(forecast.details.hours.len(), 6);
     assert_eq!(forecast.details.hourly_conditions.len(), 6);
     check_widget_pages(forecast, false);
@@ -1296,6 +1309,11 @@ fn check_widget_pages(forecast: Forecast, offline: bool) {
         card
     };
     let _overview = render(2);
+    for page in [1, 5, 0] {
+        weather_click(100, 30, Some(&forecast));
+        assert_eq!(card_page(2), page);
+        let _card = render(2);
+    }
     for (j, x) in [84, 206, 328].into_iter().enumerate() {
         weather_click(x, 95, Some(&forecast));
         if !offline {
@@ -1350,7 +1368,7 @@ thread_local! {
 }
 
 pub(crate) fn weather_animate(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
-    if card_page(2) != 0 {
+    if !matches!(card_page(2), 0 | 5) {
         return false;
     }
     let now = std::time::Instant::now();
@@ -1374,7 +1392,9 @@ pub(crate) fn weather_animate(hwnd: windows_sys::Win32::Foundation::HWND) -> boo
 pub(crate) fn weather_click(x: i32, y: i32, forecast: Option<&Forecast>) {
     let Some(f) = forecast else { return };
     let mut pages = CARD_PAGES.get();
-    pages[2] = if pages[2] != 0 {
+    pages[2] = if pages[2] == 1 {
+        5
+    } else if pages[2] != 0 {
         0
     } else if (60..144).contains(&y) && (22..390).contains(&x) {
         let n = if x < 145 {

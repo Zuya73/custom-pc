@@ -7,6 +7,10 @@ use windows_sys::Win32::{
 
 // One sample on opening the connections popup. Never ping an external host.
 pub(crate) fn gateway() -> Option<u32> {
+    probe().and_then(|(_, ms)| ms)
+}
+// Distinguish an unavailable route from a sent packet with no reply.
+pub(crate) fn probe() -> Option<(u32, Option<u32>)> {
     unsafe {
         let mut row: MIB_IPFORWARDROW = std::mem::zeroed();
         // Route lookup is local to the Windows routing table.
@@ -32,9 +36,16 @@ pub(crate) fn gateway() -> Option<u32> {
             std::mem::size_of_val(&buffer) as u32,
             400,
         );
+        let failed = n == 0 && windows_sys::Win32::Foundation::GetLastError() != 11010; // IP_REQ_TIMED_OUT
         IcmpCloseHandle(handle);
         let response = &*buffer.as_ptr().cast::<ICMP_ECHO_REPLY>();
-        (n != 0 && response.Status == 0).then_some(response.RoundTripTime)
+        if failed {
+            return None;
+        }
+        Some((
+            hop,
+            (n != 0 && response.Status == 0).then_some(response.RoundTripTime),
+        ))
     }
 }
 pub(crate) fn batteries() -> Vec<String> {

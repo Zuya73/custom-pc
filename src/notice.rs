@@ -10,6 +10,8 @@ pub struct Toast {
     layer: Layer,
     animation: Option<(Instant, Rect)>,
     alpha: u8,
+    base: Option<tiny_skia::Pixmap>,
+    step: u32,
 }
 impl Toast {
     pub fn new() -> Self {
@@ -17,11 +19,14 @@ impl Toast {
             layer: Layer::new("Neon · Событие", false),
             animation: None,
             alpha: 0,
+            base: None,
+            step: 0,
         }
     }
     pub fn hide(&mut self) {
         self.layer.hide();
         self.animation = None;
+        self.base = None;
     }
     pub fn show(&mut self, fonts: &Fonts, msg: &str) {
         let a = area();
@@ -30,6 +35,8 @@ impl Toast {
         if self.layer.upload(pos, &img, 1) {
             self.layer.place(pos, HWND_TOPMOST);
             self.alpha = 1;
+            self.base = Some(img);
+            self.step = 0;
             self.animation = Some((Instant::now(), pos));
         }
     }
@@ -53,7 +60,23 @@ impl Toast {
             ..r
         };
         let alpha = (ease * 255.).max(1.) as u8;
-        if self.alpha != alpha {
+        let step = (elapsed * 24.) as u32;
+        if self.step != step && crate::ui::animations_enabled() {
+            self.step = step;
+            if let Some(mut img) = self.base.clone() {
+                let w = 316. * (1. - elapsed / 4.5);
+                if w > 2. {
+                    draw::fill(
+                        &mut img,
+                        &draw::round(27., 66., w, 2., 1.),
+                        &draw::gradient(27., 0., 316., 0., &[draw::ICE, draw::LILAC, draw::PINK]),
+                        tiny_skia::Transform::identity(),
+                    );
+                }
+                self.layer.upload(pos, &img, alpha);
+                self.alpha = alpha;
+            }
+        } else if self.alpha != alpha {
             self.alpha = alpha;
             self.layer.present(pos, alpha);
         }

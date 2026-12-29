@@ -14,20 +14,47 @@ use windows_sys::Win32::{
 
 #[derive(Default, Clone)]
 struct Sample {
-    latency: Option<u32>,
+    ping: Probe,
+    games: Vec<sources::Game>,
+    discord: [Option<bool>; 2],
+    bin: Option<(u64, u64)>,
     batteries: Vec<String>,
     downloads: Option<Vec<(String, String)>>,
     notes: Vec<String>,
 }
 
+#[path = "extras_actions.rs"]
+mod actions;
+#[path = "extras_sources.rs"]
+mod sources;
+use actions::{Probe, State};
+const NAMES: [&str; 12] = [
+    "Сеть",
+    "Диски",
+    "Батареи",
+    "Загрузки",
+    "Игры",
+    "Заметки",
+    "Steam",
+    "Discord",
+    "Pomodoro",
+    "Быстрые действия",
+    "История музыки",
+    "Корзина",
+];
 pub struct Extras {
-    cards: [Layer; 6],
-    dirty: [bool; 6],
+    press: Option<(usize, POINT, i32, i32)>,
+    state: State,
+    fast: Instant,
+    placement: Instant,
+    front: bool,
+    cards: [Option<Layer>; 12],
+    dirty: [bool; 12],
     sample: Sample,
     pending: Option<Receiver<Sample>>,
     next: Instant,
     local_next: Instant,
-    enabled: [bool; 6],
+    enabled: [bool; 12],
     area: Rect,
     low: std::collections::BTreeSet<String>,
     messages: Vec<String>,
@@ -35,14 +62,18 @@ pub struct Extras {
 impl Extras {
     pub fn new() -> Self {
         Self {
-            cards: ["Сеть", "Диски", "Батареи", "Загрузки", "Игры", "Заметки"]
-                .map(|s| Layer::new(&format!("Neon Tokyo Rust · {s}"), true)),
-            dirty: [true; 6],
+            press: None,
+            state: State::default(),
+            fast: Instant::now(),
+            placement: Instant::now(),
+            front: false,
+            cards: std::array::from_fn(|_| None),
+            dirty: [true; 12],
             sample: Sample::default(),
             pending: None,
             next: Instant::now(),
             local_next: Instant::now(),
-            enabled: [false; 6],
+            enabled: [false; 12],
             area: Rect::default(),
             low: Default::default(),
             messages: Vec::new(),
@@ -52,19 +83,30 @@ impl Extras {
         std::mem::take(&mut self.messages)
     }
     pub fn repaint(&mut self) {
-        self.dirty = [true; 6];
+        self.dirty = [true; 12];
     }
     pub fn metrics(&mut self) {
         self.dirty[0] = true;
         self.dirty[1] = true;
         self.dirty[4] = true;
     }
-    pub fn down(&self, h: HWND, p: POINT, cfg: &Settings) -> Option<(usize, i32, i32)> {
-        let i = self.cards.iter().position(|c| c.hwnd == h)?;
+    pub fn down(&mut self, h: HWND, p: POINT, cfg: &Settings) -> Option<(usize, i32, i32)> {
+        self.press = None;
+        let i = self
+            .cards
+            .iter()
+            .position(|c| c.as_ref().is_some_and(|card| card.hwnd == h))?;
         let r = cfg.extra_pos[i]?;
+        self.press = Some((i, p, (p.x - r.x) * 412 / r.w, (p.y - r.y) * 154 / r.h));
         Some((4 + i, p.x - r.x, p.y - r.y))
     }
     pub fn drag(&mut self, i: usize, p: POINT, dx: i32, dy: i32, cfg: &mut Settings) {
+        if let Some((_, start, _, _)) = self.press {
+            if (start.x - p.x).abs() <= 3 && (start.y - p.y).abs() <= 3 {
+                return;
+            }
+            self.press = None;
+        }
         if let Some(old) = cfg.extra_pos[i] {
             let proposed = Rect {
                 x: p.x - dx,
@@ -74,7 +116,10 @@ impl Extras {
             let r = cfg.snap_widget(i + 4, proposed, work_for(proposed));
             if r != old {
                 cfg.extra_pos[i] = Some(r);
-                self.cards[i].place(r, HWND_TOP);
+                if let Some(card) = self.cards[i].as_mut() {
+                    card.place(r, HWND_TOP)
+                }
+                self.placement = Instant::now();
             }
         }
     }
@@ -82,7 +127,10 @@ impl Extras {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(data) => {
-                    self.dirty[0] |= self.sample.latency != data.latency;
+                    self.dirty[0] |= self.sample.ping != data.ping;
+                    self.dirty[6] |= self.sample.games != data.games;
+                    self.dirty[7] |= self.sample.discord != data.discord;
+                    self.dirty[11] |= self.sample.bin != data.bin;
                     self.dirty[2] |= self.sample.batteries != data.batteries;
                     if self.enabled[2] {
                         update_battery_alerts(&mut self.low, &data.batteries, &mut self.messages);
@@ -96,12 +144,16 @@ impl Extras {
                 Err(mpsc::TryRecvError::Empty) => return,
             }
         }
-        let [network, _, battery, downloads, _, notes] = self.enabled;
+        let [network, _, battery, downloads, _, notes, steam, discord, _, _, _, bin] = self.enabled;
         let now = Instant::now();
-        let local = (downloads || notes) && now >= self.local_next;
-        let remote = (network || battery) && now >= self.next;
-        if !local && !remote {
+        let fast = (network || discord) && now >= self.fast;
+        let local = (downloads || notes || bin) && now >= self.local_next;
+        let remote = (steam || battery) && now >= self.next;
+        if !local && !remote && !fast {
             return;
+        }
+        if fast {
+            self.fast = now + Duration::from_secs(4);
         }
         if remote {
             self.next = now + Duration::from_secs(30);
@@ -114,20 +166,25 @@ impl Extras {
         self.pending = Some(rx);
         std::thread::spawn(move || {
             if remote {
-                let latency = if network {
-                    crate::connections::gateway()
-                } else {
-                    None
-                };
-                let batteries = if battery {
-                    crate::connections::batteries()
-                } else {
-                    Vec::new()
-                };
-                sample.latency = latency;
-                sample.batteries = batteries;
+                if steam {
+                    sample.games = sources::games();
+                }
+                if battery {
+                    sample.batteries = crate::connections::batteries();
+                }
+            }
+            if fast {
+                if network {
+                    sample.ping.record(crate::connections::probe());
+                }
+                if discord {
+                    sample.discord = sources::discord();
+                }
             }
             if local {
+                if bin {
+                    sample.bin = sources::bin();
+                }
                 if downloads {
                     sample.downloads = downloads_folder().and_then(|path| latest(&path));
                 }
@@ -154,22 +211,36 @@ impl Extras {
             self.repaint();
             self.next = Instant::now();
             self.local_next = Instant::now();
+            self.fast = Instant::now();
         }
-        if self.enabled == [false; 6] {
+        self.dirty[8] |= self.state.timer.tick(Instant::now(), &mut self.messages);
+        if self.enabled == [false; 12] {
             if updated {
                 for card in &mut self.cards {
-                    card.hide();
+                    *card = None;
                 }
             }
             return;
         }
         self.poll();
-        for i in 0..6 {
+        // Keep Explorer recovery checks off the per-frame animation path.
+        let now = Instant::now();
+        let check = updated || self.front != front || now >= self.placement;
+        if check {
+            self.front = front;
+            self.placement = now + Duration::from_millis(250);
+        }
+        for (i, name) in NAMES.iter().enumerate() {
             if !self.enabled[i] {
-                self.cards[i].hide();
+                self.cards[i] = None;
                 continue;
             }
+            let card = self.cards[i]
+                .get_or_insert_with(|| Layer::new(&format!("Neon Tokyo Rust · {name}"), true));
             if drag == Some(i + 4) {
+                continue;
+            }
+            if !check && !self.dirty[i] && cfg.extra_pos[i].is_some() {
                 continue;
             }
             if self.dirty[i] || cfg.extra_pos[i].is_none() {
@@ -185,16 +256,33 @@ impl Extras {
                     _ => free_slot(cfg, area, i),
                 };
                 cfg.extra_pos[i] = Some(r);
-                let image = render(fonts, r, i, &stats, &self.sample);
-                self.dirty[i] = !self.cards[i].upload(r, &image, 255);
+                let image = render(fonts, r, i, &stats, &self.sample, &self.state);
+                self.dirty[i] = !card.upload(r, &image, 255);
             }
             if let Some(r) = cfg.extra_pos[i] {
-                self.cards[i].place(r, if front { HWND_TOP } else { HWND_BOTTOM });
+                card.place(r, if front { HWND_TOP } else { HWND_BOTTOM });
             }
         }
     }
 }
 
+pub(crate) fn layout(cfg: &Settings, area: Rect) -> [Rect; 12] {
+    let mut copy = cfg.clone();
+    for enabled in [true, false] {
+        for i in 0..12 {
+            if cfg.extra[i] != enabled {
+                continue;
+            }
+            let r = match cfg.extra_pos[i] {
+                Some(p) if p.w == cfg.panels[0].w && p.h == cfg.panels[0].h => p.fit(work_for(p)),
+                _ => free_slot(&copy, area, i),
+            };
+            copy.extra_pos[i] = Some(r);
+            copy.extra[i] = true;
+        }
+    }
+    copy.extra_pos.map(Option::unwrap_or_default)
+}
 fn free_slot(cfg: &Settings, area: Rect, index: usize) -> Rect {
     let base = cfg.panels[0];
     let step = base.h - (cfg.scale * 3 + 50) / 100;
@@ -232,7 +320,14 @@ fn free_slot(cfg: &Settings, area: Rect, index: usize) -> Rect {
     Rect::new(area.x, area.y + index as i32 * step, base.w, base.h).fit(area)
 }
 
-fn render(fonts: &Fonts, r: Rect, index: usize, stats: &Snapshot, sample: &Sample) -> Pixmap {
+fn render(
+    fonts: &Fonts,
+    r: Rect,
+    index: usize,
+    stats: &Snapshot,
+    sample: &Sample,
+    state: &State,
+) -> Pixmap {
     let mut b = crate::draw::card_background(r);
     let s = r.w as f32 / 412.;
     let t = Transform::from_scale(s, r.h as f32 / 154.);
@@ -241,23 +336,33 @@ fn render(fonts: &Fonts, r: Rect, index: usize, stats: &Snapshot, sample: &Sampl
     };
     label(
         &mut b,
-        ["СЕТЬ", "ДИСКИ", "ЗАРЯД", "ЗАГРУЗКИ", "ИГРЫ", "ЗАМЕТКИ"][index],
+        [
+            "СЕТЬ",
+            "ДИСКИ",
+            "ЗАРЯД",
+            "ЗАГРУЗКИ",
+            "ИГРЫ",
+            "ЗАМЕТКИ",
+            "STEAM",
+            "DISCORD",
+            "ФОКУС",
+            "ДЕЙСТВИЯ",
+            "МУЗЫКА",
+            "КОРЗИНА",
+        ][index],
         77.,
         29.,
         17.,
         WHITE,
     );
     let heading = match index {
-        0 => sample.latency.map_or_else(
-            || "Шлюз   ·   —".into(),
-            |ms| {
-                if ms == 0 {
-                    "Шлюз   ·   <1 мс".into()
-                } else {
-                    format!("Шлюз   ·   {ms} мс")
-                }
-            },
-        ),
+        0 => sample.ping.title(),
+        6 => "Последние  ·  запуск".into(),
+        7 => "Аудиосессии Windows".into(),
+        8 => state.timer.caption().into(),
+        9 => "Быстрый доступ".into(),
+        10 => state.title(),
+        11 => "Открыть  ›".into(),
         1 => "Свободно   /   Всего".into(),
         2 => "Bluetooth".into(),
         3 => "Последние файлы".into(),
@@ -274,6 +379,7 @@ fn render(fonts: &Fonts, r: Rect, index: usize, stats: &Snapshot, sample: &Sampl
         t,
     );
     match index {
+        6..=11 => state.draw(&mut b, fonts, index, sample),
         0 => {
             for (i, x) in [114., 298.].into_iter().enumerate() {
                 let color = [ICE, PINK][i];
@@ -291,16 +397,17 @@ fn render(fonts: &Fonts, r: Rect, index: usize, stats: &Snapshot, sample: &Sampl
                         (format!("{value:.1}").replace('.', ","), units)
                     },
                 );
-                label(&mut b, &amount, x, 84., 31., color);
+                label(&mut b, &amount, x, 71., 26., color);
                 label(
                     &mut b,
                     &format!("{}   ·   {units}", ["Приём", "Отдача"][i]),
                     x,
-                    121.,
+                    105.,
                     15.,
                     PALE,
                 );
             }
+            actions::network(&mut b, t, stats);
         }
         1 => {
             if stats.volumes[0].is_none() {
@@ -479,9 +586,11 @@ fn render(fonts: &Fonts, r: Rect, index: usize, stats: &Snapshot, sample: &Sampl
 fn free_slot_avoids_existing_cards() {
     let area = Rect::new(0, 0, 2560, 1392);
     let mut cfg = Settings::new(area);
-    cfg.extra = [true; 6];
-    for i in 0..6 {
+    cfg.extra = [true; 12];
+    let positions = layout(&cfg, area);
+    for (i, p) in positions.into_iter().enumerate() {
         let r = free_slot(&cfg, area, i);
+        assert_eq!(r, p);
         assert_eq!(r.x, area.right() - 412 * (1 + (4 + i as i32) / 9));
         assert_eq!(r.y, ((4 + i as i32) % 9) * 151);
         cfg.extra_pos[i] = Some(r);
@@ -495,18 +604,27 @@ fn preview_extra_cards() {
         return;
     };
     let fonts = Fonts::load().unwrap();
-    let mut image = Pixmap::new(824, 462).unwrap();
-    let stats = crate::metrics::Metrics::new().sample();
-    let sample = Sample {
-        latency: None,
+    let mut image = Pixmap::new(1648, 462).unwrap();
+    let mut stats = crate::metrics::Metrics::new().sample();
+    stats.traffic = std::array::from_fn(|i| {
+        Some([
+            10. + (i as f32 * 0.52).cos() * 6.,
+            8. + (i as f32 * 0.83).sin() * 7.,
+        ])
+    });
+    let mut sample = Sample {
+        discord: sources::discord(),
+        bin: sources::bin(),
         batteries: crate::connections::batteries(),
         downloads: Some(vec![("Пример.zip".into(), "17 МБ".into())]),
         notes: vec!["Образец заметки".into()],
+        ..Default::default()
     };
-    for i in 0..6 {
+    sample.ping.record(Some((1, Some(12))));
+    for i in 0..12 {
         for scale in [65, 100, 150] {
             let r = Rect::new(0, 0, (412 * scale + 50) / 100, (154 * scale + 50) / 100);
-            let card = render(&fonts, r, i, &stats, &sample);
+            let card = render(&fonts, r, i, &stats, &sample, &State::default());
             assert!(
                 card.pixel((r.w / 2) as u32, (r.h / 2) as u32)
                     .unwrap()

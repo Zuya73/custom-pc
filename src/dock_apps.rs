@@ -265,6 +265,13 @@ impl Preferences {
     }
 }
 impl App {
+    pub fn same_slot(&self, other: &Self) -> bool {
+        if self.link.is_some() {
+            self.link == other.link
+        } else {
+            self.window != 0 && self.window == other.window && self.pid == other.pid
+        }
+    }
     fn key(&self) -> Option<&PathBuf> {
         self.link.as_ref().or(self.target.as_ref())
     }
@@ -277,6 +284,33 @@ impl App {
     }
     pub fn group_count(&self) -> usize {
         self.siblings.len()
+    }
+    pub fn preview_neighbor(&self, current: HWND, back: bool) -> Option<HWND> {
+        let count = self.siblings.len();
+        if count < 2 {
+            return None;
+        }
+        let start = self
+            .siblings
+            .iter()
+            .position(|&id| id == current as usize)?;
+        (1..count)
+            .map(|d| self.siblings[(start + if back { count - d } else { d }) % count])
+            .find(|&id| belongs_to(id, self.pid))
+            .map(|id| id as HWND)
+    }
+    pub fn matches_preview(&self, h: HWND) -> bool {
+        let id = h as usize;
+        (id == self.window || self.siblings.contains(&id)) && belongs_to(id, self.pid)
+    }
+    pub fn preview_target(&self, h: HWND) -> Option<Self> {
+        let id = h as usize;
+        if !self.matches_preview(h) {
+            return None;
+        }
+        let mut target = self.clone();
+        target.window = id;
+        Some(target)
     }
     pub fn source(&self) -> Option<HWND> {
         valid(self).then_some(self.window as HWND)
@@ -492,11 +526,16 @@ impl Apps {
         }
         let _ = self.request.try_send((limit, self.prefs.clone()));
     }
+    #[cfg(test)]
     pub fn receive(&mut self, limit: usize) -> bool {
+        self.update(limit, |_, _| {})
+    }
+    pub fn update(&mut self, limit: usize, replace: impl FnOnce(&[App], &[App])) -> bool {
         if let Ok(mut next) = self.ready.try_recv() {
             next.truncate(limit);
             self.prefs.sort(&mut next);
             if next != self.list {
+                replace(&self.list, &next);
                 self.list = next;
                 return true;
             }
@@ -583,7 +622,7 @@ fn open(app: &App) {
         }
     }
 }
-fn focus(h: HWND) {
+pub(crate) fn focus(h: HWND) {
     unsafe {
         if IsIconic(h) != 0 {
             ShowWindowAsync(h, SW_RESTORE);

@@ -1,4 +1,6 @@
 //! Local Start menu. Never interpret a search string as an executable or a URI.
+#[path = "dock_calc.rs"]
+mod calc;
 use crate::{
     dock_apps::{self, App},
     draw::{
@@ -27,7 +29,7 @@ use windows_sys::Win32::UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL};
 pub const W: i32 = 704;
 pub const H: i32 = 688;
 const QUICK: [&str; 4] = [
-    "Документы",
+    "Избранное",
     "Параметры",
     "Диспетчер задач",
     "Все приложения",
@@ -192,6 +194,10 @@ fn rank(name: &str, query: &str) -> Option<u8> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hit {
+    Answer,
+    Favorite(usize),
+    RemoveFavorite(usize),
+    AddFolder,
     Folders,
     Search,
     Close,
@@ -227,6 +233,13 @@ enum View {
     Folder(String),
 }
 pub struct Launcher {
+    owner: windows_sys::Win32::Foundation::HWND,
+    tool: calc::Tool,
+    answer: Option<calc::Answer>,
+    favorites: bool,
+    dirs: Vec<PathBuf>,
+    favorite_index: usize,
+    picker: Option<Receiver<Option<PathBuf>>>,
     backdrop: Option<(bool, Pixmap)>,
     view: View,
     folders: Vec<(String, usize)>,
@@ -247,10 +260,98 @@ pub struct Launcher {
     recent: Vec<PathBuf>,
     power: Option<usize>,
 }
+fn pick_dir() -> Option<PathBuf> {
+    use windows::Win32::{
+        System::Com::*,
+        UI::Shell::{
+            FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+            SIGDN_FILESYSPATH,
+        },
+    };
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
+        let path = (|| {
+            let picker: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            picker
+                .SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
+                .ok()?;
+            picker.Show(None).ok()?;
+            let s = picker
+                .GetResult()
+                .ok()?
+                .GetDisplayName(SIGDN_FILESYSPATH)
+                .ok()?;
+            let path = PathBuf::from(OsString::from_wide(s.as_wide()));
+            CoTaskMemFree(Some(s.0.cast()));
+            Some(path)
+        })();
+        CoUninitialize();
+        path
+    }
+}
 impl Launcher {
+    fn favorite_file() -> PathBuf {
+        crate::config::folder().join("favorite-folders.json")
+    }
+    fn load_dirs(&mut self) {
+        self.dirs = fs::read(Self::favorite_file())
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Vec<PathBuf>>(&b).ok())
+            .unwrap_or_else(|| {
+                [CSIDL_PERSONAL, CSIDL_MYPICTURES, CSIDL_MYMUSIC]
+                    .into_iter()
+                    .filter_map(folder)
+                    .collect()
+            });
+        self.dirs.retain(|p| p.is_absolute());
+        self.dirs.truncate(8)
+    }
+    fn save_dirs(&mut self) {
+        let dir = crate::config::folder();
+        let tmp = dir.join("favorite-folders.tmp");
+        self.failed = (|| -> std::io::Result<()> {
+            fs::create_dir_all(dir)?;
+            fs::write(&tmp, serde_json::to_vec(&self.dirs)?)?;
+            fs::rename(tmp, Self::favorite_file())
+        })()
+        .is_err();
+    }
+    fn favorite_open(&mut self, i: usize) -> bool {
+        if let Some(path) = self.dirs.get(i) {
+            self.failed = !path.is_dir() || !open(path);
+            return !self.failed;
+        }
+        if self.picker.is_none() && self.dirs.len() < 8 {
+            let (tx, rx) = mpsc::channel();
+            self.picker = Some(rx);
+            thread::spawn(move || {
+                let _ = tx.send(pick_dir());
+            });
+            return true;
+        }
+        false
+    }
+    pub fn add_favorites(&mut self, dirs: Vec<PathBuf>) {
+        self.load_dirs();
+        for p in dirs {
+            if self.dirs.len() < 8 && p.is_absolute() && p.is_dir() && !self.dirs.contains(&p) {
+                self.dirs.push(p);
+            }
+        }
+        self.save_dirs();
+        self.dirty = true;
+    }
     pub fn new() -> Self {
         Self {
             backdrop: None,
+            owner: null_mut(),
+            tool: calc::Tool::default(),
+            answer: None,
+            favorites: false,
+            dirs: Vec::new(),
+            favorite_index: 0,
+            picker: None,
             view: View::All,
             folders: Vec::new(),
             acrylic: false,
@@ -271,7 +372,28 @@ impl Launcher {
             power: None,
         }
     }
+    pub fn bind(&mut self, owner: windows_sys::Win32::Foundation::HWND) {
+        self.owner = owner;
+    }
+    fn copy_answer(&mut self) {
+        if let Some(a) = self.answer.as_mut() {
+            if let Some(v) = a.value.as_deref() {
+                let ok = calc::copy(v, self.owner);
+                let note = if ok {
+                    "Скопировано"
+                } else {
+                    "Не удалось скопировать"
+                };
+                a.info = format!(
+                    "{}  •  {note}",
+                    a.info.split("  •  ").next().unwrap_or_default()
+                );
+                self.dirty = true;
+            }
+        }
+    }
     pub fn show(&mut self, search: bool) {
+        self.favorites = false;
         if self.scanned.elapsed() > Duration::from_secs(120) {
             self.updates = index();
             self.scanned = Instant::now();
@@ -293,6 +415,14 @@ impl Launcher {
         self.filter()
     }
     fn filter(&mut self) {
+        self.answer = self.tool.eval(&self.query);
+        if self.answer.is_some() {
+            self.results.clear();
+            self.dirty = true;
+            self.selected = 0;
+            self.failed = false;
+            return;
+        }
         if self.query.is_empty() && matches!(self.view, View::Folders) {
             let mut groups = std::collections::BTreeMap::new();
             for entry in &self.entries {
@@ -347,7 +477,23 @@ impl Launcher {
             * n;
         self.dirty = true;
     }
+    pub fn poll_picker(&mut self) {
+        if let Some(rx) = &self.picker {
+            match rx.try_recv() {
+                Ok(Some(path)) => {
+                    self.picker = None;
+                    self.add_favorites(vec![path]);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                _ => self.picker = None,
+            }
+        }
+    }
     pub fn tick(&mut self) -> bool {
+        if self.tool.tick() {
+            self.answer = self.tool.eval(&self.query);
+            self.dirty = true;
+        }
         while let Ok(update) = self.updates.try_recv() {
             match update {
                 Update::Index(entries) => {
@@ -393,6 +539,21 @@ impl Launcher {
         !self.failed
     }
     pub fn key(&mut self, vk: u32) -> bool {
+        if self.favorites {
+            self.dirty = true;
+            match vk {
+                0x1b | 8 => self.favorites = false,
+                0x26 => self.favorite_index = self.favorite_index.saturating_sub(1),
+                0x28 => self.favorite_index = (self.favorite_index + 1).min(self.dirs.len()),
+                0x0d => return self.favorite_open(self.favorite_index),
+                _ => {}
+            }
+            return false;
+        }
+        if vk == 0x0d && self.answer.is_some() {
+            self.copy_answer();
+            return false;
+        }
         if let Some(i) = self.power {
             self.dirty = true;
             match vk {
@@ -430,7 +591,11 @@ impl Launcher {
         false
     }
     pub fn character(&mut self, ch: char) {
-        if self.power.is_none() && !ch.is_control() && self.query.chars().count() < 96 {
+        if !self.favorites
+            && self.power.is_none()
+            && !ch.is_control()
+            && self.query.chars().count() < 96
+        {
             self.focus = true;
             self.query.push(ch);
             self.filter();
@@ -480,7 +645,20 @@ impl Launcher {
         self.failed = false;
         match hit {
             Some(Hit::Folders) => self.switch_folders(),
-            Some(Hit::Dismiss) => self.power = None,
+            Some(Hit::Dismiss) => {
+                self.power = None;
+                self.favorites = false;
+            }
+            Some(Hit::Favorite(i)) => return self.favorite_open(i),
+            Some(Hit::AddFolder) => return self.favorite_open(self.dirs.len()),
+            Some(Hit::RemoveFavorite(i)) => {
+                if i < self.dirs.len() {
+                    self.dirs.remove(i);
+                    self.favorite_index = self.favorite_index.min(self.dirs.len());
+                    self.save_dirs();
+                }
+            }
+            Some(Hit::Answer) => self.copy_answer(),
             Some(Hit::Power) => self.power = Some(0),
             Some(Hit::PowerAction(i)) => return self.invoke_power(i),
             Some(Hit::Center) => {
@@ -490,6 +668,11 @@ impl Launcher {
             Some(Hit::Quick(0)) if !self.query.trim().is_empty() => {
                 crate::search::files(&self.query);
                 return true;
+            }
+            Some(Hit::Quick(0)) => {
+                self.load_dirs();
+                self.favorites = true;
+                self.favorite_index = 0;
             }
             Some(Hit::Search) => self.focus = true,
             Some(Hit::Close) => return true,
@@ -583,7 +766,7 @@ impl Launcher {
             label(
                 &mut b,
                 fonts,
-                "Поиск приложений, файлов и настроек",
+                "Приложения, файлы, расчёты · 15 км в м · 100 USD в RUB",
                 (73, 47, 520),
                 16.,
                 MUTED,
@@ -687,7 +870,11 @@ impl Launcher {
                 View::Folder(s) => s.as_str(),
             }
         } else {
-            "Результаты поиска"
+            if self.answer.is_some() {
+                "Быстрый ответ"
+            } else {
+                "Результаты поиска"
+            }
         };
         label(
             &mut b,
@@ -702,7 +889,30 @@ impl Launcher {
                 hit(Hit::Page(d), r)
             })
         }
-        if self.results.is_empty() {
+        if let Some(a) = &self.answer {
+            let r = [30, 131, 644, 116];
+            let hot = hit(Hit::Answer, r);
+            tile(&mut b, r, hot, true);
+            if let Some(value) = &a.value {
+                label(
+                    &mut b,
+                    fonts,
+                    &format!("{value}  {}", a.suffix),
+                    (54, 169, 449),
+                    26.,
+                    WHITE,
+                );
+                label(
+                    &mut b,
+                    fonts,
+                    "Копировать  ↵",
+                    (516, 169, 145),
+                    15.,
+                    if hot { PINK } else { LILAC },
+                );
+            }
+            label(&mut b, fonts, &a.info, (54, 210, 595), 15., ICE);
+        } else if self.results.is_empty() {
             text(
                 &mut b,
                 &fonts.semibold,
@@ -822,7 +1032,7 @@ impl Launcher {
         if let Some(active) = self.power {
             hit(Hit::Dismiss, [0, 0, W, H]);
             fill(&mut b, &body, &solid([9, 5, 21, 130]), T);
-            let pop = round(420., 451., 254., 163., 16.);
+            let pop = round(410., 406., 264., 208., 18.);
             fill(
                 &mut b,
                 &pop,
@@ -836,6 +1046,13 @@ impl Launcher {
                 T,
             );
             line(&mut b, &pop, &edge(W as f32, H as f32), 1.3, T);
+            label(&mut b, fonts, "Питание", (434, 432, 192), 17., WHITE);
+            fill(
+                &mut b,
+                &round(432., 450., 210., 1., 0.5),
+                &edge(210., 1.),
+                T,
+            );
             for (i, name) in ["Заблокировать", "Перезагрузить", "Завершить работу"]
                 .iter()
                 .enumerate()
@@ -883,6 +1100,78 @@ impl Launcher {
                     if over { WHITE } else { PALE },
                 );
             }
+        }
+        if self.favorites {
+            hit(Hit::Dismiss, [0, 0, W, H]);
+            fill(&mut b, &body, &solid([9, 5, 21, 153]), T);
+            let top = 502 - self.dirs.len() as i32 * 49;
+            let panel = round(30., top as f32, 475., (610 - top) as f32, 18.);
+            fill(
+                &mut b,
+                &panel,
+                &gradient(
+                    30.,
+                    top as f32,
+                    475.,
+                    380.,
+                    &[[49, 29, 69, 255], [21, 13, 35, 255]],
+                ),
+                T,
+            );
+            line(&mut b, &panel, &edge(475., 380.), 1.3, T);
+            label(
+                &mut b,
+                fonts,
+                if self.failed {
+                    "Папка недоступна"
+                } else {
+                    "Избранные папки"
+                },
+                (54, top + 29, 355),
+                17.,
+                WHITE,
+            );
+            for (i, p) in self.dirs.iter().enumerate() {
+                let y = top + 54 + i as i32 * 49;
+                let r = [45, y, 389, 44];
+                let over = hit(Hit::Favorite(i), r);
+                tile(&mut b, r, over, i == self.favorite_index);
+                let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+                label(&mut b, fonts, &name, (59, y + 13, 360), 14., WHITE);
+                label(
+                    &mut b,
+                    fonts,
+                    &p.to_string_lossy(),
+                    (59, y + 32, 360),
+                    12.,
+                    PALE,
+                );
+                let over = hit(Hit::RemoveFavorite(i), [439, y, 48, 44]);
+                text(
+                    &mut b,
+                    &fonts.semibold,
+                    "×",
+                    (463., (y + 22) as f32),
+                    21.,
+                    0.,
+                    if over { PINK } else { LILAC },
+                );
+            }
+            let r = [45, 557, 443, 40];
+            let hot = self.dirs.len() < 8 && hit(Hit::AddFolder, r);
+            tile(&mut b, r, hot, self.favorite_index == self.dirs.len());
+            label(
+                &mut b,
+                fonts,
+                if self.dirs.len() < 8 {
+                    "+   Добавить папку"
+                } else {
+                    "8 из 8 папок  ·  × убирает из избранного"
+                },
+                (59, 577, 400),
+                14.,
+                ICE,
+            );
         }
         b
     }

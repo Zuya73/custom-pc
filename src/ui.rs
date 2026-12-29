@@ -31,6 +31,7 @@ pub fn open_center() {
 }
 const TRAY: u32 = WM_APP + 10;
 enum Event {
+    Shelf(bool),
     Switch(usize),
     Files(HWND, POINT, Vec<std::path::PathBuf>),
     Click(HWND, POINT),
@@ -101,6 +102,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_MOUSEWHEEL => Event::Key(h, if ((wp >> 16) as i16) > 0 { 0x21 } else { 0x22 }),
         OPEN_CENTER => Event::Center,
         crate::winkey::LAUNCH => Event::Launcher,
+        WM_HOTKEY if wp == 44 || wp == 45 => Event::Shelf(wp == 44),
         WM_HOTKEY if wp == 43 => Event::Center,
         WM_HOTKEY if wp == 41 => Event::Mode(PanelMode::Stock),
         WM_HOTKEY if wp == 42 => Event::Launcher,
@@ -195,6 +197,12 @@ fn popup(
             item(menu, 20, "Диспетчер задач", false);
             item(menu, 21, "Параметры Windows", false);
             item(menu, 22, "Проводник", false);
+            if cfg.shortcuts {
+                item(menu, 36, "Группы ярлыков\tCtrl+Alt+B", false);
+            }
+            if cfg.clipboard_history {
+                item(menu, 37, "История буфера\tCtrl+Alt+V", false);
+            }
             let sys = CreatePopupMenu();
             item(sys, 24, "Микшер громкости", false);
             item(sys, 25, "Bluetooth и устройства", false);
@@ -517,6 +525,9 @@ struct App {
     shell: Shell,
     others: crate::dock::Others,
     osd: crate::osd::Osd,
+    shelf: crate::shelf::Shelf,
+    indicators: crate::indicators::Indicators,
+    desktop: crate::desktop::Desktop,
     switcher: crate::switcher::Switcher,
     dock: crate::dock::Dock,
     audio: audio::Shared,
@@ -569,6 +580,9 @@ impl App {
             shell: Shell::new(),
             others: Default::default(),
             osd: crate::osd::Osd::new(),
+            shelf: Default::default(),
+            indicators: Default::default(),
+            desktop: Default::default(),
             switcher: crate::switcher::Switcher::new(),
             updater: Default::default(),
             dock,
@@ -705,6 +719,10 @@ impl App {
                     cfg.locked[i] = !cfg.locked[i]
                 }
             }
+            36 | 37 => {
+                self.shelf.show(cmd == 37, &self.fonts);
+                return;
+            }
             34 | 35 => {
                 if self.music.text_file(cmd == 34).is_err() {
                     self.notify("Добавьте текст трека через Блокнот");
@@ -820,7 +838,8 @@ impl App {
         self.save();
         self.repaint();
     }
-    fn panel_keys(&self) {
+    fn panel_keys(&mut self) {
+        self.shelf.bindings(self.widgets[0].hwnd, &self.cfg);
         let owner = self.widgets[0].hwnd;
         unsafe {
             UnregisterHotKey(owner, 41);
@@ -943,6 +962,33 @@ impl App {
                     self.switcher.input(cmd, &self.fonts)
                 }
             }
+            Event::Click(h, p) if self.indicators.owns(h) => {
+                if let Some(x) = self.indicators.press(p) {
+                    self.music.press(x, 118);
+                    self.render(3);
+                }
+            }
+            Event::Down(h, _) | Event::Menu(h) if self.indicators.owns(h) => {}
+            Event::Shelf(clip) => {
+                if !self.paused
+                    && (if clip {
+                        self.cfg.clipboard_history
+                    } else {
+                        self.cfg.shortcuts
+                    })
+                {
+                    self.shelf.show(clip, &self.fonts);
+                }
+            }
+            Event::Click(h, p) if self.shelf.owns(h) => self.shelf.click(p),
+            Event::Key(h, k) if self.shelf.owns(h) => self.shelf.key(k),
+            Event::Char(h, c) if self.shelf.owns(h) => self.shelf.character(c),
+            Event::Down(h, _) | Event::Menu(h) if self.shelf.owns(h) || self.osd.owns(h) => {}
+            Event::Click(h, _) if self.osd.owns(h) => {
+                self.osd.dismiss();
+                self.dock.outputs();
+            }
+            Event::Click(h, p) if self.extras.click(h, p) => {}
             Event::RightDown(..) => {}
             Event::Files(h, p, f) => self.others.route(h, &mut self.dock).files(h, p, f),
             Event::Center => self.center.show(&self.cfg, &self.fonts),
@@ -1111,6 +1157,13 @@ impl App {
         }
     }
     fn tick(&mut self) {
+        if crate::config::auto_scene(&mut self.cfg) {
+            self.apply_settings();
+            return;
+        }
+        if let Some(msg) = self.shelf.tick(&self.fonts) {
+            self.notify(msg);
+        }
         if let Some(msg) = self.updater.tick(self.cfg.auto_update) {
             self.notify(&msg)
         }
@@ -1129,6 +1182,8 @@ impl App {
             !self.music.track.title.is_empty(),
         );
         self.dock.acrylic = self.cfg.acrylic;
+        self.others.configure(&self.cfg);
+        self.dock.configure(&self.cfg);
         self.others.sync(
             self.cfg.panel_mode == PanelMode::Custom,
             self.cfg.acrylic,
@@ -1138,6 +1193,14 @@ impl App {
                 .filter(|_| self.cfg.hidden[2] && self.cfg.show_weather),
         );
         let paused = crate::shell::fullscreen(unsafe { GetForegroundWindow() });
+        self.desktop.tick(&self.cfg, paused);
+        self.indicators.tick(
+            &self.cfg,
+            &self.fonts,
+            &self.shell,
+            &self.music.track,
+            paused,
+        );
         let suspend = paused && self.cfg.game_mode;
         {
             let mut sound = self.audio.lock().unwrap();
@@ -1147,6 +1210,7 @@ impl App {
         if paused {
             if !suspend {
                 let _ = self.music.tick();
+                self.extras.track(&self.music.track);
                 if let Ok(stats) = self.metrics.try_recv() {
                     self.stats = stats;
                     self.extras.metrics();
@@ -1155,6 +1219,7 @@ impl App {
             if !self.paused {
                 self.guides.hide();
                 self.osd.hide();
+                self.shelf.close();
                 self.toast.hide();
                 self.win
                     .sync(crate::winkey::Keys::off(), self.widgets[0].hwnd);
@@ -1202,7 +1267,9 @@ impl App {
             self.render(1);
         }
         let track = self.music.track.key.clone();
-        if self.music.tick() {
+        let changed = self.music.tick();
+        self.extras.track(&self.music.track);
+        if changed {
             if self.music.track.key != track && !self.music.track.title.is_empty() {
                 self.dock
                     .notify(&format!("Музыка · {}", self.music.track.title));
@@ -1351,6 +1418,8 @@ pub fn run(fonts: draw::Fonts, smoke: bool) -> bool {
                 let animating = app.others.animate(&app.fonts)
                     | (!app.paused
                         && (app.toast.tick()
+                            | app.indicators.animate()
+                            | app.desktop.animate()
                             | app.animate_cards()
                             | app.dock.animate(&app.fonts)
                             | app.osd.tick(
@@ -1380,6 +1449,8 @@ pub fn run(fonts: draw::Fonts, smoke: bool) -> bool {
         UnregisterHotKey(owner, 41);
         UnregisterHotKey(owner, 42);
         UnregisterHotKey(owner, 43);
+        UnregisterHotKey(owner, 44);
+        UnregisterHotKey(owner, 45);
 
         if smoke {
             let sound = *app.audio.lock().unwrap();
