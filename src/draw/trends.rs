@@ -82,12 +82,16 @@ pub(super) fn week(fonts: &Fonts, b: &mut Pixmap, f: &Forecast, offline: bool) {
                 t,
             )
         }
+        let relative = fonts.options.relative_day(i);
         label(
             b,
-            &format!("{} {:02}", DAYS[weekday], date.day()),
+            &relative.map_or_else(
+                || format!("{} {:02}", DAYS[weekday], date.day()),
+                str::to_owned,
+            ),
             x,
             55.,
-            12.,
+            if relative.is_some() { 10.5 } else { 12. },
             if weekday >= 5 { PINK } else { PALE },
         );
         let day = if i < 3 {

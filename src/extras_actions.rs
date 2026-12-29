@@ -215,7 +215,7 @@ impl Extras {
     }
 }
 impl State {
-    fn remember(&mut self, t: &Track) -> bool {
+    pub(super) fn remember(&mut self, t: &Track) -> bool {
         if !t.playing
             || t.title.trim().is_empty()
             || self.tracks.front().is_some_and(|(a, b)| {
@@ -256,7 +256,14 @@ impl State {
                 }
                 for (i, g) in sample.games.iter().enumerate() {
                     let y = 69. + 28. * i as f32;
-                    label(b, "▶", 39., y, 13., PINK);
+                    // The Windows UI font can lack U+25B6. Keep the play mark
+                    // consistent in the live card and the settings preview.
+                    let mut mark = tiny_skia::PathBuilder::new();
+                    mark.move_to(35., y - 5.);
+                    mark.line_to(44., y);
+                    mark.line_to(35., y + 5.);
+                    mark.close();
+                    fill(b, &mark.finish().unwrap(), &solid(PINK), t);
                     label(b, &shorten(fonts, &g.name, s, 209.), 166., y, 15., WHITE);
                     let duration = match g.minutes {
                         Some(v) if v < 60 => format!("{v} мин"),

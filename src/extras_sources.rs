@@ -113,7 +113,7 @@ pub(super) struct Game {
     pub id: u32,
     pub name: String,
     pub minutes: Option<u32>,
-    last: u64,
+    pub(super) last: u64,
 }
 
 fn steam_dir() -> Option<(PathBuf, u32)> {

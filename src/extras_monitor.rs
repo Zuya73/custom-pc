@@ -13,9 +13,9 @@ pub(super) struct Processes {
 }
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Row {
-    name: String,
-    cpu: Option<u32>,
-    mib: u64,
+    pub(super) name: String,
+    pub(super) cpu: Option<u32>,
+    pub(super) mib: u64,
 }
 fn number(ft: FILETIME) -> u64 {
     (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)

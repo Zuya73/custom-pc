@@ -115,7 +115,7 @@ pub(super) fn decorated(
     fonts: &Fonts,
     render: impl FnOnce(&Fonts) -> Pixmap,
 ) -> Pixmap {
-    let mut b = render(&fonts.weight(cfg.widget_font[i]));
+    let mut b = render(&fonts.for_card(cfg, i));
     let t = Transform::from_scale(b.width() as f32 / 412., b.height() as f32 / 154.);
     let glow = cfg.widget_glow[i] as f32 / 100.;
     if glow > 0. {

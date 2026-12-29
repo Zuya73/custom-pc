@@ -4,7 +4,7 @@ use crate::draw::{circle, fill, gradient, line, solid, ICE, LILAC, PINK};
 use tiny_skia::{PathBuilder, Pixmap, Transform};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-fn hand(size: i32) -> Option<Pixmap> {
+pub(crate) fn hand(size: i32) -> Option<Pixmap> {
     let mut image = Pixmap::new(size as u32, size as u32)?;
     let t = Transform::from_scale(size as f32 / 32., size as f32 / 32.);
     let mut p = PathBuilder::new();
@@ -93,7 +93,7 @@ fn hotspot(id: SYSTEM_CURSOR_ID) -> (i32, i32) {
         _ => (16, 16),
     }
 }
-fn strokes(id: SYSTEM_CURSOR_ID, size: i32) -> Option<Pixmap> {
+pub(crate) fn strokes(id: SYSTEM_CURSOR_ID, size: i32) -> Option<Pixmap> {
     let mut image = if id == OCR_APPSTARTING {
         pointer_image(size)?
     } else {

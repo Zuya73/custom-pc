@@ -42,8 +42,15 @@ pub(crate) fn bass(levels: &crate::audio::Levels, cfg: &Settings) -> bool {
     last != next
 }
 impl Fonts {
-    pub(crate) fn weight(&self, choice: u8) -> Self {
+    pub(crate) fn for_card(&self, cfg: &Settings, i: usize) -> Self {
+        let choice = cfg.widget_font[i];
         Self {
+            options: CardOptions {
+                clock_12h: cfg.clock_12h,
+                short_date: cfg.short_date,
+                relative_days: cfg.relative_days,
+                hide_cover: cfg.hide_cover,
+            },
             light: if choice == 1 {
                 self.semibold.clone()
             } else {

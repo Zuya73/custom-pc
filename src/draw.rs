@@ -104,7 +104,32 @@ pub fn local() -> NaiveDateTime {
 }
 mod feedback;
 pub(crate) use feedback::{alpha, bass};
+#[derive(Clone, Copy, Default)]
+struct CardOptions {
+    clock_12h: bool,
+    short_date: bool,
+    relative_days: bool,
+    hide_cover: bool,
+}
+impl CardOptions {
+    fn relative_day(self, index: usize) -> Option<&'static str> {
+        match (self.relative_days, index) {
+            (true, 0) => Some("Сегодня"),
+            (true, 1) => Some("Завтра"),
+            _ => None,
+        }
+    }
+    fn clock_hour(self, now: NaiveDateTime) -> (u32, Option<&'static str>) {
+        if self.clock_12h {
+            let (pm, hour) = now.hour12();
+            (hour, Some(if pm { "PM" } else { "AM" }))
+        } else {
+            (now.hour(), None)
+        }
+    }
+}
 pub struct Fonts {
+    options: CardOptions,
     pub(crate) light: std::sync::Arc<Font>,
     pub(crate) semibold: std::sync::Arc<Font>,
 }
@@ -124,6 +149,7 @@ impl Fonts {
             let light = s.spawn(|| get("segoeuil.ttf"));
             let semibold = get("seguisb.ttf")?;
             Some(Self {
+                options: CardOptions::default(),
                 light: light.join().ok()??.into(),
                 semibold: semibold.into(),
             })
@@ -151,6 +177,18 @@ impl Fonts {
         data: Option<&Forecast>,
         offline: bool,
     ) -> Pixmap {
+        self.card_frame(i, r, stats, data, offline, None)
+    }
+    // A settings preview must never show a live calendar, event or alternate page.
+    pub(crate) fn card_frame(
+        &self,
+        i: usize,
+        r: BoxPx,
+        stats: crate::metrics::Snapshot,
+        data: Option<&Forecast>,
+        offline: bool,
+        preview: Option<NaiveDateTime>,
+    ) -> Pixmap {
         let mut b = card_background(r);
         let s = r.w as f32 / 412.;
         let t = Transform::from_scale(s, r.h as f32 / 154.);
@@ -169,32 +207,47 @@ impl Fonts {
             };
             text(b, font, txt, (x * s, y * s), size * s, spacing * s, c);
         };
-        let page = card_page(i);
+        let page = if preview.is_some() { 0 } else { card_page(i) };
         if page > 0 {
             self.extra_card(&mut b, i, page, stats, data, offline);
             return b;
         }
         match i {
             0 => {
-                let now = local();
-                label(&mut b, &format!("{:02}", now.hour()), 125., 59., 94., WHITE);
+                let now = preview.unwrap_or_else(local);
+                let (hour, suffix) = self.options.clock_hour(now);
+                let shift = if suffix.is_some() { 20. } else { 0. };
+                label(&mut b, &format!("{hour:02}"), 125. - shift, 59., 94., WHITE);
                 label(
                     &mut b,
                     &format!("{:02}", now.minute()),
-                    287.,
+                    287. - shift,
                     59.,
                     94.,
                     WHITE,
                 );
                 for y in [47., 74.] {
-                    circle(&mut b, 206., y, 4., PINK, t)
+                    circle(&mut b, 206. - shift, y, 4., PINK, t)
                 }
-                let date = format!(
-                    "{}  /  {:02} {}",
-                    DAYS[now.weekday().num_days_from_monday() as usize],
-                    now.day(),
-                    MONTHS[now.month0() as usize].to_uppercase()
-                );
+                if let Some(period) = suffix {
+                    fill(
+                        &mut b,
+                        &round(332., 47., 49., 26., 9.),
+                        &solid([176, 129, 244, 48]),
+                        t,
+                    );
+                    label(&mut b, period, 356.5, 60., 14., LILAC);
+                }
+                let date = if self.options.short_date {
+                    now.format("%d.%m.%Y").to_string()
+                } else {
+                    format!(
+                        "{}  /  {:02} {}",
+                        DAYS[now.weekday().num_days_from_monday() as usize],
+                        now.day(),
+                        MONTHS[now.month0() as usize].to_uppercase()
+                    )
+                };
                 label(&mut b, &date, 206., 113., 20., PALE);
                 fill(
                     &mut b,
@@ -260,7 +313,12 @@ impl Fonts {
             _ => {
                 if let Some(f) = data {
                     let c = f.condition.to_lowercase();
-                    let phase = WEATHER_FRAME.get() as f32 * std::f32::consts::TAU / 16.;
+                    let frame = if preview.is_some() {
+                        0
+                    } else {
+                        WEATHER_FRAME.get()
+                    };
+                    let phase = frame as f32 * std::f32::consts::TAU / 16.;
                     let shift = phase.sin() * 2.;
                     let clear = c.contains("ясно") || c.contains("малообл");
                     if clear {
@@ -347,10 +405,15 @@ impl Fonts {
                         let x = 84. + 122. * j as f32;
                         label(
                             &mut b,
-                            &format!(
-                                "{} {}",
-                                DAYS[a.weekday().num_days_from_monday() as usize],
-                                a.format("%d.%m")
+                            &self.options.relative_day(j).map_or_else(
+                                || {
+                                    format!(
+                                        "{} {}",
+                                        DAYS[a.weekday().num_days_from_monday() as usize],
+                                        a.format("%d.%m")
+                                    )
+                                },
+                                str::to_owned,
                             ),
                             x,
                             78.,
@@ -410,6 +473,9 @@ pub(crate) fn meters(b: &mut Pixmap, values: [f32; 3]) {
     if card_page(1) != 0 {
         return;
     }
+    usage_bars(b, values)
+}
+pub(crate) fn usage_bars(b: &mut Pixmap, values: [f32; 3]) {
     let t = Transform::from_scale(b.width() as f32 / 412., b.height() as f32 / 154.);
     for (j, v) in values.into_iter().enumerate() {
         if v <= 0. {
@@ -608,7 +674,10 @@ impl Fonts {
         let mut b = card_background(r);
         let s = r.w as f32 / 412.;
         let t = Transform::from_scale(s, r.h as f32 / 154.);
-        if let Some(colors) = cover_colors(&m.art) {
+        if let Some(colors) = (!self.options.hide_cover)
+            .then(|| cover_colors(&m.art))
+            .flatten()
+        {
             let bg = round(5., 5., 402., 144., 17.);
             // Album colors are image content, independent of the UI accent.
             let stops = colors
@@ -639,7 +708,7 @@ impl Fonts {
         }
         let (center, available) = if m.lines.is_some() {
             (206., 364.)
-        } else if let Some(album) = &m.cover {
+        } else if let Some(album) = m.cover.as_ref().filter(|_| !self.options.hide_cover) {
             let ratio = 58. / album.width() as f32;
             b.draw_pixmap(
                 0,
@@ -933,7 +1002,12 @@ impl Fonts {
                     LILAC,
                 );
                 label(b, &d.year().to_string(), 80., 78., 28., WHITE);
-                label(b, &d.format("%H:%M").to_string(), 80., 111., 17., PINK);
+                let clock = if self.options.clock_12h {
+                    "%I:%M %p"
+                } else {
+                    "%H:%M"
+                };
+                label(b, &d.format(clock).to_string(), 80., 111., 17., PINK);
                 for (n, name) in DAYS.iter().enumerate() {
                     label(
                         b,
@@ -1082,7 +1156,10 @@ impl Fonts {
                     let weekday = DAYS[date.weekday().num_days_from_monday() as usize];
                     label(
                         b,
-                        &format!("{weekday}   {}", date.format("%d.%m")),
+                        &self.options.relative_day(day).map_or_else(
+                            || format!("{weekday}   {}", date.format("%d.%m")),
+                            str::to_owned,
+                        ),
                         68.,
                         27.,
                         16.,
@@ -1237,6 +1314,31 @@ impl Fonts {
     }
 }
 
+#[test]
+fn clock_noon_midnight_and_relative_dates() {
+    let at = chrono::NaiveDate::from_ymd_opt(2026, 3, 20)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap();
+    let options = CardOptions {
+        clock_12h: true,
+        relative_days: true,
+        ..Default::default()
+    };
+    assert_eq!(options.clock_hour(at), (12, Some("AM")));
+    assert_eq!(
+        options.clock_hour(at + Duration::hours(12)),
+        (12, Some("PM"))
+    );
+    assert_eq!(
+        options.clock_hour(at + Duration::hours(23)),
+        (11, Some("PM"))
+    );
+    assert_eq!(CardOptions::default().clock_hour(at), (0, None));
+    assert_eq!(options.relative_day(0), Some("Сегодня"));
+    assert_eq!(options.relative_day(1), Some("Завтра"));
+    assert_eq!(options.relative_day(2), None);
+}
 #[test]
 fn card_pages_wrap() {
     for (i, count) in [3, 5, 2].into_iter().enumerate() {

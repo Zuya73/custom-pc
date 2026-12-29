@@ -203,6 +203,158 @@ fn scene([ice, lilac, pink]: [Ink; 3]) -> Pixmap {
     }
     b
 }
+// Compact composition for the inspector. Keep the centre clear for the clock
+// and reflect only the skyline, not the overlaid Windows UI.
+pub(crate) fn sample(f: &crate::draw::Fonts) -> Pixmap {
+    use crate::draw::{text, ICE, LILAC, PINK, WHITE};
+    use tiny_skia::{GradientStop, LinearGradient, Paint, Point, SpreadMode};
+    let [ice, lilac, pink] = [ICE, LILAC, PINK].map(crate::palette::map);
+    let night = [7, 6, 23, 255];
+    let mut b = Pixmap::new(412, 150).unwrap();
+    let mut rng = Rng(654315);
+    let gradient = |top: f32, bottom: f32, a: Ink, z: Ink| {
+        let stop =
+            |t, [r, g, b, a]: Ink| GradientStop::new(t, tiny_skia::Color::from_rgba8(r, g, b, a));
+        Paint {
+            shader: LinearGradient::new(
+                Point::from_xy(0., top),
+                Point::from_xy(0., bottom),
+                vec![stop(0., a), stop(1., z)],
+                SpreadMode::Pad,
+                Transform::identity(),
+            )
+            .unwrap(),
+            ..Default::default()
+        }
+    };
+    let identity = Transform::identity();
+    b.fill_rect(
+        tiny_skia::Rect::from_xywh(0., 0., 412., 150.).unwrap(),
+        &gradient(5., 114., night, mix(night, lilac, 0.68)),
+        identity,
+        None,
+    );
+    for _ in 0..107 {
+        let mut star = ice;
+        star[3] = (30 + rng.n(135)) as u8;
+        rect(&mut b, rng.n(412), rng.n(80), 1, 1, star);
+    }
+    let sun = Point::from_xy(305., 62.);
+    let halo = |t, alpha| {
+        GradientStop::new(
+            t,
+            tiny_skia::Color::from_rgba8(pink[0], pink[1], pink[2], alpha),
+        )
+    };
+    let bloom = Paint {
+        shader: tiny_skia::RadialGradient::new(
+            sun,
+            sun,
+            86.,
+            vec![halo(0., 195), halo(0.39, 136), halo(0.7, 43), halo(1., 0)],
+            SpreadMode::Pad,
+            identity,
+        )
+        .unwrap(),
+        ..Default::default()
+    };
+    b.fill_path(
+        &PathBuilder::from_circle(305., 62., 86.).unwrap(),
+        &bloom,
+        tiny_skia::FillRule::Winding,
+        identity,
+        None,
+    );
+    b.fill_path(
+        &PathBuilder::from_circle(305., 62., 34.).unwrap(),
+        &gradient(28., 78., mix(ice, WHITE, 0.7), pink),
+        tiny_skia::FillRule::Winding,
+        identity,
+        None,
+    );
+    for i in 0..7 {
+        let dy = 5 * i - 7;
+        let width = (1156. - (dy * dy) as f32).sqrt().round() as i32;
+        rect(
+            &mut b,
+            305 - width,
+            62 + dy,
+            width * 2,
+            1 + i / 3,
+            mix(night, pink, 0.39),
+        );
+    }
+    for depth in 0..3 {
+        let mut x = -7;
+        while x < 412 {
+            let w = 6 + depth * 4 + rng.n(8);
+            let edge = !(100..350).contains(&x);
+            let y = 83 + depth * 9 - rng.n(13) - if edge { rng.n(47) } else { 0 };
+            let glow = [ice, lilac, pink][rng.n(3) as usize];
+            let body = mix(night, lilac, 0.24 - depth as f32 * 0.11);
+            rect(&mut b, x, y, w, 111 - y, body);
+            rect(&mut b, x, y, w / 3, 111 - y, mix(body, night, 0.55));
+            if rng.n(3) == 0 {
+                rect(&mut b, x + w / 2, y - 9, 1, 9, body);
+                rect(&mut b, x + w / 2, y - 10, 1, 1, glow);
+                rect(&mut b, x, y, w, 1, mix(body, glow, 0.58));
+            }
+            for row in (y + 3..110).step_by(4) {
+                for col in (x + 2..x + w - 1).step_by(3) {
+                    if rng.n(5) == 0 {
+                        rect(
+                            &mut b,
+                            col,
+                            row,
+                            2,
+                            1,
+                            mix(body, glow, 0.35 + rng.n(65) as f32 / 100.),
+                        );
+                    }
+                }
+            }
+            x += w;
+        }
+    }
+    for d in 0..39 {
+        let mut dx = 0;
+        for x in 0..412 {
+            if rng.n(10) == 0 {
+                dx = rng.n(5 + d / 3) - 2 - d / 6
+            }
+            let source = ((110 - d * 2) * 412 + (x + dx).clamp(0, 411)) as usize * 4;
+            let c: Ink = b.data()[source..source + 4].try_into().unwrap();
+            let out = mix(night, c, 0.73 - d as f32 * 0.014);
+            let offset = ((111 + d) * 412 + x) as usize * 4;
+            b.data_mut()[offset..offset + 4].copy_from_slice(&out);
+        }
+    }
+    text(&mut b, &f.light, "20:45", (206., 30.), 38., 0., WHITE);
+    text(
+        &mut b,
+        &f.semibold,
+        "пятница, 20 марта",
+        (206., 57.),
+        12.,
+        0.,
+        WHITE,
+    );
+    b
+}
+#[test]
+#[ignore = "renders only the small preview using Windows fonts"]
+fn lock_art_sample() {
+    let f = crate::draw::Fonts::load().unwrap();
+    let image = sample(&f);
+    assert_eq!((image.width(), image.height()), (412, 150));
+    assert_eq!(image.data(), sample(&f).data());
+    assert!(image.pixels().iter().all(|p| p.alpha() == 255));
+    if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
+        image
+            .save_png(std::path::PathBuf::from(dir).join("lock-sample.png"))
+            .unwrap();
+    }
+}
 pub fn choose(colors: [Ink; 3]) -> Result<String, String> {
     use windows_sys::core::w;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;

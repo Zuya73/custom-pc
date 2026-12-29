@@ -185,6 +185,20 @@ pub fn select(cfg: &Settings, cover: Option<[u8; 3]>, wall: Option<[u8; 3]>) -> 
     THEME.set(next);
     true
 }
+// Isolate the simulated scenario from the desktop and any running palette fade.
+pub(crate) fn preview<T>(cfg: &Settings, paint: impl FnOnce() -> T) -> T {
+    struct Restore(Style);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            THEME.set(self.0);
+        }
+    }
+    let save = Restore(THEME.get());
+    let mut snapshot = cfg.clone();
+    snapshot.animations = false;
+    select(&snapshot, save.0.color, save.0.color);
+    paint()
+}
 pub fn radius(r: f32) -> f32 {
     // Keep fine strokes, audio bars and small circular details intact.
     if r < 9. {
@@ -434,7 +448,7 @@ fn all_themes_keep_text_legible() {
 }
 
 #[path = "system_cursor.rs"]
-mod system_cursor;
+pub(crate) mod system_cursor;
 pub use system_cursor::CursorSession;
 
 // Cached local cursors are owned by Neon. System roles always use fresh handles.
@@ -449,7 +463,7 @@ impl Drop for Pointer {
         }
     }
 }
-fn pointer_image(size: i32) -> Option<tiny_skia::Pixmap> {
+pub(crate) fn pointer_image(size: i32) -> Option<tiny_skia::Pixmap> {
     use crate::draw::{fill, gradient, line, solid, ICE, LILAC, PINK};
     use tiny_skia::{PathBuilder, Transform};
     let mut image = tiny_skia::Pixmap::new(size as u32, size as u32)?;

@@ -26,6 +26,9 @@ struct Sample {
 
 #[path = "extras_actions.rs"]
 mod actions;
+#[path = "card_sample.rs"]
+mod samples;
+pub(crate) use samples::card_sample;
 #[path = "extras_game.rs"]
 mod game;
 #[path = "extras_monitor.rs"]

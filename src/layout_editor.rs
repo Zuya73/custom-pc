@@ -112,7 +112,7 @@ pub(super) struct Editor {
     drag: Option<(i32, i32, Rect)>,
 }
 impl Editor {
-    fn selected(&self, s: &Settings) -> Option<usize> {
+    pub(super) fn selected(&self, s: &Settings) -> Option<usize> {
         if visible(s, self.current) {
             Some(self.current)
         } else {
@@ -334,37 +334,7 @@ impl Editor {
         label(b, f, &caption, 231, 450, 13., PALE);
     }
 }
-pub(super) fn dock(b: &mut Pixmap, s: &Settings) {
-    let h = s.dock_height;
-    let w = s.dock_width;
-    let x = 235 + s.dock_margin;
-    let y = 437 - h / 2;
-    let t = Transform::identity();
-    let panel = round(x as f32, y as f32, (w * 6) as f32, h as f32, 15.);
-    fill(b, &panel, &solid([22, 13, 35, 255]), t);
-    line(b, &panel, &edge(W as f32, H as f32), 1.3, t);
-    for (i, c) in [ICE, LILAC, PINK, WHITE, ICE, LILAC]
-        .into_iter()
-        .enumerate()
-    {
-        let cx = x + w * i as i32 + w / 2;
-        if i == 0 {
-            for dx in [-10, 1] {
-                for dy in [-10, 1] {
-                    tile(b, cx + dx, 437 + dy, 9, 9, c);
-                }
-            }
-        } else {
-            circle(b, cx as f32, 437., 10., c, t);
-            circle(b, cx as f32, 437., 5., [24, 15, 37, 255], t);
-        }
-    }
-    let right = 722 - s.dock_margin;
-    tile(b, right - 72, y, 72, h, [54, 36, 77, 230]);
-    for i in 0..3 {
-        circle(b, (right - 54 + i * 18) as f32, 437., 3., PALE, t);
-    }
-}
+
 pub(super) fn scenario(b: &mut Pixmap, f: &Fonts, s: &Settings) {
     let i = s.scene as usize;
     let app = std::path::Path::new(&s.scene_apps[i])
@@ -533,84 +503,6 @@ impl Frames {
     }
 }
 
-pub(super) fn preview(b: &mut Pixmap, f: &Fonts, cfg: &Settings, i: usize) {
-    let t = Transform::identity();
-    let x = 239.;
-    let y = 426.;
-    let alpha = cfg.widget_alpha[i] as f32 / 100.;
-    for q in 0..5 {
-        for j in 0..11 {
-            tile(
-                b,
-                226 + 25 * j,
-                414 + 23 * q,
-                24,
-                22,
-                if (j + q) % 2 == 0 {
-                    [68, 54, 93, 155]
-                } else {
-                    [105, 82, 130, 130]
-                },
-            );
-        }
-    }
-    let shape = round(x, y, 250., 89., 16.);
-    for n in (1..=7).rev() {
-        let opacity = (cfg.widget_glow[i] as f32 * (8 - n) as f32 * 0.05) as u8;
-        if opacity != 0 {
-            let mut ink = LILAC;
-            ink[3] = opacity;
-            line(b, &shape, &solid(ink), n as f32 * 3., t);
-        }
-    }
-    fill(
-        b,
-        &shape,
-        &gradient(
-            x,
-            y,
-            250.,
-            89.,
-            &[
-                [40, 22, 57, (236. * alpha) as u8],
-                [16, 11, 30, (242. * alpha) as u8],
-            ],
-        ),
-        t,
-    );
-    line(b, &shape, &edge(250., 89.), 1.4, t);
-    let font = if cfg.widget_font[i] == 2 || (cfg.widget_font[i] == 0 && i == 0) {
-        &f.light
-    } else {
-        &f.semibold
-    };
-    text(b, font, LABELS[i], (364., 456.), 24., 0., WHITE);
-    text(b, font, "12 : 48", (364., 489.), 16., 1., ICE);
-    label(b, f, "Предпросмотр", 518, 433, 15., LILAC);
-    let stack = cfg.stacks[i];
-    let detail = if stack == 0 {
-        "Без стопки".into()
-    } else {
-        format!(
-            "В стопке  ·  {}",
-            cfg.stacks.iter().filter(|&&id| id == stack).count()
-        )
-    };
-    label(b, f, &detail, 518, 463, 14., WHITE);
-    label(
-        b,
-        f,
-        if visible(cfg, i) {
-            "Карточка включена"
-        } else {
-            "Карточка выключена"
-        },
-        518,
-        493,
-        13.,
-        MUTED,
-    );
-}
 #[test]
 fn frame_history_is_bounded_and_ignores_invalid_samples() {
     let mut frames = Frames::default();

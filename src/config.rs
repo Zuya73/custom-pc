@@ -123,6 +123,14 @@ fn game_key(path: &str) -> String {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Settings {
     #[serde(default)]
+    pub clock_12h: bool,
+    #[serde(default)]
+    pub short_date: bool,
+    #[serde(default)]
+    pub relative_days: bool,
+    #[serde(default)]
+    pub hide_cover: bool,
+    #[serde(default)]
     pub game_profiles: std::collections::BTreeMap<String, GameOptions>,
     #[serde(default = "enabled")]
     pub dock_effects: bool,
@@ -255,6 +263,10 @@ pub struct Settings {
 impl Settings {
     pub fn new(area: Rect) -> Self {
         let mut s = Settings {
+            clock_12h: false,
+            short_date: false,
+            relative_days: false,
+            hide_cover: false,
             dock_effects: true,
             focus_border: true,
             sound_fx: false,

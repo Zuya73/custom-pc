@@ -16,11 +16,17 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+#[path = "effect_sample.rs"]
+mod effect_sample;
+#[path = "inspector.rs"]
+mod inspector;
 #[path = "layout_editor.rs"]
 mod layout_editor;
+#[path = "panel_sample.rs"]
+mod panel_sample;
 #[path = "theme_file.rs"]
 mod theme_file;
-const W: i32 = 752;
+const W: i32 = 1190;
 const H: i32 = 602;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -89,6 +95,11 @@ const MUTED: Ink = [184, 170, 208, 255];
 enum Action {
     SyncRefresh,
     PickCard,
+    Lock(usize),
+    ClockFormat,
+    DateFormat,
+    DayNames,
+    Cover,
     Weight,
     Glow,
     Alpha,
@@ -579,6 +590,11 @@ impl Session {
             GameHud => s.game_hud = !s.game_hud,
             SoundFx => s.sound_fx = !s.sound_fx,
             SoundVolume => s.sound_volume = step(s.sound_volume, 5, 0, 100),
+            Lock(i) => s.locked[i] = !s.locked[i],
+            ClockFormat => s.clock_12h = !s.clock_12h,
+            DateFormat => s.short_date = !s.short_date,
+            DayNames => s.relative_days = !s.relative_days,
+            Cover => s.hide_cover = !s.hide_cover,
             PickCard => self.card = (self.card as i32 + dir).rem_euclid(19) as usize,
             Weight => {
                 s.widget_font[self.card] =
@@ -754,15 +770,17 @@ impl Session {
         initial != *s
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hit {
     Close,
     Tab(usize),
     Row(usize, i32),
+    Inspect(usize),
+    Page(usize),
 }
 
 fn hit(x: i32, y: i32, list: &[Row]) -> Option<Hit> {
-    if (698..740).contains(&x) && (13..55).contains(&y) {
+    if (W - 55..W - 11).contains(&x) && (13..55).contains(&y) {
         return Some(Hit::Close);
     }
     if (16..193).contains(&x) && y >= 78 {
@@ -775,6 +793,13 @@ fn hit(x: i32, y: i32, list: &[Row]) -> Option<Hit> {
         let i = ((y - 90) / 53) as usize;
         if (y - 90) % 53 < 48 {
             let item = list.get(i)?;
+            let start = match item.2 {
+                Control::Toggle(_) => 657,
+                Control::Button(_) | Control::Step(_) => 543,
+            };
+            if x < start || (matches!(item.2, Control::Step(_)) && (588..676).contains(&x)) {
+                return Some(Hit::Inspect(i));
+            }
             return Some(Hit::Row(
                 i,
                 if matches!(item.2, Control::Step(_)) && x < 588 {
@@ -908,27 +933,43 @@ fn grid_preview(b: &mut Pixmap, f: &Fonts, cfg: &Settings) {
     );
 }
 struct View {
+    cache: inspector::Cache,
     usage: layout_editor::Usage,
     diag: Diagnostics,
     session: Session,
     tab: usize,
     focus: Option<usize>,
     hover: Option<Hit>,
+    selected: usize,
+    page: usize,
 }
 impl View {
     fn new(cfg: &Settings) -> Self {
         Self {
+            cache: Default::default(),
             usage: Default::default(),
             diag: Diagnostics::default(),
             session: Session::new(cfg),
             tab: 0,
             focus: None,
             hover: None,
+            selected: 0,
+            page: 0,
         }
     }
     fn select(&mut self, tab: usize) {
         self.session.editor.cancel();
         self.tab = tab;
+        self.selected = usize::from(tab == 2);
+        self.page = 0;
+        self.hover = None;
+        match tab {
+            2 => self.session.card = 0,
+            10 => self.session.card = 4,
+            13 => self.session.card = 10,
+            19 => self.session.card = 16,
+            _ => {}
+        }
         self.focus = None;
         self.session.clear();
     }
@@ -1028,13 +1069,23 @@ impl View {
         label(&mut b, f, TABS[self.tab], 229, 32, 23., WHITE);
         label(&mut b, f, HINTS[self.tab], 230, 62, 14., MUTED);
         if self.hover == Some(Hit::Close) {
-            tile(&mut b, 701, 16, 36, 36, [161, 52, 111, 225]);
+            tile(&mut b, W - 51, 16, 36, 36, [161, 52, 111, 225]);
         }
-        text(&mut b, &f.semibold, "×", (719., 32.), 23., 0., PALE);
+        text(
+            &mut b,
+            &f.semibold,
+            "×",
+            ((W - 33) as f32, 32.),
+            23.,
+            0.,
+            PALE,
+        );
 
         for (i, (name, action, control)) in list.iter().enumerate() {
             let y = 90 + 53 * i as i32;
-            let hot = matches!(self.hover,Some(Hit::Row(n,_)) if n==i) || self.focus == Some(i);
+            let hot = matches!(self.hover,Some(Hit::Row(n,_)|Hit::Inspect(n)) if n==i)
+                || self.focus == Some(i);
+            let chosen = self.selected == i && !matches!(self.tab, 7..=9 | 15 | 16);
             let confirm = self.session.confirm == Some(*action);
             let tone = if confirm {
                 PINK
@@ -1049,13 +1100,24 @@ impl View {
                 y,
                 505,
                 48,
-                if hot {
+                if hot || chosen {
                     [65, 45, 91, 225]
                 } else {
                     [52, 36, 73, 170]
                 },
             );
-            label(&mut b, f, name, 240, y + 24, 15., tone);
+            if chosen {
+                tile(&mut b, 225, y + 11, 3, 26, PINK);
+            }
+            label(
+                &mut b,
+                f,
+                name,
+                240,
+                y + 24,
+                15.,
+                if chosen { WHITE } else { tone },
+            );
             match action {
                 Action::Accent => {
                     for (i, ink) in [ICE, LILAC, PINK].into_iter().enumerate() {
@@ -1193,9 +1255,7 @@ impl View {
                 }
             }
         }
-        if self.tab == 16 {
-            layout_editor::preview(&mut b, f, cfg, self.session.card);
-        }
+        self.draw_inspector(&mut b, f, cfg, list);
         if self.tab == 15 {
             self.session.editor.draw(&mut b, f, cfg);
         }
@@ -1205,8 +1265,16 @@ impl View {
         if self.tab == 12 {
             layout_editor::scenario(&mut b, f, cfg);
         }
-        if self.tab == 1 && cfg.panel_mode == PanelMode::Custom {
-            layout_editor::dock(&mut b, cfg);
+        if matches!(self.tab, 2 | 10 | 13 | 19) {
+            label(
+                &mut b,
+                f,
+                "Нажмите на название, чтобы настроить карточку.",
+                230,
+                499,
+                14.,
+                MUTED,
+            );
         }
         let info = match self.tab {
             11 => Some((
@@ -1313,6 +1381,37 @@ impl View {
         b
     }
 }
+// Use a single logical coordinate space for painting, dragging, and hit tests.
+fn bounds(a: Rect) -> Rect {
+    let k = (a.w as f32 / W as f32).min(a.h as f32 / H as f32).min(1.);
+    let w = (W as f32 * k).round().max(1.) as i32;
+    let h = (H as f32 * k).round().max(1.) as i32;
+    Rect::new(a.x + (a.w - w) / 2, a.y + (a.h - h) / 2, w, h)
+}
+fn local(r: Rect, p: POINT) -> (i32, i32) {
+    (
+        ((p.x - r.x) * W).div_euclid(r.w.max(1)),
+        ((p.y - r.y) * H).div_euclid(r.h.max(1)),
+    )
+}
+fn fit_image(img: Pixmap, r: Rect) -> Pixmap {
+    if (r.w, r.h) == (W, H) {
+        return img;
+    }
+    let mut dst = Pixmap::new(r.w as u32, r.h as u32).unwrap();
+    dst.draw_pixmap(
+        0,
+        0,
+        img.as_ref(),
+        &tiny_skia::PixmapPaint {
+            quality: tiny_skia::FilterQuality::Bicubic,
+            ..Default::default()
+        },
+        Transform::from_scale(r.w as f32 / W as f32, r.h as f32 / H as f32),
+        None,
+    );
+    dst
+}
 pub struct Center {
     frames: layout_editor::Frames,
     window: Layer,
@@ -1350,6 +1449,9 @@ impl Center {
             alpha: 255,
             drag: None,
         }
+    }
+    pub fn invalidate(&mut self) {
+        self.last = None;
     }
     pub fn diagnostics(
         &mut self,
@@ -1390,11 +1492,8 @@ impl Center {
             && unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } >= 0
         {
             self.last = None;
-            let p = cursor();
-            return v
-                .session
-                .editor
-                .finish(cfg, p.x - self.rect.x, p.y - self.rect.y);
+            let (x, y) = local(self.rect, cursor());
+            return v.session.editor.finish(cfg, x, y);
         }
         let Some(dialog) = v.session.dialog.as_ref() else {
             return false;
@@ -1451,7 +1550,7 @@ impl Center {
     pub fn show(&mut self, cfg: &Settings, f: &Fonts) {
         if self.view.is_none() {
             let a = area();
-            self.rect = Rect::new(a.x + (a.w - W) / 2, a.y + (a.h - H) / 2, W, H).fit(a);
+            self.rect = bounds(a);
             let mut view = View::new(cfg);
             view.session.owner = self.window.hwnd;
             self.view = Some(view);
@@ -1473,6 +1572,7 @@ impl Center {
             if view.tab == 6 {
                 self.frames.draw(&mut img, f, cfg.fps);
             }
+            let img = fit_image(img, self.rect);
             self.window.upload(self.rect, &img, self.alpha);
             self.last = Some(cfg.clone());
         }
@@ -1486,17 +1586,12 @@ impl Center {
             SetFocus(self.window.hwnd);
         }
         let list = rows_for(v.tab, cfg, v.session.slot, v.session.card);
-        if v.tab == 15
-            && (v.session.editor.dragging()
-                || layout_editor::contains(p.x - self.rect.x, p.y - self.rect.y))
-        {
+        let (x, y) = local(self.rect, p);
+        if v.tab == 15 && (v.session.editor.dragging() || layout_editor::contains(x, y)) {
             self.last = None;
-            return v
-                .session
-                .editor
-                .click(cfg, p.x - self.rect.x, p.y - self.rect.y);
+            return v.session.editor.click(cfg, x, y);
         }
-        let changed = match hit(p.x - self.rect.x, p.y - self.rect.y, &list) {
+        let changed = match v.pick(cfg, &list, x, y) {
             Some(Hit::Close) => {
                 self.hide();
                 return false;
@@ -1505,9 +1600,20 @@ impl Center {
                 v.select(tab);
                 false
             }
+            Some(Hit::Inspect(i)) => {
+                v.focus = None;
+                v.inspect(&list, i);
+                false
+            }
+            Some(Hit::Page(page)) => {
+                v.session.clear();
+                v.focus = None;
+                v.page = page;
+                false
+            }
             Some(Hit::Row(i, dir)) => {
                 v.focus = None;
-                v.session.change(cfg, list[i].1, dir, area())
+                v.activate(cfg, &list, i, dir, area())
             }
             None => return false,
         };
@@ -1534,26 +1640,43 @@ impl Center {
                     || (key == VK_TAB as u32 && unsafe { GetAsyncKeyState(VK_SHIFT as i32) } < 0);
                 v.select(cycle(&ORDER, v.tab, if backwards { -1 } else { 1 }));
             }
+            VK_F6 => {
+                v.next_page(cfg, &list);
+                v.focus = if v.details(cfg, &list).is_empty() {
+                    None
+                } else {
+                    Some(list.len())
+                };
+            }
             VK_DOWN | VK_UP => {
                 let down = key == VK_DOWN as u32;
-                v.focus = Some(match v.focus {
+                let len = list.len() + v.details(cfg, &list).len();
+                let next = match v.focus {
                     None if down => 0,
-                    None => list.len() - 1,
-                    Some(i) => (i + if down { 1 } else { list.len() - 1 }) % list.len(),
-                });
+                    None => len - 1,
+                    Some(i) => (i + if down { 1 } else { len - 1 }) % len,
+                };
+                if next < list.len() {
+                    v.inspect(&list, next);
+                }
+                v.focus = Some(next);
             }
             VK_LEFT | VK_RIGHT | VK_RETURN | VK_SPACE => {
-                let i = v.focus.unwrap_or(0).min(list.len() - 1);
-                v.focus = Some(i);
-                if matches!(list[i].2, Control::Step(_))
-                    || matches!(key as u16, VK_RETURN | VK_SPACE)
-                {
-                    changed = v.session.change(
-                        cfg,
-                        list[i].1,
-                        if key == VK_LEFT as u32 { -1 } else { 1 },
-                        area(),
-                    );
+                let i = v.focus.unwrap_or(v.selected);
+                let details = v.details(cfg, &list);
+                if let Some(item) = list.iter().chain(&details).nth(i) {
+                    v.focus = Some(i);
+                    if matches!(item.2, Control::Step(_))
+                        || matches!(key as u16, VK_RETURN | VK_SPACE)
+                    {
+                        changed = v.activate(
+                            cfg,
+                            &list,
+                            i,
+                            if key == VK_LEFT as u32 { -1 } else { 1 },
+                            area(),
+                        );
+                    }
                 }
             }
             _ => return false,
@@ -1570,23 +1693,21 @@ impl Center {
             return false;
         };
         let p = cursor();
+        let (x, y) = local(self.rect, p);
         if unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } < 0 {
             if v.tab == 15
                 && (v.session.editor.dragging()
-                    || (layout_editor::contains(p.x - self.rect.x, p.y - self.rect.y)
+                    || (layout_editor::contains(x, y)
                         && unsafe { WindowFromPoint(p) } == self.window.hwnd))
             {
-                if v.session
-                    .editor
-                    .motion(cfg, p.x - self.rect.x, p.y - self.rect.y)
-                {
+                if v.session.editor.motion(cfg, x, y) {
                     self.redraw(cfg, f);
                 }
                 return true;
             }
             if let Some((x, y)) = self.drag {
                 if (p.x - x, p.y - y) != (self.rect.x, self.rect.y) {
-                    let next = Rect::new(p.x - x, p.y - y, W, H).fit(area());
+                    let next = Rect::new(p.x - x, p.y - y, self.rect.w, self.rect.h).fit(area());
                     if next != self.rect {
                         self.rect = next;
                         self.alpha = 255;
@@ -1596,8 +1717,8 @@ impl Center {
                 }
                 return true;
             }
-            if (0..698).contains(&(p.x - self.rect.x))
-                && (0..74).contains(&(p.y - self.rect.y))
+            if (0..W - 55).contains(&x)
+                && (0..74).contains(&y)
                 && unsafe { WindowFromPoint(p) } == self.window.hwnd
             {
                 self.drag = Some((p.x - self.rect.x, p.y - self.rect.y));
@@ -1606,7 +1727,7 @@ impl Center {
         } else {
             self.drag = None
         }
-        let hot = hit(p.x - self.rect.x, p.y - self.rect.y, &self.displayed);
+        let hot = v.pick(cfg, &self.displayed, x, y);
         if hot != v.hover || self.last.as_ref() != Some(cfg) {
             v.hover = hot;
             self.redraw(cfg, f);

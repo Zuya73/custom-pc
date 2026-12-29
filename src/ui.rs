@@ -1444,6 +1444,7 @@ impl App {
             self.wall = crate::palette::desktop_color().or(self.wall);
         }
         if crate::palette::select(&self.cfg, self.music.track.accent, self.wall) {
+            self.center.invalidate();
             self.sync_cursor();
             self.repaint();
             self.others.each(|d| d.invalidate());

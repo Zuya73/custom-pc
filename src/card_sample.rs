@@ -1,0 +1,331 @@
+//! Settings previews only. No Extras, Layer, time source, player or background sampler.
+use super::*;
+use crate::{draw, metrics::Memory, music::Track, weather::Forecast};
+use tiny_skia::PixmapPaint;
+
+fn stats() -> Snapshot {
+    Snapshot {
+        cpu_c: Some(54),
+        gpu_c: Some(62),
+        ram_c: Some(38),
+        usage: [Some(23), Some(68), Some(44)],
+        ghz: Some(4.65),
+        vram: Some(Memory {
+            used: 6 << 30,
+            total: 12 << 30,
+        }),
+        ram: Some(Memory {
+            used: 14 << 30,
+            total: 32 << 30,
+        }),
+        fps: Some(144),
+        gpu_clock: Some(2640),
+        gpu_hot: Some(73),
+        power: [Some(66), Some(152)],
+        fans: [Some(1080), Some(920), Some(1140), Some(1160)],
+        network: Some((13414., 3140.)),
+        traffic: std::array::from_fn(|i| {
+            let x = i as f32;
+            Some([
+                9100. + 3240. * (x * 0.51).sin() + 1480. * (x * 1.83).cos(),
+                2870. + 1360. * (x * 0.36).cos() + 490. * (x * 1.73).sin(),
+            ])
+        }),
+        volumes: [
+            Some(('C', 248, 512)),
+            Some(('D', 632, 1024)),
+            Some(('E', 91, 256)),
+            Some(('F', 1550, 2048)),
+        ],
+        ..Default::default()
+    }
+}
+fn forecast() -> &'static Forecast {
+    static EXAMPLE: std::sync::OnceLock<Forecast> = std::sync::OnceLock::new();
+    EXAMPLE.get_or_init(|| {
+        serde_json::from_str(
+            r#"{
+        "at":"2026-03-20T20:45:00","temp":6,"condition":"Облачно","night":false,
+        "days":[
+          {"low":1,"high":7,"snow":false,"rain":false,"storm":false},
+          {"low":2,"high":8,"snow":false,"rain":true,"storm":false},
+          {"low":4,"high":11,"snow":false,"rain":false,"storm":false}
+        ]
+    }"#,
+        )
+        .expect("fixed forecast fixture")
+    })
+}
+fn player() -> Track {
+    let t = Transform::identity();
+    let mut art = Pixmap::new(58, 58).unwrap();
+    fill(
+        &mut art,
+        &round(0., 0., 58., 58., 9.),
+        &gradient(
+            0.,
+            0.,
+            12.,
+            58.,
+            &[[26, 12, 71, 255], [138, 45, 165, 255], [252, 117, 166, 255]],
+        ),
+        t,
+    );
+    draw::circle(&mut art, 35., 23., 13., [255, 195, 142, 255], t);
+    for j in 0..5 {
+        fill(
+            &mut art,
+            &round(21., 21. + j as f32 * 3., 28., 1. + j as f32 * 0.25, 0.),
+            &solid([175, 54, 149, 255]),
+            t,
+        );
+    }
+    for (n, h) in [17., 8., 25., 11., 16., 6., 10., 15., 20.]
+        .into_iter()
+        .enumerate()
+    {
+        let x = 2. + 6. * n as f32;
+        fill(
+            &mut art,
+            &round(x, 46. - h, 6., h, 0.),
+            &solid([30, 13, 65, 255]),
+            t,
+        );
+        for j in 0..(h as i32 / 4) {
+            fill(
+                &mut art,
+                &round(x + 1., 48. - h + j as f32 * 4., 2., 1., 0.),
+                &solid(ICE),
+                t,
+            )
+        }
+    }
+    for j in 0..3 {
+        fill(
+            &mut art,
+            &round(
+                6. + j as f32 * 6.,
+                47. + j as f32 * 3.,
+                46. - j as f32 * 12.,
+                1.5,
+                0.75,
+            ),
+            &solid([42, 14, 78, 255]),
+            t,
+        );
+    }
+    Track {
+        title: "Ночной экспресс".into(),
+        artist: "Neon Avenue".into(),
+        liked: true,
+        mask: 127,
+        cover: Some(std::rc::Rc::new(art)),
+        progress: Some(475),
+        art: "34226268204b".repeat(98),
+        ..Default::default()
+    }
+}
+fn extra(f: &Fonts, r: Rect, index: usize, stats: &Snapshot) -> Pixmap {
+    let mut data = Sample::default();
+    let mut state = State::default();
+    match index {
+        0 => data.ping.record(Some((1, Some(12)))),
+        2 => {
+            data.batteries = ["Наушники  ·  82 %", "Клавиатура  ·  64 %", "Мышь  ·  32 %"]
+                .map(String::from)
+                .into()
+        }
+        3 => {
+            data.downloads = Some(
+                [
+                    ("Город ночью.png", "8 МБ"),
+                    ("Проект.zip", "128 МБ"),
+                    ("Расписание.pdf", "420 КБ"),
+                ]
+                .map(|(n, s)| (n.to_owned(), s.to_owned()))
+                .into(),
+            )
+        }
+        5 => {
+            data.notes = ["Собрать плейлист", "Зарядить наушники", "Вечерняя прогулка"]
+                .map(String::from)
+                .into()
+        }
+        6 => {
+            data.games = [
+                ("Midnight Circuit", 1310),
+                ("Skyline Drift", 825),
+                ("Aurora Atlas", 315),
+            ]
+            .map(|(name, v)| sources::Game {
+                id: 0,
+                name: name.into(),
+                minutes: Some(v),
+                last: 0,
+            })
+            .into()
+        }
+        7 => data.discord = [Some(true), Some(false)],
+        10 => {
+            for (title, artist) in [
+                ("Лунная орбита", "Solstice FM"),
+                ("Рассвет", "Blue Avenue"),
+                ("Ночной экспресс", "Neon Avenue"),
+            ] {
+                state.remember(&Track {
+                    title: title.into(),
+                    artist: artist.into(),
+                    playing: true,
+                    ..Default::default()
+                });
+            }
+        }
+        11 => data.bin = Some((17, 1342 << 20)),
+        12 => {
+            data.processes.rows = std::sync::Arc::new(
+                [
+                    ("Игра", 5640, 384),
+                    ("Браузер", 1216, 83),
+                    ("Плеер", 230, 25),
+                ]
+                .map(|(name, mib, cpu)| monitor::Row {
+                    name: name.into(),
+                    mib,
+                    cpu: Some(cpu),
+                })
+                .into(),
+            )
+        }
+        14 => {
+            state.session = game::Summary {
+                name: "Skyline Drift".into(),
+                seconds: 3952,
+                frames: 1340,
+                samples: 10,
+                peak: [Some(71), Some(68), Some(43)],
+            }
+        }
+        _ => {}
+    }
+    render(f, r, index, stats, &data, &state)
+}
+pub(crate) fn card_sample(f: &Fonts, cfg: &Settings, i: usize) -> Pixmap {
+    // Keep the 412x154 desktop layout intact and remove only the transparent
+    // top/bottom margins. Per-card opacity normally lives on the native window.
+    let mut result = Pixmap::new(412, 150).unwrap();
+    if i >= 19 {
+        return result;
+    }
+    let r = Rect::new(0, 0, 412, 154);
+    let image = stack::decorated(cfg, i, f, |fonts| {
+        let s = stats();
+        match i {
+            0..=2 => {
+                let mut b = fonts.card_frame(i, r, s, Some(forecast()), false, Some(forecast().at));
+                if i == 1 {
+                    draw::usage_bars(&mut b, s.usage.map(|v| v.unwrap_or_default() as f32));
+                }
+                b
+            }
+            3 => fonts.player(r, &player()),
+            _ => extra(fonts, r, i - 4, &s),
+        }
+    });
+    let paint = PixmapPaint {
+        opacity: f32::from(cfg.widget_alpha[i].clamp(40, 100)) / 100.,
+        ..Default::default()
+    };
+    result.draw_pixmap(0, -2, image.as_ref(), &paint, Transform::identity(), None);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn preview_switches_are_scoped_to_the_selected_card() {
+        let fonts = Fonts::load().unwrap();
+        let mut cfg = Settings::new(Rect::new(0, 0, 1920, 1080));
+        let original = [0, 1, 2, 3].map(|i| card_sample(&fonts, &cfg, i));
+        cfg.clock_12h = true;
+        let twelve = card_sample(&fonts, &cfg, 0);
+        assert_ne!(original[0].data(), twelve.data());
+        cfg.short_date = true;
+        let compact = card_sample(&fonts, &cfg, 0);
+        assert_ne!(compact.data(), twelve.data());
+        cfg.relative_days = true;
+        cfg.hide_cover = true;
+        let weather = card_sample(&fonts, &cfg, 2);
+        let music = card_sample(&fonts, &cfg, 3);
+        assert_ne!(weather.data(), original[2].data());
+        assert_ne!(music.data(), original[3].data());
+        assert_eq!(card_sample(&fonts, &cfg, 1).data(), original[1].data());
+        assert_eq!(card_sample(&fonts, &cfg, 0).data(), compact.data());
+        let styled = fonts.for_card(&cfg, 3);
+        let r = Rect::new(0, 0, 412, 154);
+        let mut track = player();
+        let hidden = styled.player(r, &track);
+        track.cover = None;
+        track.art.clear();
+        assert_eq!(hidden.data(), styled.player(r, &track).data());
+        if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
+            let mut gallery = Pixmap::new(824, 300).unwrap();
+            for (i, p) in [twelve, compact, weather, music].iter().enumerate() {
+                gallery.draw_pixmap(
+                    (i % 2) as i32 * 412,
+                    (i / 2) as i32 * 150,
+                    p.as_ref(),
+                    &PixmapPaint::default(),
+                    Transform::identity(),
+                    None,
+                );
+            }
+            gallery
+                .save_png(std::path::PathBuf::from(dir).join("card-options.png"))
+                .unwrap();
+        }
+    }
+    #[test]
+    fn all_sample_cards_are_distinct_and_respect_opacity() {
+        let fonts = Fonts::load().unwrap();
+        let mut cfg = Settings::new(Rect::new(0, 0, 1920, 1080));
+        let mut gallery = Pixmap::new(412 * 4, 150 * 5).unwrap();
+        let mut previous = Vec::<Pixmap>::new();
+        for i in 0..19 {
+            let image = crate::extras::card_sample(&fonts, &cfg, i);
+            assert_eq!((image.width(), image.height()), (412, 150));
+            assert_ne!(image.pixel(206, 75).unwrap().alpha(), 0);
+            assert!(previous.iter().all(|other| other.data() != image.data()));
+            cfg.widget_alpha[i] = 40;
+            let faint = card_sample(&fonts, &cfg, i);
+            assert!(faint.pixel(206, 75).unwrap().alpha() < image.pixel(206, 75).unwrap().alpha());
+            cfg.widget_alpha[i] = 100;
+            gallery.draw_pixmap(
+                i as i32 % 4 * 412,
+                i as i32 / 4 * 150,
+                image.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+            previous.push(image);
+        }
+        // A live clock can be on a private agenda page. Samples must always
+        // show the fixed clock, overview and weather, regardless of the live page.
+        for (i, pages) in [3, 5, 2].into_iter().enumerate() {
+            for _ in 0..pages {
+                draw::cycle_card(i);
+                assert_eq!(card_sample(&fonts, &cfg, i).data(), previous[i].data());
+            }
+        }
+        cfg.widget_glow[1] = 100;
+        assert_ne!(card_sample(&fonts, &cfg, 1).data(), previous[1].data());
+        cfg.widget_font[0] = 1;
+        assert_ne!(card_sample(&fonts, &cfg, 0).data(), previous[0].data());
+        if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
+            gallery
+                .save_png(std::path::PathBuf::from(dir).join("card-samples.png"))
+                .unwrap();
+        }
+    }
+}

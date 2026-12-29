@@ -6,11 +6,11 @@ use windows_sys::Win32::{
 };
 #[derive(Clone, Default)]
 pub(super) struct Summary {
-    name: String,
-    seconds: u64,
-    frames: u64,
-    samples: u64,
-    peak: [Option<i32>; 3],
+    pub(super) name: String,
+    pub(super) seconds: u64,
+    pub(super) frames: u64,
+    pub(super) samples: u64,
+    pub(super) peak: [Option<i32>; 3],
 }
 impl Summary {
     fn record(&mut self, s: &Snapshot) {
