@@ -156,7 +156,7 @@ impl Flyout {
             6..=9 => self.panel.as_ref().map_or(187, system::Panel::height),
             5 => self.mixer.as_ref().map_or(182, mixer::Mixer::height),
             3 | 4 => 380,
-            1 => 218 + self.connections.len() as i32 * 24,
+            1 => 264 + self.connections.len() as i32 * 24,
             _ => 160,
         };
         Rect::new(bar.right() - WIDTH - 8, bar.y - height - 8, WIDTH, height)
@@ -362,6 +362,11 @@ impl Flyout {
             }
             return;
         }
+        if self.kind == 1 && (18..=337).contains(&x) && (150..=188).contains(&y) {
+            self.hide();
+            open("ms-availablenetworks:");
+            return;
+        }
         let column = match x {
             18..=119 => 0,
             127..=228 => 1,
@@ -386,7 +391,8 @@ impl Flyout {
                 self.toggle(system::OUTPUT);
                 return;
             }
-            (1, 58..=96, 0) => open("ms-availablenetworks:"),
+            (1, 58..=96, 0) => open("ms-settings:network-wifi"),
+
             (1, 58..=96, 1) => open("ms-settings:network-ethernet"),
             (1, 58..=96, 2) => {
                 self.toggle(system::BLUETOOTH);
@@ -410,7 +416,13 @@ impl Flyout {
             self.dirty |= mixer.tick();
         }
         let p = cursor();
-        let r = self.rect(bar);
+        let t = if crate::ui::animations_enabled() {
+            (self.opened.elapsed().as_secs_f32() / 0.16).min(1.)
+        } else {
+            1.
+        };
+        let mut r = self.rect(bar);
+        r.y += (8. * (1. - t).powi(3)).round() as i32;
         let pos = (p.x - r.x, p.y - r.y);
         let hover = (pos.0 >= 0 && pos.0 < r.w && pos.1 >= 0 && pos.1 < r.h).then_some(pos);
         if !self.dragging
@@ -452,11 +464,7 @@ impl Flyout {
                 self.dirty = true;
             }
         }
-        let t = if self.opened.elapsed().as_millis() < 160 && crate::ui::animations_enabled() {
-            self.opened.elapsed().as_secs_f32() / 0.16
-        } else {
-            1.
-        };
+
         let alpha = ((1. - (1. - t).powi(3)) * 255.).clamp(1., 255.) as u8;
         if self.dirty {
             let b = self.paint(fonts, r);
@@ -707,13 +715,14 @@ impl Flyout {
                     || "Скорость сети  ·  нет данных".to_string(),
                     |(a, b)| format!("↓ {a:.1}    ↑ {b:.1}  КБ/с").replace(".", ","),
                 );
-                text(&mut b, &f.semibold, &label, (178., 172.), 15., 0., ICE);
+                text(&mut b, &f.semibold, &label, (178., 218.), 15., 0., ICE);
+                button(&mut b, "Доступные сети Wi-Fi", 18, 150, 319);
                 for (i, s) in self.connections.iter().enumerate() {
                     text(
                         &mut b,
                         &f.semibold,
                         s,
-                        (178., 200. + 24. * i as f32),
+                        (178., 246. + 24. * i as f32),
                         14.,
                         0.,
                         PALE,

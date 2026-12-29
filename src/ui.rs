@@ -31,6 +31,7 @@ pub fn open_center() {
 }
 const TRAY: u32 = WM_APP + 10;
 enum Event {
+    Switch(usize),
     Files(HWND, POINT, Vec<std::path::PathBuf>),
     Click(HWND, POINT),
     Key(HWND, u32),
@@ -60,6 +61,8 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         return 1;
     }
     let event = match msg {
+        WM_SETCURSOR if lp as u16 == HTCLIENT as u16 && crate::palette::set_cursor() => return 1,
+        crate::winkey::SWITCH => Event::Switch(wp),
         WM_DROPFILES => {
             use std::os::windows::ffi::OsStringExt;
             let hd = wp as HDROP;
@@ -180,6 +183,7 @@ fn popup(
     cfg: &Settings,
     panel: Option<usize>,
     weather: &Weather,
+    track: &crate::music::Track,
     audio: audio::State,
     stats: crate::metrics::Snapshot,
 ) -> usize {
@@ -196,6 +200,8 @@ fn popup(
             item(sys, 25, "Bluetooth и устройства", false);
             item(sys, 26, "Питание и батарея", false);
             item(sys, 27, "Язык и регион", false);
+            item(sys, 32, "Оформление Windows и Проводника", false);
+            item(sys, 33, "Автоскрытие панели Windows", false);
             AppendMenuW(menu, MF_POPUP, sys as usize, w!("Система"));
             let power = CreatePopupMenu();
             item(power, 28, "Заблокировать", false);
@@ -267,6 +273,20 @@ fn popup(
                         false,
                     );
                 }
+                divider(menu);
+            }
+            if i == 3 && !track.title.is_empty() {
+                item(menu, 34, "Изменить текст трека…", false);
+                item(
+                    menu,
+                    35,
+                    if track.lines.is_some() {
+                        "Вернуть обложку трека"
+                    } else {
+                        "Показать текст трека"
+                    },
+                    false,
+                );
                 divider(menu);
             }
             if i == 2 {
@@ -497,10 +517,12 @@ struct App {
     shell: Shell,
     others: crate::dock::Others,
     osd: crate::osd::Osd,
+    switcher: crate::switcher::Switcher,
     dock: crate::dock::Dock,
     audio: audio::Shared,
     stats: crate::metrics::Snapshot,
     drag: Option<(usize, i32, i32)>,
+    guides: crate::guides::Guides,
     front: Instant,
     minute: chrono::NaiveDateTime,
     area: Rect,
@@ -547,11 +569,13 @@ impl App {
             shell: Shell::new(),
             others: Default::default(),
             osd: crate::osd::Osd::new(),
+            switcher: crate::switcher::Switcher::new(),
             updater: Default::default(),
             dock,
             audio,
             stats,
             drag: None,
+            guides: Default::default(),
             front: Instant::now(),
             minute: draw::local(),
             area,
@@ -670,6 +694,7 @@ impl App {
             &self.cfg,
             i,
             &self.weather,
+            &self.music.track,
             audio_state,
             self.stats,
         );
@@ -679,6 +704,13 @@ impl App {
                 if let Some(i) = i {
                     cfg.locked[i] = !cfg.locked[i]
                 }
+            }
+            34 | 35 => {
+                if self.music.text_file(cmd == 34).is_err() {
+                    self.notify("Добавьте текст трека через Блокнот");
+                }
+                self.render(3);
+                return;
             }
             2 => self.show(),
             3 => {
@@ -701,11 +733,11 @@ impl App {
                 );
             },
             5 => {
-                cfg.extra_pos = [None; 3];
+                cfg.extra_pos.fill(None);
                 cfg.resize(cfg.scale, self.area, true)
             }
             6 => {
-                cfg.extra_pos = [None; 3];
+                cfg.extra_pos.fill(None);
                 cfg.locked = [false; 4];
                 cfg.resize(100, self.area, true)
             }
@@ -747,11 +779,13 @@ impl App {
                 self.center.show(&self.cfg, &self.fonts);
                 return;
             }
-            24..=27 => unsafe {
+            24..=27 | 32 | 33 => unsafe {
                 let target = match cmd {
                     24 => w!("ms-settings:apps-volume"),
                     25 => w!("ms-settings:bluetooth"),
                     26 => w!("ms-settings:powersleep"),
+                    32 => w!("ms-settings:colors"),
+                    33 => w!("ms-settings:taskbar"),
                     _ => w!("ms-settings:regionlanguage"),
                 };
                 ShellExecuteW(
@@ -848,7 +882,9 @@ impl App {
     fn panel_tick(&mut self) {
         crate::dock_apps::notifications_enabled(self.cfg.notifications);
         if self.cfg.panel_mode != PanelMode::Custom {
-            self.win.sync(false, self.widgets[0].hwnd);
+            self.win
+                .sync(crate::winkey::Keys::off(), self.widgets[0].hwnd);
+            self.switcher.cancel();
         }
         if self.cfg.panel_mode != PanelMode::Custom {
             self.guard.sync(null_mut());
@@ -870,8 +906,21 @@ impl App {
                         .as_ref()
                         .filter(|_| self.cfg.show_weather && !shown),
                 );
-                self.win
-                    .sync(self.cfg.win_key && span.is_some(), self.widgets[0].hwnd);
+                self.win.sync(
+                    if span.is_some() {
+                        crate::winkey::Keys {
+                            start: self.cfg.win_key,
+                            volume: self.cfg.volume_osd,
+                            switcher: self.cfg.switcher,
+                        }
+                    } else {
+                        crate::winkey::Keys::off()
+                    },
+                    self.widgets[0].hwnd,
+                );
+                if !self.cfg.switcher || span.is_none() {
+                    self.switcher.cancel();
+                }
                 self.guard.sync(if span.is_some() {
                     self.dock.handle()
                 } else {
@@ -889,6 +938,11 @@ impl App {
             self.others.each(|d| d.tray_press(h, p, right));
         }
         match e {
+            Event::Switch(cmd) => {
+                if !self.paused && self.cfg.panel_mode == PanelMode::Custom && self.cfg.switcher {
+                    self.switcher.input(cmd, &self.fonts)
+                }
+            }
             Event::RightDown(..) => {}
             Event::Files(h, p, f) => self.others.route(h, &mut self.dock).files(h, p, f),
             Event::Center => self.center.show(&self.cfg, &self.fonts),
@@ -932,6 +986,14 @@ impl App {
                 .others
                 .route(h, &mut self.dock)
                 .click(h, p, &self.fonts),
+            Event::Key(h, k)
+                if h == self.widgets[3].hwnd
+                    && self.music.track.lines.is_some()
+                    && matches!(k, 0x21 | 0x22) =>
+            {
+                self.music.scroll_text(k == 0x22);
+                self.render(3);
+            }
             Event::Key(h, k) => self.others.route(h, &mut self.dock).key(h, k),
             Event::Char(h, c) => self.others.route(h, &mut self.dock).character(h, c),
             Event::Mode(m) => self.mode(m),
@@ -1005,6 +1067,7 @@ impl App {
                 self.pressed = None;
                 self.others.each(|d| d.up());
                 self.dock.up();
+                self.guides.hide();
                 if self.drag.take().is_some() {
                     unsafe {
                         ReleaseCapture();
@@ -1024,6 +1087,7 @@ impl App {
                 if let Some((i, dx, dy)) = self.drag {
                     if i >= 4 {
                         self.extras.drag(i - 4, p, dx, dy, &mut self.cfg);
+                        self.guides.update(&self.cfg, i);
                         return;
                     }
                     let r = Rect {
@@ -1034,6 +1098,7 @@ impl App {
                     let r = self.cfg.snap_widget(i, r, work_for(r));
                     if self.cfg.panels[i] != r {
                         self.cfg.panels[i] = r;
+                        self.guides.update(&self.cfg, i);
                         self.widgets[i].place(r, HWND_TOP);
                     }
                 }
@@ -1073,16 +1138,27 @@ impl App {
                 .filter(|_| self.cfg.hidden[2] && self.cfg.show_weather),
         );
         let paused = crate::shell::fullscreen(unsafe { GetForegroundWindow() });
+        let suspend = paused && self.cfg.game_mode;
         {
             let mut sound = self.audio.lock().unwrap();
             sound.media = self.cfg.media_only;
-            sound.enabled = self.cfg.audio && !paused && self.cfg.panel_mode != PanelMode::Stock;
+            sound.enabled = self.cfg.audio && !suspend && self.cfg.panel_mode != PanelMode::Stock;
         }
         if paused {
+            if !suspend {
+                let _ = self.music.tick();
+                if let Ok(stats) = self.metrics.try_recv() {
+                    self.stats = stats;
+                    self.extras.metrics();
+                }
+            }
             if !self.paused {
+                self.guides.hide();
                 self.osd.hide();
                 self.toast.hide();
-                self.win.sync(false, self.widgets[0].hwnd);
+                self.win
+                    .sync(crate::winkey::Keys::off(), self.widgets[0].hwnd);
+                self.switcher.cancel();
                 self.dock.hide();
                 self.shell.clean(None);
             }
@@ -1134,7 +1210,7 @@ impl App {
             self.render(3)
         }
         if self.cfg.accent == 4 && Instant::now() >= self.poll_wall {
-            self.poll_wall = Instant::now() + Duration::from_secs(30);
+            self.poll_wall = Instant::now() + crate::palette::wallpaper_interval();
             self.wall = crate::palette::desktop_color().or(self.wall);
         }
         if crate::palette::select(&self.cfg, self.music.track.accent, self.wall) {
@@ -1159,6 +1235,9 @@ impl App {
             front,
             self.drag.map(|d| d.0),
         );
+        for msg in self.extras.notifications() {
+            self.notify(&msg);
+        }
         for (i, w) in self.widgets.iter_mut().enumerate() {
             if self.cfg.hidden[i] {
                 w.hide();
@@ -1183,16 +1262,14 @@ pub fn run(fonts: draw::Fonts, smoke: bool) -> bool {
         let mut app = App::new(fonts);
         let started = Instant::now();
         let mut last = None;
-        let mut interval = 45;
+        let mut clock = crate::pacing::Clock::new();
         let owner = app.widgets[0].hwnd;
         app.panel_keys();
         RegisterHotKey(owner, 43, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_N as u32);
         if std::env::args().nth(1).as_deref() == Some("--settings") {
             app.center.show(&app.cfg, &app.fonts)
         }
-        if SetTimer(owner, 1, interval, None) == 0 {
-            return false;
-        }
+
         app.tick();
         if !app.paused {
             app.dock.animate(&app.fonts);
@@ -1201,20 +1278,38 @@ pub fn run(fonts: draw::Fonts, smoke: bool) -> bool {
         if !smoke {
             crate::updates::healthy();
         }
-        loop {
-            let mut msg: MSG = mem::zeroed();
-            if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
-                break;
+        'ui: loop {
+            // Bound input bursts without starving animation. PeekMessage also
+            // dispatches sent messages when the posted queue is empty.
+            for _ in 0..32 {
+                let mut msg: MSG = mem::zeroed();
+                let posted = PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0;
+                if posted {
+                    if msg.message == crate::osd::CHANGED {
+                        clock.input();
+                    }
+                    if msg.message == WM_QUIT {
+                        break 'ui;
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                    if msg.message == START_MOVED && app.cfg.panel_mode == PanelMode::Classic {
+                        app.shell.tick(&app.cfg);
+                    }
+                }
+                let events = EVENTS.with(|q| mem::take(&mut *q.borrow_mut()));
+                if !events.is_empty() {
+                    clock.input();
+                }
+                for event in events {
+                    app.handle(event);
+                }
+                if !posted || clock.due() {
+                    break;
+                }
             }
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-            for event in EVENTS.with(|q| mem::take(&mut *q.borrow_mut())) {
-                app.handle(event)
-            }
-            if msg.message == START_MOVED && app.cfg.panel_mode == PanelMode::Classic {
-                app.shell.tick(&app.cfg);
-            }
-            if msg.message == WM_TIMER {
+            if clock.due() {
+                let frame_start = Instant::now();
                 if last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(40)) {
                     app.tick();
                     last = Some(Instant::now());
@@ -1222,6 +1317,18 @@ pub fn run(fonts: draw::Fonts, smoke: bool) -> bool {
                     app.shell.tick(&app.cfg);
                 }
                 let levels = app.audio.lock().unwrap().levels;
+                if !app.paused
+                    && app.cfg.animations
+                    && app.cfg.audio
+                    && !app.cfg.hidden[3]
+                    && app.music.track.playing
+                    && app.music.track.lines.is_none()
+                    && visible(app.widgets[3].hwnd)
+                    && draw::player_levels(&levels)
+                {
+                    app.render(3);
+                }
+                app.switcher.tick();
                 let active = app
                     .shell
                     .animate(&levels, &app.cfg, started.elapsed().as_secs_f32());
@@ -1236,28 +1343,31 @@ pub fn run(fonts: draw::Fonts, smoke: bool) -> bool {
                             | app.osd.tick(
                                 &app.fonts,
                                 app.cfg.notifications && app.cfg.panel_mode == PanelMode::Custom,
+                                app.cfg.volume_osd && app.cfg.panel_mode == PanelMode::Custom,
                             )
                             | app.center.tick(&app.cfg, &app.fonts)));
-                let next = if app.paused && !app.others.has_active() {
-                    200
+                let idle = if app.paused && !app.others.has_active() {
+                    Some(Duration::from_millis(if app.cfg.game_mode {
+                        250
+                    } else {
+                        80
+                    }))
                 } else if active || animating || app.shell.tracking() {
-                    1000 / app.cfg.fps.clamp(30, 90)
+                    None
                 } else {
-                    45
+                    Some(Duration::from_millis(45))
                 };
-                if next != interval {
-                    interval = next;
-                    SetTimer(owner, 1, interval, None);
-                }
+                clock.advance(frame_start, crate::pacing::period(app.cfg.fps), idle);
                 if smoke && started.elapsed() >= Duration::from_secs(8) {
                     break;
                 }
             }
+            clock.wait();
         }
         UnregisterHotKey(owner, 41);
         UnregisterHotKey(owner, 42);
         UnregisterHotKey(owner, 43);
-        KillTimer(owner, 1);
+
         if smoke {
             let sound = *app.audio.lock().unwrap();
             let ok = (!sound.enabled || sound.media || sound.ready)

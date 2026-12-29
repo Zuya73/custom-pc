@@ -20,7 +20,8 @@ use windows_sys::Win32::{
 mod theme_file;
 const W: i32 = 752;
 const H: i32 = 534;
-const TABS: [&str; 10] = [
+const ORDER: [usize; 12] = [0, 4, 1, 2, 10, 5, 3, 11, 6, 7, 8, 9];
+const TABS: [&str; 12] = [
     "Оформление",
     "Панель задач",
     "Виджеты",
@@ -31,14 +32,16 @@ const TABS: [&str; 10] = [
     "Профили",
     "Обновления",
     "Восстановление",
+    "Ещё виджеты",
+    "Управление",
 ];
-const HINTS: [&str; 10] = [
+const HINTS: [&str; 12] = [
     "Цвета, анимация и производительность",
     "Ctrl + Alt + Пробел открывает «Пуск» в режиме Neon",
     "Карточки можно перемещать прямо на рабочем столе",
     "Визуализация звука на рабочем столе",
     "Параметры темы меняются сразу после выбора",
-    "Дополнительные виджеты, сетка и привязка краёв",
+    "При перемещении виджетов учитывается сетка монитора",
     "Пороги оповещений и состояние источников данных",
     "Профиль хранит внешний вид и расположение карточек",
     concat!(
@@ -47,6 +50,8 @@ const HINTS: [&str; 10] = [
         "   ·   GitHub / Zuya73 / custom-pc"
     ),
     "Можно вернуть панель Windows и оставить виджеты",
+    "Включите дополнительные карточки рабочего стола",
+    "Поведение Neon в играх и при переключении окон",
 ];
 const STYLES: [&str; 5] = ["Зеркало", "Волна", "Спектр", "Частицы", "Сияние"];
 
@@ -65,6 +70,13 @@ enum Action {
     Grid,
     StepSize,
     Extra(usize),
+    Notes,
+    VolumeOsd,
+    GameMode,
+    Switcher,
+    Cursors,
+    LiveWallpaper,
+    SnapNow,
     Limit(usize),
     Updates,
     Releases,
@@ -216,9 +228,27 @@ fn rows(tab: usize, s: &Settings, slot: usize) -> Vec<Row> {
             ("Привязка к краям", Snap, Toggle(s.snap)),
             ("Перемещение по сетке", Grid, Toggle(s.grid)),
             ("Шаг сетки", StepSize, Step(format!("{} px", s.grid_step))),
+            ("Выровнять по сетке", SnapNow, Button("Применить")),
+        ]),
+        10 => list.extend([
             ("Сеть", Extra(0), Toggle(s.extra[0])),
             ("Диски", Extra(1), Toggle(s.extra[1])),
             ("Заряд устройств", Extra(2), Toggle(s.extra[2])),
+            ("Загрузки", Extra(3), Toggle(s.extra[3])),
+            ("Игры", Extra(4), Toggle(s.extra[4])),
+            ("Заметки", Extra(5), Toggle(s.extra[5])),
+            ("Текст заметки", Notes, Button("Изменить")),
+        ]),
+        11 => list.extend([
+            ("Громкость Neon", VolumeOsd, Toggle(s.volume_osd)),
+            ("Игровой режим", GameMode, Toggle(s.game_mode)),
+            ("Курсор в окнах Neon", Cursors, Toggle(s.neon_cursors)),
+            ("Переключатель Alt + Tab", Switcher, Toggle(s.switcher)),
+            (
+                "Живая палитра Wallpaper Engine",
+                LiveWallpaper,
+                Toggle(s.live_wallpaper && s.accent == 4),
+            ),
         ]),
         6 => list.extend([
             ("Уведомления", Notifications, Toggle(s.notifications)),
@@ -319,6 +349,21 @@ impl Session {
             Grid => s.grid = !s.grid,
             StepSize => s.grid_step = (s.grid_step + dir * 2).clamp(4, 48),
             Extra(i) => s.extra[i] = !s.extra[i],
+            Notes => crate::extras::edit_notes(),
+            VolumeOsd => s.volume_osd = !s.volume_osd,
+            GameMode => s.game_mode = !s.game_mode,
+            Cursors => s.neon_cursors = !s.neon_cursors,
+            Switcher => s.switcher = !s.switcher,
+            LiveWallpaper => {
+                s.live_wallpaper = !(s.live_wallpaper && s.accent == 4);
+                if s.live_wallpaper {
+                    s.accent = 4;
+                }
+            }
+            SnapNow => {
+                s.align_grid();
+                self.message = "Видимые карточки выровнены по сетке";
+            }
             Limit(i) => s.temp_limits[i] = (s.temp_limits[i] + dir).clamp(35, 110),
             Updates => s.auto_update = !s.auto_update,
             Releases => {
@@ -368,7 +413,7 @@ impl Session {
             }
             Card(i) => s.hidden[i] = !s.hidden[i],
             Align => {
-                s.extra_pos = [None; 3];
+                s.extra_pos.fill(None);
                 s.resize(s.scale, area, true);
             }
             Music => s.audio = !s.audio,
@@ -422,10 +467,10 @@ fn hit(x: i32, y: i32, list: &[Row]) -> Option<Hit> {
     if (698..740).contains(&x) && (13..55).contains(&y) {
         return Some(Hit::Close);
     }
-    if (16..193).contains(&x) && y >= 82 {
-        let i = (y - 82) / 36;
-        if i < TABS.len() as i32 && (y - 82) % 36 < 34 {
-            return Some(Hit::Tab(i as usize));
+    if (16..193).contains(&x) && y >= 78 {
+        let i = (y - 78) / 31;
+        if i < TABS.len() as i32 && (y - 78) % 31 < 29 {
+            return Some(Hit::Tab(ORDER[i as usize]));
         }
     }
     if (225..730).contains(&x) && y >= 90 {
@@ -476,6 +521,94 @@ struct Diagnostics {
     weather: bool,
     music: bool,
 }
+fn grid_preview(b: &mut Pixmap, f: &Fonts, cfg: &Settings) {
+    let t = Transform::identity();
+    tile(b, 225, 314, 505, 144, [28, 20, 45, 250]);
+    let pitch = 5 + cfg.grid_step / 2;
+    for x in (237..719).step_by(pitch as usize) {
+        for y in (325..449).step_by(pitch as usize) {
+            circle(
+                b,
+                x as f32,
+                y as f32,
+                1.,
+                if cfg.grid {
+                    [176, 156, 244, 125]
+                } else {
+                    [176, 156, 244, 40]
+                },
+                t,
+            );
+        }
+    }
+    let y = if cfg.grid { 325 + pitch } else { 341 };
+    let x = if cfg.grid { 237 + pitch } else { 256 };
+    let tile_w = if cfg.grid { (142 / pitch) * pitch } else { 131 };
+    let tile_h = if cfg.grid { (68 / pitch) * pitch } else { 61 };
+    let panel = round(x as f32, y as f32, tile_w as f32, tile_h as f32, 12.);
+    fill(
+        b,
+        &panel,
+        &gradient(
+            x as f32,
+            y as f32,
+            tile_w as f32,
+            tile_h as f32,
+            &[[40, 22, 57, 236], [16, 11, 30, 242]],
+        ),
+        t,
+    );
+    line(b, &panel, &edge(W as f32, H as f32), 1.4, t);
+    text(
+        b,
+        &f.semibold,
+        "12:48",
+        ((x + tile_w / 2) as f32, (y + tile_h / 2) as f32),
+        24.,
+        2.,
+        WHITE,
+    );
+    if cfg.snap {
+        let guide = tiny_skia::Rect::from_xywh((x + tile_w + 5) as f32, 322., 1., 127.).unwrap();
+        b.fill_rect(guide, &solid(PINK), t, None);
+    }
+    tile(b, 429, 344, 282, 84, [28, 20, 45, 230]);
+    label(
+        b,
+        f,
+        if cfg.grid {
+            "Сетка включена"
+        } else {
+            "Свободное перемещение"
+        },
+        442,
+        365,
+        15.,
+        WHITE,
+    );
+    label(
+        b,
+        f,
+        if cfg.snap {
+            "Привязка в пределах 8 px"
+        } else {
+            "Привязка выключена"
+        },
+        442,
+        390,
+        13.,
+        PALE,
+    );
+    label(
+        b,
+        f,
+        "Закреплённые карточки не сдвигаются",
+        442,
+        412,
+        12.,
+        MUTED,
+    );
+}
 struct View {
     diag: Diagnostics,
     session: Session,
@@ -498,7 +631,7 @@ impl View {
         self.focus = None;
         self.session.clear();
     }
-    fn draw(&self, cfg: &Settings, f: &Fonts) -> Pixmap {
+    fn draw(&self, cfg: &Settings, f: &Fonts, list: &[Row]) -> Pixmap {
         let mut b = Pixmap::new(W as u32, H as u32).unwrap();
         let base = round(2., 2., (W - 4) as f32, (H - 4) as f32, 21.);
         fill(
@@ -530,9 +663,10 @@ impl View {
             );
         }
         label(&mut b, f, "Neon Tokyo", 64, 38, 19., WHITE);
-        label(&mut b, f, "НАСТРОЙКИ", 29, 72, 11., LILAC);
-        for (i, name) in TABS.iter().enumerate() {
-            let y = 82 + 36 * i as i32;
+        label(&mut b, f, "НАСТРОЙКИ", 29, 65, 11., LILAC);
+        for (position, &i) in ORDER.iter().enumerate() {
+            let name = TABS[i];
+            let y = 78 + 31 * position as i32;
             let on = i == self.tab;
             if on || self.hover == Some(Hit::Tab(i)) {
                 tile(
@@ -540,7 +674,7 @@ impl View {
                     16,
                     y,
                     177,
-                    34,
+                    29,
                     if on {
                         [75, 48, 105, 230]
                     } else {
@@ -551,7 +685,7 @@ impl View {
             circle(
                 &mut b,
                 34.,
-                (y + 17) as f32,
+                (y + 14) as f32,
                 if on { 4. } else { 2.5 },
                 if on { PINK } else { MUTED },
                 Transform::identity(),
@@ -561,7 +695,7 @@ impl View {
                 f,
                 name,
                 49,
-                y + 17,
+                y + 14,
                 15.,
                 if on { WHITE } else { PALE },
             )
@@ -598,7 +732,7 @@ impl View {
             tile(&mut b, 701, 16, 36, 36, [161, 52, 111, 225]);
         }
         text(&mut b, &f.semibold, "×", (719., 32.), 23., 0., PALE);
-        let list = rows(self.tab, cfg, self.session.slot);
+
         for (i, (name, action, control)) in list.iter().enumerate() {
             let y = 90 + 53 * i as i32;
             let hot = matches!(self.hover,Some(Hit::Row(n,_)) if n==i) || self.focus == Some(i);
@@ -755,7 +889,15 @@ impl View {
                 }
             }
         }
+        if self.tab == 5 {
+            grid_preview(&mut b, f, cfg);
+        }
         let info = match self.tab {
+            11 => Some((
+                "Wallpaper Engine",
+                "Для палитры «Обои» Neon берёт цвета видимого рабочего стола.",
+                "Живой режим обновляет их каждые 5 секунд, обычный — каждые 30.",
+            )),
             0 => Some((
                 "Быстрые режимы",
                 "Экономия отключает переходы и оставляет спектр для медиа.",
@@ -862,8 +1004,10 @@ pub struct Center {
     rect: Rect,
     view: Option<View>,
     last: Option<Settings>,
+    displayed: Vec<Row>,
     opened: Instant,
     opening: bool,
+    alpha: u8,
     drag: Option<(i32, i32)>,
 }
 impl Center {
@@ -884,8 +1028,10 @@ impl Center {
             rect: Rect::default(),
             view: None,
             last: None,
+            displayed: Vec::new(),
             opened: Instant::now(),
             opening: false,
+            alpha: 255,
             drag: None,
         }
     }
@@ -960,6 +1106,7 @@ impl Center {
             self.view = Some(view);
             self.opened = Instant::now();
             self.opening = cfg.animations && crate::ui::animations_enabled();
+            self.alpha = if self.opening { 64 } else { 255 };
         }
         self.redraw(cfg, f);
         self.window.place(self.rect, HWND_NOTOPMOST);
@@ -970,9 +1117,9 @@ impl Center {
     }
     fn redraw(&mut self, cfg: &Settings, f: &Fonts) {
         if let Some(view) = self.view.as_ref() {
-            let img = view.draw(cfg, f);
-            self.window
-                .upload(self.rect, &img, if self.opening { 64 } else { 255 });
+            self.displayed = rows(view.tab, cfg, view.session.slot);
+            let img = view.draw(cfg, f, &self.displayed);
+            self.window.upload(self.rect, &img, self.alpha);
             self.last = Some(cfg.clone());
         }
     }
@@ -1021,7 +1168,7 @@ impl Center {
             VK_TAB | VK_NEXT | VK_PRIOR => {
                 let backwards = key == VK_PRIOR as u32
                     || (key == VK_TAB as u32 && unsafe { GetAsyncKeyState(VK_SHIFT as i32) } < 0);
-                v.select((v.tab + if backwards { TABS.len() - 1 } else { 1 }) % TABS.len());
+                v.select(cycle(&ORDER, v.tab, if backwards { -1 } else { 1 }));
             }
             VK_DOWN | VK_UP => {
                 let down = key == VK_DOWN as u32;
@@ -1061,8 +1208,15 @@ impl Center {
         let p = cursor();
         if unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } < 0 {
             if let Some((x, y)) = self.drag {
-                self.rect = Rect::new(p.x - x, p.y - y, W, H).fit(area());
-                self.window.present(self.rect, 255);
+                if (p.x - x, p.y - y) != (self.rect.x, self.rect.y) {
+                    let next = Rect::new(p.x - x, p.y - y, W, H).fit(area());
+                    if next != self.rect {
+                        self.rect = next;
+                        self.alpha = 255;
+                        self.window.present(next, self.alpha);
+                        self.opening = false;
+                    }
+                }
                 return true;
             }
             if (0..698).contains(&(p.x - self.rect.x))
@@ -1075,20 +1229,19 @@ impl Center {
         } else {
             self.drag = None
         }
-        let hot = hit(
-            p.x - self.rect.x,
-            p.y - self.rect.y,
-            &rows(v.tab, cfg, v.session.slot),
-        );
+        let hot = hit(p.x - self.rect.x, p.y - self.rect.y, &self.displayed);
         if hot != v.hover || self.last.as_ref() != Some(cfg) {
             v.hover = hot;
             self.redraw(cfg, f);
         }
         if self.opening {
             let t = (self.opened.elapsed().as_secs_f32() / 0.16).min(1.);
-            self.window
-                .present(self.rect, 255 - (191. * (1. - t).powi(3)) as u8);
-            self.opening = t < 1.;
+            let alpha = 255 - (191. * (1. - t).powi(3)) as u8;
+            if self.alpha != alpha {
+                self.alpha = alpha;
+                self.window.present(self.rect, alpha);
+            }
+            self.opening = alpha < 255;
         }
         self.opening
     }
@@ -1096,6 +1249,24 @@ impl Center {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn frame_rate_picker_wraps_high_refresh() {
+        let a = Rect::new(0, 0, 2560, 1440);
+        let mut cfg = Settings::new(a);
+        let mut view = View::new(&cfg);
+        cfg.fps = 90;
+        for rate in [120, 144, 165, 30] {
+            assert!(view.session.change(&mut cfg, Action::Rate, 1, a));
+            assert_eq!(cfg.fps, rate);
+        }
+    }
+    #[test]
+    fn sidebar_routes_every_page() {
+        for (i, &id) in ORDER.iter().enumerate() {
+            assert_eq!(ORDER.iter().filter(|&&other| other == id).count(), 1);
+            assert!(hit(30, 92 + 31 * i as i32, &[]) == Some(Hit::Tab(id)));
+        }
+    }
     #[test]
     fn controls_match_all_modes() {
         let mut s = Settings::new(Rect::new(0, 0, 1920, 1080));
@@ -1155,7 +1326,7 @@ mod tests {
         let mut v = View::new(&s);
         for tab in 0..TABS.len() {
             v.select(tab);
-            let image = v.draw(&s, &f);
+            let image = v.draw(&s, &f, &rows(v.tab, &s, v.session.slot));
             assert_eq!(image.width(), W as u32);
             if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
                 image

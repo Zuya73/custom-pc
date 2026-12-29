@@ -99,16 +99,93 @@ fn hover_value(hover: Option<usize>, progress: f32, i: usize) -> f32 {
         0.
     }
 }
-pub fn dock(
-    fonts: &Fonts,
-    apps: &[App],
-    hover: Option<usize>,
-    progress: f32,
-    open: bool,
-) -> Pixmap {
-    let mut b = plate(108 + 44 * apps.len() as u32);
+pub struct Motion {
+    plate: Option<Pixmap>,
+    target: Option<usize>,
+    levels: Vec<f32>,
+    last: std::time::Instant,
+    pulse: Option<(usize, std::time::Instant)>,
+}
+impl Motion {
+    pub fn new() -> Self {
+        Self {
+            plate: None,
+            target: None,
+            levels: Vec::new(),
+            last: std::time::Instant::now(),
+            pulse: None,
+        }
+    }
+    pub fn invalidate(&mut self) {
+        self.plate = None;
+    }
+    pub fn launch(&mut self, slot: usize) {
+        if crate::ui::animations_enabled() {
+            self.pulse = Some((slot, std::time::Instant::now()));
+        }
+    }
+    pub fn advance(&mut self, hover: Option<usize>, count: usize, animate: bool) -> bool {
+        let now = std::time::Instant::now();
+        // A new hover should not inherit idle time. Subsequent frames use real elapsed time.
+        let dt = (now - self.last)
+            .as_secs_f32()
+            .min(if self.target == hover { 0.1 } else { 0.012 });
+        self.target = hover;
+        self.last = now;
+        self.levels.resize(count + 2, 0.);
+        let mut moving = false;
+        for (i, v) in self.levels.iter_mut().enumerate() {
+            let goal = match hover {
+                Some(j) if j == i => 1.,
+                Some(j) if animate && j >= 2 && i >= 2 && j.abs_diff(i) == 1 => 0.17,
+                _ => 0.,
+            };
+            if animate && (*v - goal).abs() > 0.005 {
+                let speed = if goal > *v { 26. } else { 18. };
+                *v += (goal - *v) * (1. - (-dt * speed).exp());
+                moving = true;
+            } else {
+                *v = goal;
+            }
+        }
+        if !animate
+            || self.pulse.is_some_and(|(i, start)| {
+                i >= count + 2 || now.duration_since(start).as_millis() >= 440
+            })
+        {
+            self.pulse = None;
+        }
+        moving || self.pulse.is_some()
+    }
+    fn level(&self, i: usize) -> f32 {
+        self.levels.get(i).copied().unwrap_or_default()
+    }
+    fn bounce(&self, i: usize) -> f32 {
+        let Some((j, t)) = self.pulse else { return 0. };
+        if i != j {
+            return 0.;
+        }
+        let u = (t.elapsed().as_secs_f32() / 0.44).min(1.);
+        (u * std::f32::consts::TAU).sin().abs() * (1. - u)
+    }
+}
+#[test]
+fn dock_motion_respects_reduced_motion() {
+    let mut m = Motion::new();
+    m.last -= std::time::Duration::from_millis(15);
+    assert!(m.advance(Some(3), 4, true));
+    assert!(m.level(2) > 0. && m.level(2) < m.level(3) && m.level(3) < 1.);
+    assert!(!m.advance(Some(2), 4, false));
+    assert_eq!((m.level(2), m.level(3)), (1., 0.));
+}
+pub fn dock(fonts: &Fonts, apps: &[App], motion: &mut Motion, open: bool) -> Pixmap {
+    let width = 108 + 44 * apps.len() as u32;
+    if motion.plate.as_ref().is_some_and(|p| p.width() != width) {
+        motion.plate = None;
+    }
+    let mut b = motion.plate.get_or_insert_with(|| plate(width)).clone();
     let t = Transform::identity();
-    let k = hover_value(hover, progress, 0);
+    let k = motion.level(0);
     highlight(&mut b, 32., 38., if open { 1. } else { k });
     let win = Transform::from_translate(0., -2. * k);
     let paint = gradient(
@@ -126,7 +203,7 @@ pub fn dock(
     if open {
         indicator(&mut b, 32., true)
     }
-    let k = hover_value(hover, progress, 1);
+    let k = motion.level(1);
     highlight(&mut b, 76., 38., k);
     let lift = Transform::from_translate(0., -2. * k);
     let ink = solid(PALE);
@@ -143,13 +220,14 @@ pub fn dock(
     line(&mut b, &handle.finish().unwrap(), &ink, 2.4, lift);
     for (i, app) in apps.iter().enumerate() {
         let x = 120. + 44. * i as f32;
-        let k = hover_value(hover, progress, i + 2);
+        let k = motion.level(i + 2);
+        let pulse = motion.bounce(i + 2);
         highlight(&mut b, x, 38., if app.active { 0.63 + 0.37 * k } else { k });
-        let y = 23. - (2. * k).round();
+        let y = 23. - 2. * k - 2.6 * pulse;
         if let Some(icon) = &app.icon {
-            let size = 32. + (k * 3.).round();
+            let size = 32. + k * 4. - pulse * 3.;
             let scale = Transform::from_scale(size / 32., size / 32.)
-                .post_translate((x - size / 2.).round(), (y - size / 2.).round());
+                .post_translate(x - size / 2., y - size / 2.);
             b.draw_pixmap(
                 0,
                 0,

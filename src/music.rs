@@ -26,6 +26,10 @@ pub struct Track {
     pub shuffle: bool,
     #[serde(skip)]
     pub page: usize,
+    #[serde(skip)]
+    pub lines: Option<std::rc::Rc<Vec<String>>>,
+    #[serde(skip)]
+    pub line: usize,
 }
 pub struct Music {
     link: Option<crate::link::Link>,
@@ -81,6 +85,9 @@ impl Music {
                     if t.key != self.track.key {
                         self.last_toggle = None;
                         self.started = now;
+                    } else {
+                        t.lines = self.track.lines.clone();
+                        t.line = self.track.line;
                     }
                     if t.title.chars().count() > 15 || t.artist.chars().count() > 24 {
                         t.page = (self.started.elapsed().as_secs() / 4) as usize;
@@ -96,6 +103,56 @@ impl Music {
             return true;
         }
         false
+    }
+    pub fn scroll_text(&mut self, forward: bool) {
+        if let Some(lines) = &self.track.lines {
+            let i = &mut self.track.line;
+            *i = if forward {
+                (*i + 2).min(lines.len().saturating_sub(1) / 2 * 2)
+            } else {
+                i.saturating_sub(2)
+            };
+        }
+    }
+    pub fn text_file(&mut self, edit: bool) -> std::io::Result<()> {
+        use std::{
+            fs,
+            io::{Error, ErrorKind, Read},
+        };
+        if !edit && self.track.lines.take().is_some() {
+            return Ok(());
+        }
+        if self.track.title.is_empty() {
+            return Err(ErrorKind::NotFound.into());
+        }
+        let dir = crate::config::folder().join("lyrics");
+        let path = dir.join(track_filename(&self.track.key));
+        if edit {
+            fs::create_dir_all(&dir)?;
+            if let Err(e) = fs::File::create_new(&path) {
+                if e.kind() != ErrorKind::AlreadyExists {
+                    return Err(e);
+                }
+            }
+            let root = std::env::var_os("SystemRoot").ok_or(Error::from(ErrorKind::NotFound))?;
+            std::process::Command::new(
+                std::path::PathBuf::from(root)
+                    .join("System32")
+                    .join("notepad.exe"),
+            )
+            .arg(path)
+            .spawn()?;
+        } else {
+            let mut raw = String::new();
+            fs::File::open(path)?.take(65536).read_to_string(&mut raw)?;
+            let lines = wrap_lines(&raw);
+            if lines.is_empty() {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            self.track.lines = Some(std::rc::Rc::new(lines));
+            self.track.line = 0;
+        }
+        Ok(())
     }
     pub fn press(&mut self, x: i32, y: i32) -> bool {
         if self.track.mask & 64 != 0 && (75..=93).contains(&y) && (36..=376).contains(&x) {
@@ -207,4 +264,50 @@ fn cover_format() {
     assert_eq!(art.pixel(40, 40).unwrap().red(), 0x46);
     assert_eq!(art.pixel(0, 0).unwrap().alpha(), 0);
     assert!(decode_cover(&b"zzzzzz".repeat(side * side)).is_none());
+}
+
+// Map track metadata to one local filename. Never treat a title as a path.
+fn track_filename(key: &str) -> String {
+    let id = key.bytes().fold(0xcbf29ce484222325u64, |acc, b| {
+        (acc ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    });
+    format!("track-{id:016x}.txt")
+}
+fn wrap_lines(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.trim_start_matches('\u{feff}').lines() {
+        let mut row = String::new();
+        for word in line.split_whitespace() {
+            let mut chars = word.chars().peekable();
+            while chars.peek().is_some() {
+                let next = chars.by_ref().take(25).collect::<String>();
+                if !row.is_empty() && row.chars().count() + 1 + next.chars().count() > 25 {
+                    out.push(std::mem::take(&mut row));
+                }
+                if !row.is_empty() {
+                    row.push(' ');
+                }
+                row.push_str(&next);
+            }
+        }
+        if !row.is_empty() {
+            out.push(row);
+        }
+    }
+    out
+}
+#[test]
+fn text_is_scoped_to_one_track() {
+    assert_eq!(
+        std::path::Path::new(&track_filename("../..\\demo"))
+            .components()
+            .count(),
+        1
+    );
+    assert_ne!(track_filename("A|A"), track_filename("A|B"));
+    assert_eq!(
+        wrap_lines("\u{feff}Пример  текста\r\n\nЭкран"),
+        ["Пример текста", "Экран"]
+    );
+    assert_eq!(wrap_lines(&"й".repeat(26)).len(), 2);
 }

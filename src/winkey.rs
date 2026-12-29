@@ -5,7 +5,24 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 pub const LAUNCH: u32 = WM_APP + 14;
+pub const SWITCH: u32 = WM_APP + 17;
+#[derive(Clone, Copy, Default)]
+pub struct Keys {
+    pub start: bool,
+    pub volume: bool,
+    pub switcher: bool,
+}
+impl Keys {
+    pub fn off() -> Self {
+        Self::default()
+    }
+    fn enabled(self) -> bool {
+        self.start || self.volume || self.switcher
+    }
+}
 thread_local! {
+ static KEYS:Cell<Keys>=const{Cell::new(Keys{start:false,volume:false,switcher:false})};
+ static SWITCHING:Cell<bool>=const{Cell::new(false)};
  static OWNER:Cell<HWND>=const{Cell::new(null_mut())};
  static STATE:Cell<Tap>=const{Cell::new(Tap{held:0,pending:false})};
 }
@@ -44,8 +61,55 @@ impl Tap {
 unsafe extern "system" fn shortcut(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let event = &*(lp as *const KBDLLHOOKSTRUCT);
-        if event.flags & LLKHF_INJECTED == 0 {
-            let key = event.vkCode as u16;
+        let key = event.vkCode as u16;
+        let down = event.flags & LLKHF_UP == 0;
+        let keys = KEYS.get();
+        let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
+        if keys.volume && matches!(key, VK_VOLUME_MUTE | VK_VOLUME_UP | VK_VOLUME_DOWN) {
+            let chord = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
+                .into_iter()
+                .any(held);
+            if crate::osd::volume_key(key, down, chord) {
+                return 1;
+            }
+        }
+        if keys.switcher && event.flags & LLKHF_INJECTED == 0 {
+            let owner = OWNER.get();
+            let active = SWITCHING.get();
+            if key == VK_TAB
+                && (active
+                    || (down
+                        && event.flags & LLKHF_ALTDOWN != 0
+                        && ![VK_CONTROL, VK_LWIN, VK_RWIN, VK_RMENU]
+                            .into_iter()
+                            .any(held)))
+            {
+                if !down {
+                    return 1;
+                }
+                if PostMessageW(owner, SWITCH, if held(VK_SHIFT) { 2 } else { 1 }, 0) != 0 {
+                    SWITCHING.set(true);
+                    return 1;
+                }
+            } else if active {
+                if !down && matches!(key, VK_MENU | VK_LMENU | VK_RMENU) {
+                    SWITCHING.set(false);
+                    PostMessageW(owner, SWITCH, 3, 0);
+                } else if down
+                    && !matches!(
+                        key,
+                        VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_MENU | VK_LMENU | VK_RMENU
+                    )
+                {
+                    SWITCHING.set(false);
+                    PostMessageW(owner, SWITCH, 4, 0);
+                    if key == VK_ESCAPE {
+                        return 1;
+                    }
+                }
+            }
+        }
+        if keys.start && event.flags & LLKHF_INJECTED == 0 {
             let mut state = STATE.get();
             if matches!(key, VK_LWIN | VK_RWIN) || state.pending {
                 let modified = matches!(key, VK_LWIN | VK_RWIN)
@@ -83,7 +147,23 @@ pub struct Binding {
     retry: Option<std::time::Instant>,
 }
 impl Binding {
-    pub fn sync(&mut self, enable: bool, owner: HWND) {
+    pub fn sync(&mut self, keys: Keys, owner: HWND) {
+        let enable = keys.enabled();
+        if KEYS.replace(keys).start != keys.start {
+            STATE.set(Tap::default());
+            if !self.hook.is_null() {
+                unsafe {
+                    if keys.start {
+                        SetPropW(owner, STATUS, 1usize as HANDLE);
+                    } else {
+                        RemovePropW(OWNER.get(), STATUS);
+                    }
+                }
+            }
+        }
+        if !keys.switcher {
+            SWITCHING.set(false);
+        }
         if enable != self.hook.is_null() {
             if !enable {
                 self.retry = None;
@@ -112,7 +192,7 @@ impl Binding {
                 if self.hook.is_null() {
                     self.retry =
                         Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
-                } else {
+                } else if keys.start {
                     SetPropW(owner, STATUS, 1usize as HANDLE);
                 }
             }
@@ -121,7 +201,7 @@ impl Binding {
 }
 impl Drop for Binding {
     fn drop(&mut self) {
-        self.sync(false, null_mut());
+        self.sync(Keys::off(), null_mut());
     }
 }
 #[test]
@@ -233,4 +313,22 @@ fn matching_win_release_after_mask() {
             ]
         );
     }
+}
+
+#[cfg(test)]
+pub fn test_media_callback(key: u16, down: bool) -> bool {
+    let old = KEYS.replace(Keys {
+        volume: true,
+        ..Keys::default()
+    });
+    let e = KBDLLHOOKSTRUCT {
+        vkCode: key as u32,
+        scanCode: 0,
+        flags: if down { 0 } else { LLKHF_UP },
+        time: 0,
+        dwExtraInfo: 0,
+    };
+    let result = unsafe { shortcut(HC_ACTION as i32, 0, (&e as *const KBDLLHOOKSTRUCT) as isize) };
+    KEYS.set(old);
+    result == 1
 }

@@ -18,7 +18,11 @@ impl Glass {
                 return false;
             }
             if !self.window.is_null() {
-                return true;
+                if IsWindow(self.window) != 0 {
+                    return true;
+                }
+                self.window = null_mut();
+                self.rect = None;
             }
             let h = CreateWindowExW(
                 WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
@@ -64,6 +68,15 @@ impl Glass {
                 self.failed = true;
                 return false;
             }
+            // Suppress the native second outline. The launcher owns the
+            // gradient stroke; Windows still supplies its acrylic backdrop.
+            let no_border = 0xffff_fffeu32;
+            DwmSetWindowAttribute(
+                h,
+                DWMWA_BORDER_COLOR as u32,
+                (&no_border as *const u32).cast(),
+                4,
+            );
             let corner = DWMWCP_ROUND;
             DwmSetWindowAttribute(
                 h,
@@ -80,19 +93,31 @@ impl Glass {
             self.hide();
             return;
         }
-        if self.rect != Some(r) {
+        let scale = (r.w as f32 / crate::launcher::W as f32).clamp(1., 2.);
+        let inset = (((crate::palette::radius(23.) * 0.35).max(5.) * scale).round() as i32)
+            .min(r.w.min(r.h) / 3);
+        let backdrop = Rect::new(r.x + inset, r.y + inset, r.w - 2 * inset, r.h - 2 * inset);
+        if self.rect != Some(backdrop)
+            || unsafe {
+                IsWindowVisible(self.window) == 0 || GetWindow(menu, GW_HWNDNEXT) != self.window
+            }
+        {
             unsafe {
-                SetWindowPos(
+                if SetWindowPos(
                     self.window,
                     menu,
-                    r.x + 8,
-                    r.y + 8,
-                    r.w - 16,
-                    r.h - 16,
+                    backdrop.x,
+                    backdrop.y,
+                    backdrop.w,
+                    backdrop.h,
                     SWP_SHOWWINDOW | SWP_NOACTIVATE,
-                );
+                ) == 0
+                {
+                    self.hide();
+                    return;
+                }
             }
-            self.rect = Some(r)
+            self.rect = Some(backdrop)
         }
     }
     pub fn hide(&mut self) {

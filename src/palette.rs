@@ -1,6 +1,6 @@
 use crate::{config::Settings, draw::Ink};
 use std::cell::Cell;
-pub const THEMES: [&str; 18] = [
+pub const THEMES: [&str; 22] = [
     "Neon",
     "Лёд",
     "Закат",
@@ -19,9 +19,13 @@ pub const THEMES: [&str; 18] = [
     "Токио",
     "Медь",
     "Лагуна",
+    "Cyber Samurai",
+    "Toxic",
+    "Obsidian",
+    "Synthwave",
 ];
 // Each set defines a cool highlight, the main accent and a contrasting hot stop.
-const STOPS: [[u32; 3]; 18] = [
+const STOPS: [[u32; 3]; THEMES.len()] = [
     [0x95adff, 0xb38eff, 0xff57bb],
     [0xb2eeff, 0x68cdff, 0x839dff],
     [0xffd68c, 0xff9461, 0xff6880],
@@ -40,6 +44,10 @@ const STOPS: [[u32; 3]; 18] = [
     [0x60edff, 0x899cff, 0xff509e],
     [0xf8dcc0, 0xe7ad7b, 0xe88063],
     [0x97ffed, 0x44d9cd, 0x66afff],
+    [0xffe6d5, 0xff6872, 0xff486a],
+    [0xe3ff82, 0xaaff46, 0x40f99f],
+    [0xdbe6ff, 0x98a6bb, 0xbba7d8],
+    [0x4af9ff, 0xc07dff, 0xff61b6],
 ];
 fn rgb(v: u32) -> [u8; 3] {
     let [_, r, g, b] = v.to_be_bytes();
@@ -48,12 +56,22 @@ fn rgb(v: u32) -> [u8; 3] {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Style {
     index: u8,
+    cursor: bool,
+    live: bool,
     color: Option<[u8; 3]>,
+    previous: Option<[u8; 3]>,
+    step: u8,
     radius: u8,
     alpha: u8,
     limits: [i32; 3],
 }
-thread_local! {static THEME:Cell<Style>=const{Cell::new(Style{index:0,color:None,radius:17,alpha:100,limits:[90,85,70]})};}
+thread_local! {static THEME:Cell<Style>=const{Cell::new(Style{index:0,cursor:false,live:true,color:None,previous:None,step:STEPS,radius:17,alpha:100,limits:[90,85,70]})};}
+// Quantize only the costly full-shell repaints. Unchanged palettes never read the clock.
+const STEPS: u8 = 10;
+thread_local! { static START:Cell<Option<std::time::Instant>>=const{Cell::new(None)}; }
+fn fade_step(elapsed: std::time::Duration) -> u8 {
+    (elapsed.as_millis() * 30 / 1000).min(STEPS as u128) as u8
+}
 pub fn select(cfg: &Settings, cover: Option<[u8; 3]>, wall: Option<[u8; 3]>) -> bool {
     let color = match cfg.accent {
         1 => Some([71, 215, 255]),
@@ -63,14 +81,41 @@ pub fn select(cfg: &Settings, cover: Option<[u8; 3]>, wall: Option<[u8; 3]>) -> 
         5 => Some(cfg.custom_color),
         _ => None,
     };
+    let old = THEME.get();
+    let mut previous = None;
+    let mut step = STEPS;
+    if cfg.animations && old.index == cfg.accent && matches!(cfg.accent, 3 | 4) {
+        if color != old.color {
+            if crate::ui::animations_enabled() {
+                START.set(Some(std::time::Instant::now()));
+                previous = old.color;
+                step = 0;
+            }
+        } else if old.step < STEPS {
+            if let Some(start) = START.get() {
+                step = fade_step(start.elapsed());
+                if step < STEPS {
+                    previous = old.previous;
+                }
+            }
+        }
+    }
     let next = Style {
+        previous,
+        step,
         index: cfg.accent,
+        cursor: cfg.neon_cursors,
+        live: cfg.live_wallpaper,
         color,
         radius: cfg.radius,
         alpha: cfg.card_opacity,
         limits: cfg.temp_limits,
     };
-    THEME.replace(next) != next
+    if next == old {
+        return false;
+    }
+    THEME.set(next);
+    true
 }
 pub fn radius(r: f32) -> f32 {
     // Keep fine strokes, audio bars and small circular details intact.
@@ -122,7 +167,21 @@ pub fn map(mut c: Ink) -> Ink {
             return out;
         }
     }
-    let Some(rgb) = theme.color else { return c };
+    let mut target = tint(c, theme.color);
+    if theme.step < STEPS {
+        // Blend the mapped colors, since interpolating raw RGB before hue
+        // normalization can abruptly turn complementary accents gray.
+        let from = tint(c, theme.previous);
+        let x = theme.step as f32 / STEPS as f32;
+        let t = x * x * (3. - 2. * x);
+        for j in 0..3 {
+            target[j] = (from[j] as f32 + (target[j] as f32 - from[j] as f32) * t).round() as u8;
+        }
+    }
+    target
+}
+fn tint(c: Ink, color: Option<[u8; 3]>) -> Ink {
+    let Some(rgb) = color else { return c };
     let [r, g, b, _] = c;
     if b <= g.saturating_add(5) || b < r / 2 {
         return c;
@@ -161,13 +220,69 @@ pub fn map(mut c: Ink) -> Ink {
     }
     out
 }
-// Sample only points belonging to the desktop, without storing a screenshot.
+pub fn wallpaper_interval() -> std::time::Duration {
+    std::time::Duration::from_secs(if THEME.get().live { 5 } else { 30 })
+}
+
+// Group by hue instead of averaging opposing neon lights into gray.
+// Only a count and weighted RGB sums per bucket are kept.
+#[derive(Default)]
+struct Tint([[u32; 4]; 12]);
+impl Tint {
+    fn add(&mut self, [r, g, b]: [u8; 3]) {
+        let hi = r.max(g).max(b);
+        let lo = r.min(g).min(b);
+        let saturation = hi - lo;
+        if saturation < 14 || hi < 24 {
+            return;
+        }
+        let (r, g, b) = (r as f32, g as f32, b as f32);
+        let hue = if hi as f32 == r {
+            (g - b) / saturation as f32
+        } else if hi as f32 == g {
+            2. + (b - r) / saturation as f32
+        } else {
+            4. + (r - g) / saturation as f32
+        };
+        let bucket = (hue * 2.).round().rem_euclid(12.) as usize;
+        let weight = saturation.min(128) as u32;
+        self.0[bucket][0] += weight;
+        for (i, c) in [r, g, b].into_iter().enumerate() {
+            self.0[bucket][1 + i] += weight * c as u32
+        }
+    }
+    fn dominant(&self) -> Option<[u8; 3]> {
+        let i = (0..12).max_by_key(|i| {
+            self.0[*i][0] * 2 + self.0[(*i + 11) % 12][0] + self.0[(*i + 1) % 12][0]
+        })?;
+        let combined: [u32; 4] = std::array::from_fn(|j| {
+            self.0[i][j] * 2 + self.0[(i + 11) % 12][j] + self.0[(i + 1) % 12][j]
+        });
+        (combined[0] >= 100).then(|| std::array::from_fn(|j| (combined[1 + j] / combined[0]) as u8))
+    }
+}
+fn desktop_host(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    if crate::shell::desktop(hwnd) {
+        return true;
+    }
+    let mut name = [0u16; 64];
+    let len = unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, name.as_mut_ptr(), 64)
+    };
+    matches!(
+        String::from_utf16_lossy(&name[..len as usize]).as_str(),
+        "WorkerW" | "WallpaperEngine"
+    )
+}
+// Sample only visible desktop points. Never store a screenshot or poll hidden apps.
 pub fn desktop_color() -> Option<[u8; 3]> {
     use std::ptr::null_mut;
     use windows_sys::Win32::{Foundation::POINT, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
     let area = crate::layer::area();
-    let mut sum = [0u32; 3];
-    let mut weights = 0;
+    let mut tint = Tint::default();
     unsafe {
         let dc = GetDC(null_mut());
         if dc.is_null() {
@@ -176,24 +291,29 @@ pub fn desktop_color() -> Option<[u8; 3]> {
         for y in 1..5 {
             for x in 1..7 {
                 let p = POINT {
-                    x: area.w * x / 7,
-                    y: area.h * y / 5,
+                    x: area.x + area.w * x / 7,
+                    y: area.y + area.h * y / 5,
                 };
                 let root = GetAncestor(WindowFromPoint(p), GA_ROOT);
-                if root.is_null() || !crate::shell::desktop(root) {
+                if !desktop_host(root) {
                     continue;
                 }
                 let [r, g, b, _] = GetPixel(dc, p.x, p.y).to_le_bytes();
-                let weight = (r.max(g).max(b) - r.min(g).min(b)) as u32;
-                for (v, c) in sum.iter_mut().zip([r, g, b]) {
-                    *v += weight * c as u32;
-                }
-                weights += weight;
+                tint.add([r, g, b]);
             }
         }
         ReleaseDC(null_mut(), dc);
     }
-    (weights > 60).then(|| sum.map(|v| (v / weights) as u8))
+    tint.dominant()
+}
+#[test]
+fn fade_has_bounded_cost_and_finishes() {
+    use std::time::Duration;
+    assert_eq!(fade_step(Duration::ZERO), 0);
+    assert_eq!(fade_step(Duration::from_millis(33)), 0);
+    assert_eq!(fade_step(Duration::from_millis(167)), 5);
+    assert_eq!(fade_step(Duration::from_millis(334)), STEPS);
+    assert_eq!(fade_step(Duration::from_secs(60)), STEPS);
 }
 #[test]
 fn preserve_contrast() {
@@ -238,4 +358,124 @@ fn all_themes_keep_text_legible() {
     }
     s.accent = 0;
     select(&s, None, None);
+}
+
+// Private client-area cursor. USER32 stays in control everywhere else,
+// including menus owned by Windows. Never replace a system cursor.
+struct Pointer {
+    handle: windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR,
+    colors: [Ink; 3],
+    size: i32,
+}
+impl Drop for Pointer {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::DestroyCursor(self.handle);
+        }
+    }
+}
+fn pointer_image(size: i32) -> Option<tiny_skia::Pixmap> {
+    use crate::draw::{fill, gradient, line, solid, ICE, LILAC, PINK};
+    use tiny_skia::{PathBuilder, Transform};
+    let mut image = tiny_skia::Pixmap::new(size as u32, size as u32)?;
+    let mut shape = PathBuilder::new();
+    shape.move_to(2., 2.);
+    for (x, y) in [
+        (3., 24.),
+        (8.5, 19.),
+        (13., 29.),
+        (17.5, 27.),
+        (13., 17.),
+        (21., 17.),
+    ] {
+        shape.line_to(x, y);
+    }
+    shape.close();
+    let path = shape.finish()?;
+    let t = Transform::from_scale(size as f32 / 32., size as f32 / 32.);
+    line(&mut image, &path, &solid([12, 7, 23, 255]), 2.8, t);
+    fill(
+        &mut image,
+        &path,
+        &gradient(2., 2., 13., 25., &[ICE, LILAC, PINK]),
+        t,
+    );
+    line(&mut image, &path, &solid([255, 255, 255, 230]), 0.8, t);
+    Some(image)
+}
+impl Pointer {
+    fn new(colors: [Ink; 3], size: i32) -> Option<Self> {
+        use windows_sys::Win32::{Graphics::Gdi::DeleteObject, UI::WindowsAndMessaging::*};
+        let image = pointer_image(size)?;
+        unsafe {
+            let icon = crate::layer::icon(&image);
+            if icon.is_null() {
+                return None;
+            }
+            let mut info: ICONINFO = std::mem::zeroed();
+            let ok = GetIconInfo(icon, &mut info);
+            DestroyIcon(icon);
+            if ok == 0 {
+                return None;
+            }
+            info.fIcon = 0;
+            info.xHotspot = (2 * size / 32) as u32;
+            info.yHotspot = info.xHotspot;
+            let handle = CreateIconIndirect(&info);
+            DeleteObject(info.hbmMask);
+            DeleteObject(info.hbmColor);
+            (!handle.is_null()).then(|| Self {
+                handle,
+                colors,
+                size,
+            })
+        }
+    }
+}
+pub fn set_cursor() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    thread_local! {static POINTER:std::cell::RefCell<Option<Pointer>>=const{std::cell::RefCell::new(None)};}
+    if !THEME.get().cursor {
+        return false;
+    }
+    let colors = [crate::draw::ICE, crate::draw::LILAC, crate::draw::PINK].map(map);
+    let size = unsafe { GetSystemMetrics(SM_CXCURSOR) }.clamp(24, 128);
+    POINTER.with(|cache| {
+        let mut current = cache.borrow_mut();
+        if current
+            .as_ref()
+            .is_none_or(|p| p.colors != colors || p.size != size)
+        {
+            let Some(pointer) = Pointer::new(colors, size) else {
+                return false;
+            };
+            unsafe {
+                SetCursor(pointer.handle);
+            }
+            *current = Some(pointer);
+        } else if let Some(p) = current.as_ref() {
+            unsafe {
+                SetCursor(p.handle);
+            }
+        }
+        true
+    })
+}
+#[test]
+fn desktop_hue_resists_gray_and_complementary_lights() {
+    let mut tint = Tint::default();
+    for _ in 0..20 {
+        tint.add([205, 205, 206]);
+    }
+    assert!(tint.dominant().is_none());
+    for _ in 0..6 {
+        tint.add([235, 45, 165]);
+    }
+    for _ in 0..5 {
+        tint.add([25, 215, 95]);
+    }
+    assert_eq!(tint.dominant(), Some([235, 45, 165]));
+    let cursor = pointer_image(48).unwrap();
+    assert!(cursor.pixel(6, 9).unwrap().alpha() > 200);
+    assert_eq!(cursor.pixel(46, 45).unwrap().alpha(), 0);
 }

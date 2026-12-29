@@ -69,13 +69,23 @@ const fn thresholds() -> [i32; 3] {
 const fn default_grid() -> i32 {
     12
 }
-pub const FRAME_RATES: [u32; 3] = [30, 60, 90];
+pub const FRAME_RATES: [u32; 6] = [30, 60, 90, 120, 144, 165];
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Settings {
+    #[serde(default = "enabled")]
+    pub volume_osd: bool,
+    #[serde(default = "enabled")]
+    pub game_mode: bool,
     #[serde(default)]
-    pub extra: [bool; 3],
+    pub neon_cursors: bool,
     #[serde(default)]
-    pub extra_pos: [Option<Rect>; 3],
+    pub switcher: bool,
+    #[serde(default = "enabled")]
+    pub live_wallpaper: bool,
+    #[serde(default)]
+    pub extra: [bool; 6],
+    #[serde(default)]
+    pub extra_pos: [Option<Rect>; 6],
     #[serde(default)]
     pub grid: bool,
     #[serde(default = "default_grid")]
@@ -134,8 +144,13 @@ pub struct Settings {
 impl Settings {
     pub fn new(area: Rect) -> Self {
         let mut s = Settings {
-            extra: [false; 3],
-            extra_pos: [None; 3],
+            volume_osd: true,
+            game_mode: true,
+            neon_cursors: false,
+            switcher: false,
+            live_wallpaper: true,
+            extra: [false; 6],
+            extra_pos: [None; 6],
             grid: false,
             grid_step: default_grid(),
             snap: false,
@@ -199,6 +214,18 @@ impl Settings {
             .filter(|v| v.len() == 3)
         {
             l.push(false.into())
+        }
+        for (field, default) in [
+            ("extra", serde_json::Value::Bool(false)),
+            ("extra_pos", serde_json::Value::Null),
+        ] {
+            if let Some(items) = value
+                .get_mut(field)
+                .and_then(serde_json::Value::as_array_mut)
+                .filter(|v| v.len() == 3)
+            {
+                items.resize(6, default);
+            }
         }
         let mut s = serde_json::from_value::<Self>(value).ok()?;
         if !SCALES.contains(&s.scale)
@@ -310,6 +337,59 @@ impl Settings {
             }
         }
         r.fit(work)
+    }
+    pub fn align_grid(&mut self) {
+        let mut layout = self.clone();
+        layout.grid = true;
+        layout.snap = false;
+        let mut placed: Vec<(Rect, Rect)> = Vec::new();
+        // Keep locked cards in place. If rounding would cover a neighbour,
+        // try one grid step on the same axis before falling back.
+        let mut cards: Vec<(usize, Rect)> = self
+            .panels
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(i, _)| !self.hidden[*i])
+            .collect();
+        cards.extend(
+            self.extra_pos
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| self.extra[*i])
+                .filter_map(|(i, p)| p.map(|r| (i + 4, r))),
+        );
+        cards.sort_by_key(|(i, _)| !self.locked.get(*i).copied().unwrap_or(false));
+        let overlaps = |a: Rect, b: Rect| {
+            a.x + 5 < b.right()
+                && b.x + 5 < a.right()
+                && a.y + 5 < b.bottom()
+                && b.y + 5 < a.bottom()
+        };
+        for &(i, r) in &cards {
+            let mut next = r;
+            if !self.locked.get(i).copied().unwrap_or(false) {
+                let work = crate::layer::work_for(r);
+                let base = layout.snap_widget(i, r, work);
+                let step = self.grid_step;
+                for (dx, dy) in [(0, 0), (0, step), (0, -step), (step, 0), (-step, 0)] {
+                    let t = Rect::new(base.x + dx, base.y + dy, r.w, r.h).fit(work);
+                    if !placed
+                        .iter()
+                        .any(|&(old, new)| overlaps(t, new) && !overlaps(r, old))
+                    {
+                        next = t;
+                        break;
+                    }
+                }
+            }
+            if i < 4 {
+                self.panels[i] = next
+            } else {
+                self.extra_pos[i - 4] = Some(next)
+            }
+            placed.push((r, next));
+        }
     }
     pub fn save(&self) -> std::io::Result<()> {
         self.write_file("settings")
@@ -446,6 +526,20 @@ mod tests {
 #[cfg(test)]
 mod desktop_tests {
     use super::*;
+    #[test]
+    fn previous_extra_cards_and_switches_migrate() {
+        let a = Rect::new(0, 0, 1920, 1080);
+        let mut value = serde_json::to_value(Settings::new(a)).unwrap();
+        value["extra"] = serde_json::json!([true, false, true]);
+        value["extra_pos"] = serde_json::json!([null, null, Rect::new(80, 40, 412, 154)]);
+        for key in ["game_mode", "volume_osd", "switcher", "neon_cursors"] {
+            value.as_object_mut().unwrap().remove(key);
+        }
+        let s = Settings::decode(&serde_json::to_vec(&value).unwrap(), a).unwrap();
+        assert_eq!(s.extra, [true, false, true, false, false, false]);
+        assert_eq!(s.extra_pos[2].unwrap().x, 80);
+        assert!(s.game_mode && s.volume_osd && !s.switcher && !s.neon_cursors);
+    }
     #[test]
     fn snapping_is_opt_in_and_monitor_relative() {
         let a = Rect::new(-1600, 20, 1600, 900);

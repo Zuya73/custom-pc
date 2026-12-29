@@ -277,7 +277,9 @@ fn bluetooth() -> Items {
 
 fn notifications() -> Items {
     let counts = crate::dock_apps::notification_counts(true)?;
-    Ok(counts
+    let mut ranked: Vec<_> = counts.into_iter().collect();
+    ranked.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    Ok(ranked
         .into_iter()
         .map(|(title, n)| Item {
             title,
@@ -308,6 +310,7 @@ pub struct Panel {
     rows: Vec<Item>,
     page: usize,
     pending: Option<Receiver<Items>>,
+    refreshed: Instant,
     status: &'static str,
 }
 
@@ -322,11 +325,19 @@ impl Panel {
             rows: Vec::new(),
             page: 0,
             pending: Some(rx),
+            refreshed: Instant::now(),
             status: "Загрузка…",
         }
     }
     pub fn tick(&mut self) -> bool {
         let Some(pending) = &self.pending else {
+            if self.kind == NOTICES && self.refreshed.elapsed().as_secs() >= 4 {
+                let (tx, rx) = channel();
+                self.pending = Some(rx);
+                std::thread::spawn(move || {
+                    let _ = tx.send(snapshot(NOTICES));
+                });
+            }
             return false;
         };
         match pending.try_recv() {
@@ -340,10 +351,15 @@ impl Panel {
                     "Нет доступных устройств"
                 };
             }
-            Ok(Err(message)) => self.status = message,
+            Ok(Err(message)) => {
+                self.rows.clear();
+                self.status = message;
+            }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => self.status = "Данные недоступны",
             _ => return false,
         }
+        self.refreshed = Instant::now();
+        self.page = self.page.min(self.pages() - 1);
         self.pending = None;
         true
     }
@@ -499,6 +515,7 @@ mod tests {
                 .collect(),
             page: 0,
             pending: None,
+            refreshed: Instant::now(),
             status: "",
         };
         assert_eq!(p.height(), 407);

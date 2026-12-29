@@ -9,12 +9,15 @@ mod dock_draw;
 mod draw;
 mod extras;
 mod glass;
+mod guides;
 mod launcher;
 mod layer;
 mod link;
 mod metrics;
 mod music;
 mod osd;
+mod pacing;
+mod switcher;
 mod updates;
 
 mod notice;

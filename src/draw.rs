@@ -148,18 +148,9 @@ impl Fonts {
         data: Option<&Forecast>,
         offline: bool,
     ) -> Pixmap {
-        let mut b = Pixmap::new(r.w as u32, r.h as u32).unwrap();
+        let mut b = card_background(r);
         let s = r.w as f32 / 412.;
         let t = Transform::from_scale(s, r.h as f32 / 154.);
-        let bg = round(5., 5., 402., 144., 17.);
-        line(&mut b, &bg, &solid([15, 4, 25, 100]), 5., t);
-        fill(
-            &mut b,
-            &bg,
-            &gradient(155., 0., 67., 154., &[[40, 22, 57, 236], [16, 11, 30, 242]]),
-            t,
-        );
-        line(&mut b, &bg, &edge(412., 154.), 1.5, t);
         let label = |b: &mut Pixmap, txt: &str, x: f32, y: f32, size: f32, c: Ink| {
             let font = if size > 80. {
                 &self.light
@@ -442,37 +433,132 @@ pub(crate) fn text(
 ) {
     // Glyphs bypass tiny-skia paints, so apply the active theme here once.
     let c = crate::palette::map(c);
-    let width = txt
-        .chars()
-        .map(|ch| font.metrics(ch, size).advance_width + spacing)
-        .sum::<f32>()
-        - spacing;
-    let mut x = center.0 - width * 0.5;
-    let baseline = (center.1 + size * 0.35).round() as i32;
-    let w = b.width() as i32;
-    let h = b.height() as i32;
-    let bytes = b.data_mut();
-    for ch in txt.chars() {
-        let (m, alpha) = font.rasterize(ch, size);
-        let x0 = x.round() as i32 + m.xmin;
-        let y0 = baseline - m.height as i32 - m.ymin;
-        for (i, a) in alpha.into_iter().enumerate() {
-            let xx = x0 + (i % m.width) as i32;
-            let yy = y0 + (i / m.width) as i32;
-            if a == 0 || xx < 0 || yy < 0 || xx >= w || yy >= h {
+    GLYPHS.with_borrow_mut(|cache| {
+        let width = txt
+            .chars()
+            .map(|ch| cache.get(font, ch, size).0.advance_width + spacing)
+            .sum::<f32>()
+            - spacing;
+        let mut x = center.0 - width * 0.5;
+        let baseline = (center.1 + size * 0.35).round() as i32;
+        let w = b.width() as usize;
+        let h = b.height() as i32;
+        let bytes = b.data_mut();
+        for ch in txt.chars() {
+            let (m, alpha) = cache.get(font, ch, size);
+            let x0 = x.round() as i32 + m.xmin;
+            let y0 = baseline - m.height as i32 - m.ymin;
+            x += m.advance_width + spacing;
+            let left = (-x0).max(0) as usize;
+            let right = m.width.min((w as i32 - x0).max(0) as usize);
+            if left >= right {
                 continue;
             }
-            let offset = 4 * (yy * w + xx) as usize;
-            for channel in 0..4 {
-                let dst = &mut bytes[offset + channel];
-                *dst = ((c[channel] as u32 * a as u32 + *dst as u32 * (255 - a as u32) + 127) / 255)
-                    as u8;
+            for (row, mask) in alpha.chunks_exact(m.width).enumerate() {
+                let y = y0 + row as i32;
+                if !(0..h).contains(&y) {
+                    continue;
+                }
+                let offset = (y as usize * w + (x0 + left as i32) as usize) * 4;
+                let dst = &mut bytes[offset..offset + 4 * (right - left)];
+                for (pixel, &opacity) in dst
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(&mask[left..right])
+                {
+                    if opacity == 0 {
+                        continue;
+                    }
+                    if opacity == 255 {
+                        *pixel = c;
+                        continue;
+                    }
+                    let a = u32::from(opacity);
+                    for (dst, ink) in pixel.iter_mut().zip(c) {
+                        *dst =
+                            ((u32::from(ink) * a + u32::from(*dst) * (255 - a) + 127) / 255) as u8;
+                    }
+                }
             }
         }
-        x += m.advance_width + spacing;
-    }
+    })
 }
 
+type GlyphKey = (usize, char, u32);
+type Glyph = (fontdue::Metrics, Box<[u8]>);
+#[derive(Default)]
+struct Glyphs {
+    entries: std::collections::HashMap<GlyphKey, Glyph>,
+    order: std::collections::VecDeque<GlyphKey>,
+    bytes: usize,
+}
+impl Glyphs {
+    fn get(&mut self, font: &Font, ch: char, size: f32) -> &Glyph {
+        let key = (font.file_hash(), ch, size.to_bits());
+        if !self.entries.contains_key(&key) {
+            let (m, mask) = font.rasterize(ch, size);
+            while self.bytes + mask.len() > 2 * 1024 * 1024 || self.entries.len() >= 2048 {
+                let Some(old) = self.order.pop_front() else {
+                    break;
+                };
+                self.bytes -= self.entries.remove(&old).unwrap().1.len();
+            }
+            self.bytes += mask.len();
+            self.order.push_back(key);
+            self.entries.insert(key, (m, mask.into_boxed_slice()));
+        }
+        &self.entries[&key]
+    }
+}
+pub(crate) fn advance(font: &Font, ch: char, size: f32) -> f32 {
+    GLYPHS.with_borrow_mut(|cache| cache.get(font, ch, size).0.advance_width)
+}
+type BackgroundKey = (i32, i32, u32, [Ink; 7]);
+thread_local! {
+    static GLYPHS:std::cell::RefCell<Glyphs>=std::cell::RefCell::new(Glyphs::default());
+    static BACKGROUND:std::cell::RefCell<Option<(BackgroundKey,Pixmap)>>=const{std::cell::RefCell::new(None)};
+}
+pub(crate) fn card_background(r: BoxPx) -> Pixmap {
+    let key = (
+        r.w,
+        r.h,
+        crate::palette::radius(17.).to_bits(),
+        [
+            [15, 4, 25, 100],
+            [40, 22, 57, 236],
+            [16, 11, 30, 242],
+            LILAC,
+            [134, 105, 203, 255],
+            [226, 104, 202, 255],
+            PINK,
+        ]
+        .map(crate::palette::map),
+    );
+    BACKGROUND.with_borrow_mut(|slot| {
+        if let Some((old, b)) = slot.as_ref() {
+            if old == &key {
+                return b.clone();
+            }
+        }
+        let mut b = Pixmap::new(r.w as u32, r.h as u32).unwrap();
+        let s = r.w as f32 / 412.;
+        let t = Transform::from_scale(s, r.h as f32 / 154.);
+        let bg = round(5., 5., 402., 144., 17.);
+        line(&mut b, &bg, &solid([15, 4, 25, 100]), 5., t);
+        fill(
+            &mut b,
+            &bg,
+            &gradient(155., 0., 67., 154., &[[40, 22, 57, 236], [16, 11, 30, 242]]),
+            t,
+        );
+        line(&mut b, &bg, &edge(412., 154.), 1.5, t);
+        if b.data().len() <= 1024 * 1024 {
+            *slot = Some((key, b.clone()));
+        }
+        b
+    })
+}
 pub fn logo() -> Pixmap {
     let mut b = Pixmap::new(23, 23).unwrap();
     let paint = gradient(
@@ -512,23 +598,41 @@ pub fn frame(w: i32, h: i32, boxes: &[BoxPx], radius: f32) -> Pixmap {
 }
 impl Fonts {
     pub fn player(&self, r: BoxPx, m: &crate::music::Track) -> Pixmap {
-        let mut b = Pixmap::new(r.w as u32, r.h as u32).unwrap();
+        let mut b = card_background(r);
         let s = r.w as f32 / 412.;
         let t = Transform::from_scale(s, r.h as f32 / 154.);
-        let bg = round(5., 5., 402., 144., 17.);
-        line(&mut b, &bg, &solid([15, 4, 25, 100]), 5., t);
-        fill(
-            &mut b,
-            &bg,
-            &gradient(155., 0., 67., 154., &[[40, 22, 57, 236], [16, 11, 30, 242]]),
-            t,
-        );
-        line(&mut b, &bg, &edge(412., 154.), 1.5, t);
         if let Some(colors) = cover_colors(&m.art) {
-            fill(&mut b, &bg, &gradient(5., 5., 402., 100., &colors), t);
+            let bg = round(5., 5., 402., 144., 17.);
+            // Album colors are image content, independent of the UI accent.
+            let stops = colors
+                .into_iter()
+                .enumerate()
+                .map(|(i, [r, g, b, a])| {
+                    GradientStop::new(i as f32 / 6., Color::from_rgba8(r, g, b, a))
+                })
+                .collect();
+            if let Some(shader) = LinearGradient::new(
+                Point::from_xy(5., 5.),
+                Point::from_xy(407., 105.),
+                stops,
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                fill(
+                    &mut b,
+                    &bg,
+                    &Paint {
+                        shader,
+                        ..Default::default()
+                    },
+                    t,
+                );
+            }
             line(&mut b, &bg, &edge(412., 154.), 1.5, t);
         }
-        let (center, available) = if let Some(album) = &m.cover {
+        let (center, available) = if m.lines.is_some() {
+            (206., 364.)
+        } else if let Some(album) = &m.cover {
             let ratio = 58. / album.width() as f32;
             b.draw_pixmap(
                 0,
@@ -550,7 +654,7 @@ impl Fonts {
             let mut v = String::new();
             let mut width = 0.;
             for ch in txt.chars().filter(|ch| !ch.is_control()) {
-                let advance = self.semibold.metrics(ch, size * s).advance_width;
+                let advance = advance(&self.semibold, ch, size * s);
                 if width + advance > available * s {
                     v.push('…');
                     pages.push(v);
@@ -572,29 +676,69 @@ impl Fonts {
                 c,
             );
         };
-        label("Я Н Д Е К С   М У З Ы К А", 23., 11., PINK);
-        label(
-            if m.title.is_empty() {
-                "Яндекс Музыка"
-            } else {
-                &m.title
-            },
-            48.,
-            21.,
-            WHITE,
-        );
-        label(
-            if m.mask == 0 {
-                "Открой вкладку в Chrome"
-            } else if m.artist.is_empty() {
-                "Моя волна"
-            } else {
-                &m.artist
-            },
-            71.,
-            15.,
-            PALE,
-        );
+        if let Some(lines) = &m.lines {
+            label(
+                &format!(
+                    "ТЕКСТ   ·   {} / {}",
+                    m.line / 2 + 1,
+                    lines.len().div_ceil(2)
+                ),
+                23.,
+                11.,
+                PINK,
+            );
+            for (i, line) in lines.iter().skip(m.line).take(2).enumerate() {
+                let width = line
+                    .chars()
+                    .map(|ch| advance(&self.semibold, ch, 16. * s))
+                    .sum::<f32>();
+                let size = (16. * (348. * s / width.max(1.)).min(1.)).max(10.);
+                label(
+                    line,
+                    46. + i as f32 * 22.,
+                    size,
+                    if i == 0 { WHITE } else { PALE },
+                );
+            }
+        } else {
+            label("Я Н Д Е К С   М У З Ы К А", 23., 11., PINK);
+            label(
+                if m.title.is_empty() {
+                    "Яндекс Музыка"
+                } else {
+                    &m.title
+                },
+                48.,
+                21.,
+                WHITE,
+            );
+            label(
+                if m.mask == 0 {
+                    "Открой вкладку в Chrome"
+                } else if m.artist.is_empty() {
+                    "Моя волна"
+                } else {
+                    &m.artist
+                },
+                71.,
+                15.,
+                PALE,
+            );
+        }
+        if m.playing && m.lines.is_none() {
+            let paint = gradient(316., 0., 66., 0., &[LILAC, PINK]);
+            for (i, h) in PLAYER_BARS.get().iter().enumerate() {
+                if *h > 0 {
+                    let height = *h as f32;
+                    fill(
+                        &mut b,
+                        &round(324. + i as f32 * 4.5, 23. - height / 2., 2.6, height, 1.3),
+                        &paint,
+                        t,
+                    );
+                }
+            }
+        }
         if let Some(p) = m.progress.filter(|_| m.mask & 64 != 0) {
             let width = 340. * f32::from(p.min(1000)) / 1000.;
             fill(
@@ -1044,7 +1188,7 @@ impl Fonts {
                     let measure = |value: &str| {
                         value
                             .chars()
-                            .map(|ch| self.semibold.metrics(ch, 12. * s).advance_width)
+                            .map(|ch| advance(&self.semibold, ch, 12. * s))
                             .sum::<f32>()
                             / s
                     };
@@ -1249,4 +1393,125 @@ pub(crate) fn weather_click(x: i32, y: i32, forecast: Option<&Forecast>) {
         1
     };
     CARD_PAGES.set(pages)
+}
+
+thread_local! {
+    static PLAYER_BARS:std::cell::Cell<[u8;12]>=const{std::cell::Cell::new([0;12])};
+    static NEXT_BARS:std::cell::Cell<Option<std::time::Instant>>=const{std::cell::Cell::new(None)};
+}
+pub(crate) fn player_levels(levels: &crate::audio::Levels) -> bool {
+    let now = std::time::Instant::now();
+    if NEXT_BARS.get().is_some_and(|at| at > now) {
+        return false;
+    }
+    NEXT_BARS.set(Some(now + std::time::Duration::from_millis(220)));
+    let next = std::array::from_fn(|i| {
+        let peak = levels[i * levels.len() / 12..(i + 1) * levels.len() / 12]
+            .iter()
+            .copied()
+            .fold(0., f32::max);
+        if peak < 0.015 {
+            0
+        } else {
+            (2. + peak.min(1.).sqrt() * 13.).round() as u8
+        }
+    });
+    PLAYER_BARS.replace(next) != next
+}
+#[test]
+fn player_spectrum_throttled() {
+    assert!(player_levels(&[0.6; crate::audio::BANDS]));
+    assert!(!player_levels(&[0.; crate::audio::BANDS]));
+    NEXT_BARS.set(None);
+    assert!(player_levels(&[0.; crate::audio::BANDS]));
+    NEXT_BARS.set(None);
+    assert!(!player_levels(&[0.; crate::audio::BANDS]));
+}
+
+#[test]
+#[ignore = "local rendering benchmark with Windows fonts"]
+fn widget_render_benchmark() {
+    use std::{hint::black_box, time::Instant};
+    let fonts = Fonts::load().unwrap();
+    let mut image = Pixmap::new(700, 80).unwrap();
+    let r = BoxPx::new(0, 0, 412, 154);
+    let mut stats = crate::metrics::Snapshot {
+        usage: [Some(47), Some(18), Some(55)],
+        ghz: Some(4.72),
+        cpu_c: Some(58),
+        gpu_c: Some(46),
+        ..Default::default()
+    };
+    let track = crate::music::Track {
+        title: "Ночной город и огни".into(),
+        artist: "Предпросмотр".into(),
+        playing: true,
+        mask: 127,
+        progress: Some(700),
+        ..Default::default()
+    };
+    for pass in 0..4 {
+        let now = Instant::now();
+        for n in 0..2000 {
+            text(
+                &mut image,
+                &fonts.semibold,
+                "Погода в Ульяновске · Процессор 4,72 ГГц · 58 °C",
+                (340., 40.),
+                [14., 16., 18., 21.][n % 4],
+                0.,
+                PALE,
+            );
+            black_box(&image);
+        }
+        let glyphs = now.elapsed().as_micros();
+        let now = Instant::now();
+        for n in 0..200 {
+            stats.usage[0] = Some(n % 101);
+            black_box(fonts.card(1, r, stats, None, false));
+            black_box(fonts.player(r, &track));
+        }
+        println!(
+            "pass {pass} labels-us {glyphs} cards-us {}",
+            now.elapsed().as_micros()
+        );
+    }
+}
+
+#[test]
+#[ignore = "uses Windows fonts"]
+fn bounded_widget_cache() {
+    let fonts = Fonts::load().unwrap();
+    let mut image = Pixmap::new(220, 48).unwrap();
+    let render = |img: &mut Pixmap| {
+        text(
+            img,
+            &fonts.semibold,
+            "  Пример №42 · 18 °C",
+            (8., 20.),
+            18.,
+            0.,
+            PINK,
+        );
+        text(img, &fonts.light, "08:27", (219., 50.), 58., 0., ICE);
+    };
+    render(&mut image);
+    GLYPHS.with_borrow_mut(|cache| {
+        for i in 0..2100 {
+            cache.get(&fonts.semibold, 'А', 10. + i as f32 / 400.);
+        }
+        assert!(cache.bytes <= 2 * 1024 * 1024 && cache.entries.len() <= 2048);
+    });
+    let mut again = Pixmap::new(220, 48).unwrap();
+    render(&mut again);
+    assert_eq!(image.data(), again.data());
+    let mut cfg = crate::config::Settings::new(BoxPx::new(0, 0, 2560, 1440));
+    let rect = BoxPx::new(0, 0, 412, 154);
+    let base = card_background(rect);
+    assert_eq!(base.data(), card_background(rect).data());
+    cfg.card_opacity = 45;
+    crate::palette::select(&cfg, None, None);
+    assert_ne!(base.data(), card_background(rect).data());
+    cfg.card_opacity = 100;
+    crate::palette::select(&cfg, None, None);
 }

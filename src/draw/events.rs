@@ -630,7 +630,7 @@ pub(super) fn draw(fonts: &Fonts, b: &mut Pixmap, t: Transform) {
             let mut shown = String::new();
             let mut width = 0.;
             for ch in title.chars() {
-                width += fonts.semibold.metrics(ch, 15. * s).advance_width;
+                width += super::advance(&fonts.semibold, ch, 15. * s);
                 if width > 220. * s {
                     shown.push('…');
                     break;

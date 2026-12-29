@@ -1,5 +1,4 @@
-//! Short read-only overlays for system output changes.
-//! The audio worker never creates playback streams or modifies endpoint volume.
+//! Native endpoint control for volume keys, plus output device notifications.
 use crate::{
     config::Rect,
     draw::{
@@ -112,71 +111,200 @@ fn read(v: &IAudioEndpointVolume) -> Option<Level> {
         ))
     }
 }
-fn observe(refresh: Receiver<()>, events: Sender<Event>) {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Command {
+    Refresh,
+    Louder,
+    Quieter,
+    Toggle,
+}
+fn target(level: Level, command: Command) -> Level {
+    match command {
+        Command::Louder => (level.0.saturating_add(2).min(100), false),
+        Command::Quieter => (level.0.saturating_sub(2), false),
+        Command::Toggle => (level.0, !level.1),
+        Command::Refresh => level,
+    }
+}
+// Re-resolve the default playback device at key time, including after an
+// endpoint change. Never create an audio stream or invoke the shell flyout.
+fn adjust(cmd: Command) -> Option<Level> {
+    unsafe {
+        let devices: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER).ok()?;
+        let d = devices.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
+        let v: IAudioEndpointVolume = d.Activate(CLSCTX_ALL, None).ok()?;
+        let before = read(&v)?;
+        let after = target(before, cmd);
+        if after.0 != before.0 {
+            v.SetMasterVolumeLevelScalar(after.0 as f32 / 100., std::ptr::null())
+                .ok()?;
+        }
+        if after.1 != before.1 {
+            v.SetMute(after.1, std::ptr::null()).ok()?;
+        }
+        read(&v)
+    }
+}
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+#[derive(Clone)]
+struct Route {
+    tx: SyncSender<Command>,
+    ready: Arc<AtomicBool>,
+}
+thread_local! {
+    static ROUTE: std::cell::RefCell<Option<Route>>=const{std::cell::RefCell::new(None)};
+    static HELD:std::cell::Cell<u8>=const{std::cell::Cell::new(0)};
+}
+// Called on the UI thread by the binding. Keep COM, rendering and waits out
+// of the keyboard callback. Only consume a press accepted by a live worker.
+pub fn volume_key(key: u16, down: bool, modified: bool) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    let (bit, command) = match key {
+        VK_VOLUME_UP => (1, Command::Louder),
+        VK_VOLUME_DOWN => (2, Command::Quieter),
+        VK_VOLUME_MUTE => (4, Command::Toggle),
+        _ => return false,
+    };
+    let held = HELD.get();
+    if !down {
+        HELD.set(held & !bit);
+        return held & bit != 0;
+    }
+    if modified {
+        return false;
+    }
+    if command == Command::Toggle && held & bit != 0 {
+        return true;
+    }
+    let accepted = ROUTE.with_borrow(|slot| {
+        slot.as_ref()
+            .is_some_and(|r| r.ready.load(Ordering::Acquire) && r.tx.try_send(command).is_ok())
+    });
+    if accepted {
+        HELD.set(held | bit);
+    }
+    accepted
+}
+pub const CHANGED: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 18;
+fn observe(
+    refresh: Receiver<Command>,
+    events: Sender<Event>,
+    ready: Arc<AtomicBool>,
+    ui_thread: u32,
+) {
     let mut previous: Option<Output> = None;
-    let mut level = None;
-    let mut volume = None;
     let mut next = Instant::now();
     loop {
         if Instant::now() >= next {
             next = Instant::now() + Duration::from_secs(3);
-            if let Ok((info, device)) = scan() {
-                if let Some(old) = &previous {
-                    if let Some(change) = info.change(old) {
+            match scan() {
+                Ok((info, device)) => {
+                    ready.store(device.as_ref().and_then(read).is_some(), Ordering::Release);
+                    if let Some(change) = previous.as_ref().and_then(|old| info.change(old)) {
                         if events.send(change).is_err() {
                             break;
                         }
                     }
-                    if info.current != old.current {
-                        level = None;
+                    previous = Some(info);
+                }
+                Err(_) => ready.store(false, Ordering::Release),
+            }
+        }
+        match refresh.recv_timeout(next.saturating_duration_since(Instant::now())) {
+            Ok(Command::Refresh) => next = next.min(Instant::now() + Duration::from_millis(200)),
+            Ok(cmd) => match adjust(cmd) {
+                Some(value) => {
+                    if events.send(Event::Volume(value)).is_err() {
+                        break;
+                    }
+                    // Interrupt the idle wait after the endpoint has acknowledged the command.
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                            ui_thread, CHANGED, 0, 0,
+                        );
                     }
                 }
-                previous = Some(info);
-                volume = device;
-            }
-        }
-        if let Some(value) = volume.as_ref().and_then(read) {
-            if level.replace(value).is_some_and(|old| old != value)
-                && events.send(Event::Volume(value)).is_err()
-            {
-                break;
-            }
-        }
-        match refresh.recv_timeout(Duration::from_millis(110)) {
-            Ok(()) => next = Instant::now() + Duration::from_millis(200),
+                None => {
+                    ready.store(false, Ordering::Release);
+                    next = Instant::now() + Duration::from_secs(1);
+                }
+            },
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
     }
 }
 struct Worker {
-    refresh: SyncSender<()>,
+    route: Route,
     events: Receiver<Event>,
+    bound: bool,
 }
 impl Worker {
     fn new() -> Self {
-        let (refresh, rx) = sync_channel(1);
+        let ui_thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        let (cmd, rx) = sync_channel(32);
         let (tx, events) = channel();
+        let ready = Arc::new(AtomicBool::new(false));
+        let route = Route {
+            tx: cmd,
+            ready: ready.clone(),
+        };
         std::thread::spawn(move || unsafe {
             if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
-                observe(rx, tx);
+                observe(rx, tx, ready, ui_thread);
                 CoUninitialize();
             }
         });
-        Self { refresh, events }
+        Self {
+            route,
+            events,
+            bound: false,
+        }
+    }
+    fn bind(&mut self, enabled: bool) {
+        if self.bound != enabled {
+            self.bound = enabled;
+            HELD.set(0);
+            ROUTE.set(enabled.then(|| self.route.clone()));
+        }
     }
 }
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.bind(false);
+    }
+}
+
 struct Overlay {
     event: Event,
     shown: Instant,
     changed: Instant,
     rect: Rect,
     alpha: u8,
+    from: f32,
 }
 pub struct Osd {
     layer: Layer,
     worker: Option<Worker>,
     view: Option<Overlay>,
+}
+impl Overlay {
+    fn position(&self, animated: bool) -> f32 {
+        if let Event::Volume((level, _)) = self.event {
+            let u = if animated {
+                (self.changed.elapsed().as_secs_f32() / 0.075).min(1.)
+            } else {
+                1.
+            };
+            level as f32 + (self.from - level as f32) * (1. - u).powi(3)
+        } else {
+            0.
+        }
+    }
 }
 impl Osd {
     pub fn new() -> Self {
@@ -193,30 +321,49 @@ impl Osd {
     }
     pub fn devices_changed(&mut self) {
         if let Some(w) = &self.worker {
-            let _ = w.refresh.try_send(());
+            let _ = w.route.tx.try_send(Command::Refresh);
         }
     }
-    pub fn tick(&mut self, f: &Fonts, enabled: bool) -> bool {
-        if !enabled {
+    pub fn tick(&mut self, f: &Fonts, notify: bool, volume: bool) -> bool {
+        if !notify && !volume {
             self.hide();
             return false;
         }
         let worker = self.worker.get_or_insert_with(Worker::new);
+        worker.bind(volume);
+        let allowed = |event: &Event| match event {
+            Event::Volume(_) => volume,
+            Event::Device(..) => notify,
+        };
+        if self.view.as_ref().is_some_and(|v| !allowed(&v.event)) {
+            self.layer.hide();
+            self.view = None;
+        }
         let mut dirty = false;
         while let Ok(event) = worker.events.try_recv() {
+            if !allowed(&event) {
+                continue;
+            }
             let now = Instant::now();
             let a = area();
             let rect = Rect::new(a.x + (a.w - 336) / 2, a.y + 28, 336, 76).fit(a);
             let mut shown = now;
+            let mut from = if let Event::Volume((value, _)) = event {
+                value as f32
+            } else {
+                0.
+            };
             if let Some(view) = &self.view {
                 if matches!(event, Event::Volume(_)) && matches!(view.event, Event::Volume(_)) {
                     shown = view.shown;
+                    from = view.position(crate::ui::animations_enabled());
                 }
             }
             self.view = Some(Overlay {
                 event,
                 shown,
                 changed: now,
+                from,
                 rect,
                 alpha: 0,
             });
@@ -246,18 +393,28 @@ impl Osd {
         };
         let alpha = (ease * 255.).max(1.) as u8;
         let pulse = device && animated && elapsed < 0.7;
-        if dirty || pulse {
-            let img = paint(f, &view.event, if pulse { elapsed / 0.7 } else { 1. });
+        let moving = animated && matches!(view.event,Event::Volume((v,_)) if v as f32!=view.from);
+        if dirty || pulse || moving {
+            let position = view.position(animated);
+            if elapsed >= 0.075 {
+                view.from = position;
+            }
+            let img = paint(
+                f,
+                &view.event,
+                if pulse { elapsed / 0.7 } else { 1. },
+                position,
+            );
             self.layer.upload(pos, &img, alpha);
         } else if view.alpha != alpha {
             self.layer.present(pos, alpha);
         }
         view.alpha = alpha;
         self.layer.place(pos, HWND_TOPMOST);
-        pulse || progress < 1.
+        pulse || moving || progress < 1.
     }
 }
-fn paint(f: &Fonts, event: &Event, pulse: f32) -> Pixmap {
+fn paint(f: &Fonts, event: &Event, pulse: f32, position: f32) -> Pixmap {
     let mut b = Pixmap::new(336, 76).unwrap();
     let t = Transform::identity();
     let body = round(2., 2., 332., 72., 19.);
@@ -298,7 +455,7 @@ fn paint(f: &Fonts, event: &Event, pulse: f32) -> Pixmap {
                 0.,
                 ICE,
             );
-            let length = 2.84 * (*level as f32);
+            let length = 2.84 * position;
             fill(
                 &mut b,
                 &round(26., 46., 284., 7., 3.5),
@@ -397,10 +554,133 @@ fn read_only_osd() {
     .into_iter()
     .enumerate()
     {
-        let img = paint(&f, &event, 0.5);
+        let img = paint(
+            &f,
+            &event,
+            0.5,
+            if let Event::Volume((n, _)) = event {
+                n as f32
+            } else {
+                0.
+            },
+        );
         if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
             img.save_png(std::path::PathBuf::from(dir).join(format!("osd-{n}.png")))
                 .unwrap();
         }
     }
+}
+
+#[cfg(test)]
+mod controls {
+    use super::*;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    #[test]
+    fn safe_bounds_and_mute() {
+        assert_eq!(target((99, false), Command::Louder), (100, false));
+        assert_eq!(target((0, false), Command::Quieter), (0, false));
+        assert_eq!(target((64, true), Command::Louder), (66, false));
+        assert_eq!(target((64, true), Command::Toggle), (64, false));
+        assert_eq!(target((64, false), Command::Toggle), (64, true));
+    }
+    #[test]
+    fn key_route_suppresses_only_accepted_media_presses() {
+        let (tx, rx) = sync_channel(2);
+        let ready = Arc::new(AtomicBool::new(false));
+        let mut w = Worker {
+            route: Route {
+                tx,
+                ready: ready.clone(),
+            },
+            events: channel().1,
+            bound: false,
+        };
+        w.bind(true);
+        assert!(!volume_key(VK_VOLUME_UP, true, false));
+        ready.store(true, Ordering::Release);
+        assert!(!volume_key(VK_VOLUME_UP, true, true));
+        assert!(!volume_key(VK_VOLUME_UP, false, false));
+        assert!(!volume_key(VK_MEDIA_NEXT_TRACK, true, false));
+        for (key, cmd) in [
+            (VK_VOLUME_UP, Command::Louder),
+            (VK_VOLUME_DOWN, Command::Quieter),
+            (VK_VOLUME_MUTE, Command::Toggle),
+        ] {
+            assert!(volume_key(key, true, false));
+            assert!(volume_key(key, true, false));
+            assert!(volume_key(key, false, false));
+            assert_eq!(rx.try_recv(), Ok(cmd));
+            if cmd != Command::Toggle {
+                assert_eq!(rx.try_recv(), Ok(cmd));
+            }
+            assert!(rx.try_recv().is_err());
+        }
+        w.bind(false);
+        assert!(!volume_key(VK_VOLUME_DOWN, true, false));
+        w.bind(true);
+        drop(rx);
+        assert!(!volume_key(VK_VOLUME_DOWN, true, false));
+    }
+    #[test]
+    #[ignore = "interactive default audio endpoint; read only"]
+    fn real_worker_connects_and_releases_keys() {
+        let mut worker = Worker::new();
+        worker.bind(true);
+        let started = Instant::now();
+        while !worker.route.ready.load(Ordering::Acquire)
+            && started.elapsed() < Duration::from_secs(4)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(worker.route.ready.load(Ordering::Acquire));
+        assert!(ROUTE.with_borrow(Option::is_some));
+        drop(worker);
+        assert!(ROUTE.with_borrow(Option::is_none));
+    }
+}
+
+#[test]
+#[ignore = "temporary overlay on a Windows desktop with a simulated volume endpoint"]
+fn media_callback_uses_one_overlay() {
+    use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
+    if std::env::var_os("NEON_TEST_OVERFLOW").is_none() {
+        return;
+    }
+    let _ = crate::layer::register(Some(DefWindowProcW));
+    let f = Fonts::load().unwrap();
+    let (tx, rx) = sync_channel(4);
+    let (send, events) = channel();
+    let mut osd = Osd::new();
+    osd.worker = Some(Worker {
+        route: Route {
+            tx,
+            ready: Arc::new(AtomicBool::new(true)),
+        },
+        events,
+        bound: false,
+    });
+    osd.tick(&f, false, true);
+    let mut value = (75, false);
+    let window = osd.layer.hwnd;
+    for (key, cmd) in [
+        (VK_VOLUME_DOWN, Command::Quieter),
+        (VK_VOLUME_UP, Command::Louder),
+        (VK_VOLUME_MUTE, Command::Toggle),
+        (VK_VOLUME_MUTE, Command::Toggle),
+    ] {
+        assert!(crate::winkey::test_media_callback(key, true));
+        assert!(crate::winkey::test_media_callback(key, false));
+        assert_eq!(rx.try_recv().unwrap(), cmd);
+        assert!(rx.try_recv().is_err());
+        value = target(value, cmd);
+        send.send(Event::Volume(value)).unwrap();
+        osd.tick(&f, false, true);
+        assert_eq!(osd.view.as_ref().unwrap().event, Event::Volume(value));
+        assert_eq!(osd.layer.hwnd, window);
+        assert!(crate::layer::visible(window));
+    }
+    assert_eq!(value, (75, false));
+    osd.tick(&f, false, false);
+    assert!(!crate::layer::visible(window));
+    assert!(!volume_key(VK_VOLUME_UP, true, false));
 }

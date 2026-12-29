@@ -19,6 +19,9 @@ pub struct Snapshot {
     pub ram: Option<Memory>,
     pub installed: Option<u64>,
     pub board: Option<i32>,
+    pub fps: Option<u32>,
+    pub gpu_clock: Option<u32>,
+    pub gpu_hot: Option<i32>,
     pub drives: [Option<i32>; 4],
     pub power: [Option<u32>; 2],
     pub fans: [Option<u32>; 4],
@@ -190,6 +193,9 @@ fn parse(xml: &str) -> Snapshot {
         vram: memory("SUSEDVMEM", "SFREEVMEM"),
         ram: memory("SUSEDMEM", "SFREEMEM"),
         board: temp("TMOBO"),
+        fps: value("SRTSSFPS", 5000.).filter(|n| *n > 0),
+        gpu_clock: value("SGPU1CLK", 10000.),
+        gpu_hot: temp("TGPU1HOT"),
         drives: ["THDD1", "THDD2", "THDD3", "THDD4"].map(temp),
         fans: ["FCHA1", "FCHA2", "FCHA4", "FCHA6"].map(|k| value(k, 30000.)),
         power: ["PCPUPKG", "PGPU1"].map(|k| value(k, 3000.)),
@@ -342,4 +348,13 @@ fn secondary_sensors() {
     assert_eq!(s.power, [Some(51), None]);
     assert_eq!(s.volumes[0], Some(('C', 50, 170)));
     assert_eq!(s.network, Some((7., 1.)));
+}
+#[test]
+fn game_data_does_not_invent_frames() {
+    assert_eq!(parse("<id>SRTSSFPS</id><value>0</value>").fps, None);
+    let s=parse("<id>SRTSSFPS</id><value>144</value><id>TGPU1HOT</id><value>73</value><id>SGPU1CLK</id><value>2535</value>");
+    assert_eq!(
+        (s.fps, s.gpu_hot, s.gpu_clock),
+        (Some(144), Some(73), Some(2535))
+    );
 }

@@ -127,7 +127,7 @@ pub fn file_icon(path: &Path) -> Option<Pixmap> {
         image
     }
 }
-fn window_icon(hwnd: HWND) -> Option<Pixmap> {
+pub(crate) fn window_icon(hwnd: HWND) -> Option<Pixmap> {
     unsafe {
         let mut icon = 0;
         SendMessageTimeoutW(

@@ -192,6 +192,7 @@ fn rank(name: &str, query: &str) -> Option<u8> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hit {
+    Folders,
     Search,
     Close,
     Clear,
@@ -205,7 +206,30 @@ enum Hit {
     PowerAction(usize),
     Dismiss,
 }
+fn group(path: &Path) -> &str {
+    if !path.is_absolute() {
+        return "Параметры Windows";
+    }
+    match path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+    {
+        Some(dir) if !dir.eq_ignore_ascii_case("Programs") => dir,
+        _ => "Программы",
+    }
+}
+#[derive(Default)]
+enum View {
+    #[default]
+    All,
+    Folders,
+    Folder(String),
+}
 pub struct Launcher {
+    backdrop: Option<(bool, Pixmap)>,
+    view: View,
+    folders: Vec<(String, usize)>,
     pub acrylic: bool,
     entries: Vec<Entry>,
     icons: HashMap<PathBuf, Pixmap>,
@@ -226,6 +250,9 @@ pub struct Launcher {
 impl Launcher {
     pub fn new() -> Self {
         Self {
+            backdrop: None,
+            view: View::All,
+            folders: Vec::new(),
             acrylic: false,
             entries: Vec::new(),
             icons: HashMap::new(),
@@ -253,16 +280,40 @@ impl Launcher {
         self.hits.clear();
         self.power = None;
         self.query.clear();
+        self.view = View::All;
         self.pins = 0;
         self.focus = search;
         self.filter();
     }
+    fn switch_folders(&mut self) {
+        self.view = match &self.view {
+            View::Folders => View::All,
+            View::All | View::Folder(_) => View::Folders,
+        };
+        self.filter()
+    }
     fn filter(&mut self) {
+        if self.query.is_empty() && matches!(self.view, View::Folders) {
+            let mut groups = std::collections::BTreeMap::new();
+            for entry in &self.entries {
+                *groups.entry(group(&entry.path)).or_insert(0usize) += 1;
+            }
+            self.folders = groups.into_iter().map(|(s, n)| (s.to_owned(), n)).collect();
+            self.results = (0..self.folders.len()).collect();
+            self.selected = 0;
+            self.failed = false;
+            self.dirty = true;
+            return;
+        }
         let q = self.query.trim().to_lowercase();
         let mut matches: Vec<_> = self
             .entries
             .iter()
             .enumerate()
+            .filter(|(_, e)| {
+                !self.query.is_empty()
+                    || !matches!(&self.view,View::Folder(dir) if dir!=group(&e.path))
+            })
             .filter_map(|(i, e)| rank(&e.folded, &q).map(|r| (r, i)))
             .collect();
         matches.sort_by_key(|&(priority, idx)| {
@@ -306,8 +357,17 @@ impl Launcher {
                     self.filter();
                 }
                 Update::Icon(path, icon) => {
+                    if !self.dirty && !(self.query.is_empty() && matches!(self.view, View::Folders))
+                    {
+                        let n = self.per_page();
+                        self.dirty = self
+                            .results
+                            .iter()
+                            .skip(self.selected / n * n)
+                            .take(n)
+                            .any(|&i| self.entries[i].path == path);
+                    }
                     self.icons.insert(path, icon);
-                    self.dirty = true;
                 }
             }
         }
@@ -317,6 +377,11 @@ impl Launcher {
         let Some(&j) = self.results.get(i) else {
             return false;
         };
+        if self.query.is_empty() && matches!(self.view, View::Folders) {
+            self.view = View::Folder(self.folders[j].0.clone());
+            self.filter();
+            return false;
+        }
         let path = &self.entries[j].path;
         self.failed = !open(path);
         if !self.failed {
@@ -342,6 +407,9 @@ impl Launcher {
         let last = self.results.len().saturating_sub(1);
         self.failed = false;
         match vk {
+            8 | 0x1b if self.query.is_empty() && !matches!(self.view, View::All) => {
+                self.switch_folders()
+            }
             0x1b => return true,
             0x0d => return self.launch(self.selected),
             8 => {
@@ -368,6 +436,13 @@ impl Launcher {
             self.filter();
         }
     }
+    pub fn invalidate(&mut self) {
+        self.backdrop = None;
+    }
+    pub fn hover_changed(&self, old: Option<(i32, i32)>, new: Option<(i32, i32)>) -> bool {
+        let target = |pt: Option<(i32, i32)>| pt.and_then(|(x, y)| self.hit(x, y));
+        target(old) != target(new)
+    }
     fn hit(&self, x: i32, y: i32) -> Option<Hit> {
         self.hits
             .iter()
@@ -376,6 +451,9 @@ impl Launcher {
             .map(|(h, _)| *h)
     }
     pub fn entry(&self, x: i32, y: i32) -> Option<&Path> {
+        if self.query.is_empty() && matches!(self.view, View::Folders) {
+            return None;
+        }
         if let Some(Hit::Item(i)) = self.hit(x, y) {
             return Some(&self.entries[*self.results.get(i)?].path);
         }
@@ -401,6 +479,7 @@ impl Launcher {
         let hit = self.hit(x, y);
         self.failed = false;
         match hit {
+            Some(Hit::Folders) => self.switch_folders(),
             Some(Hit::Dismiss) => self.power = None,
             Some(Hit::Power) => self.power = Some(0),
             Some(Hit::PowerAction(i)) => return self.invoke_power(i),
@@ -441,23 +520,37 @@ impl Launcher {
         false
     }
     pub fn draw(&mut self, fonts: &Fonts, apps: &[App], cursor: Option<(i32, i32)>) -> Pixmap {
-        let mut b = Pixmap::new(W as u32, H as u32).unwrap();
-        // Limit the effect of a bright backdrop to 10 levels per channel.
-        let a = if self.acrylic { 245 } else { 253 };
         let body = round(4., 4., W as f32 - 8., H as f32 - 8., 23.);
-        fill(
-            &mut b,
-            &body,
-            &gradient(
-                20.,
-                0.,
-                352.,
-                680.,
-                &[[46, 27, 65, a], [26, 18, 44, a], [17, 13, 31, a]],
-            ),
-            T,
-        );
-        line(&mut b, &body, &edge(W as f32, H as f32), 1.6, T);
+        if self
+            .backdrop
+            .as_ref()
+            .is_some_and(|(acrylic, _)| *acrylic != self.acrylic)
+        {
+            self.backdrop = None;
+        }
+        let mut b = self
+            .backdrop
+            .get_or_insert_with(|| {
+                let mut b = Pixmap::new(W as u32, H as u32).unwrap();
+                // Limit the effect of a bright backdrop to 10 levels per channel.
+                let a = if self.acrylic { 245 } else { 253 };
+                fill(
+                    &mut b,
+                    &body,
+                    &gradient(
+                        20.,
+                        0.,
+                        352.,
+                        680.,
+                        &[[46, 27, 65, a], [26, 18, 44, a], [17, 13, 31, a]],
+                    ),
+                    T,
+                );
+                line(&mut b, &body, &edge(W as f32, H as f32), 1.6, T);
+                (self.acrylic, b)
+            })
+            .1
+            .clone();
         self.hits.clear();
         let n = self.per_page();
         let mut hit = |kind, rect| {
@@ -553,6 +646,23 @@ impl Launcher {
             124
         };
         if self.query.is_empty() {
+            let rect = [184, 87, 166, 36];
+            let hot = hit(Hit::Folders, rect);
+            tile(&mut b, rect, hot, !matches!(self.view, View::All));
+            let caption = match self.view {
+                View::All => "Папки",
+                View::Folders => "Все приложения",
+                View::Folder(_) => "‹  К папкам",
+            };
+            text(
+                &mut b,
+                &fonts.semibold,
+                caption,
+                (267., 105.),
+                14.,
+                0.,
+                if hot { WHITE } else { LILAC },
+            );
             let rect = [361, 87, 159, 36];
             let hot = hit(Hit::Center, rect);
             tile(&mut b, rect, hot, false);
@@ -571,7 +681,11 @@ impl Launcher {
         let heading = if self.failed {
             "Не удалось открыть приложение"
         } else if self.query.is_empty() {
-            "Приложения"
+            match &self.view {
+                View::All => "Приложения",
+                View::Folders => "Папки приложений",
+                View::Folder(s) => s.as_str(),
+            }
         } else {
             "Результаты поиска"
         };
@@ -607,10 +721,41 @@ impl Launcher {
             let j = k % n;
             let x = 30 + (j % 2) as i32 * 326;
             let y = top + (j / 2) as i32 * 53;
-            let item = &self.entries[idx];
+
             let rect = [x, y, 318, 48];
             let hot = hit(Hit::Item(k), rect);
             let selected = k == self.selected;
+            if self.query.is_empty() && matches!(self.view, View::Folders) {
+                let (name, count) = &self.folders[idx];
+                tile(&mut b, rect, hot, selected);
+                let (fx, fy) = (x as f32 + 13., y as f32 + 13.);
+                fill(&mut b, &round(fx, fy, 14., 10., 3.), &solid(LILAC), T);
+                fill(
+                    &mut b,
+                    &round(fx, fy + 4., 30., 19., 4.),
+                    &gradient(fx, fy, 30., 19., &[ICE, LILAC, PINK]),
+                    T,
+                );
+                label(
+                    &mut b,
+                    fonts,
+                    name,
+                    (x + 56, y + 24, 203),
+                    15.,
+                    if hot || selected { WHITE } else { PALE },
+                );
+                text(
+                    &mut b,
+                    &fonts.semibold,
+                    &count.to_string(),
+                    ((x + 287) as f32, (y + 24) as f32),
+                    14.,
+                    0.,
+                    ICE,
+                );
+                continue;
+            }
+            let item = &self.entries[idx];
             let recent = self.query.is_empty() && self.recent.contains(&item.path);
             if hot || selected || recent {
                 tile(&mut b, rect, hot, selected)
@@ -911,6 +1056,50 @@ mod tests {
                 .save_png(PathBuf::from(&dir).join("power.png"))
                 .unwrap();
         }
+    }
+    #[test]
+    fn folder_navigation_and_global_search() {
+        let mut menu = Launcher::new();
+        menu.entries = [
+            ("one", r"C:\Programs\Tools\one.lnk"),
+            ("two", r"C:\Programs\Tools\two.lnk"),
+            ("three", "ms-settings:"),
+        ]
+        .into_iter()
+        .map(|(s, p)| Entry {
+            name: s.into(),
+            folded: s.into(),
+            path: p.into(),
+        })
+        .collect();
+        menu.switch_folders();
+        assert_eq!(menu.folders.len(), 2);
+        let i = menu
+            .folders
+            .iter()
+            .position(|(name, n)| name == "Tools" && *n == 2)
+            .unwrap();
+        assert!(!menu.launch(i));
+        assert_eq!(menu.results, vec![0, 1]);
+        menu.character('h');
+        assert_eq!(menu.results, vec![2]);
+        assert!(!menu.key(8));
+        assert_eq!(menu.results, vec![0, 1]);
+        assert!(!menu.key(27));
+        assert!(matches!(menu.view, View::Folders));
+        assert!(!menu.key(8));
+        assert!(matches!(menu.view, View::All));
+    }
+    #[test]
+    fn hover_only_changes_on_crossing_targets() {
+        let mut menu = Launcher::new();
+        menu.hits = vec![
+            (Hit::Search, [0, 0, 100, 100]),
+            (Hit::Clear, [50, 0, 50, 100]),
+        ];
+        assert!(!menu.hover_changed(Some((4, 4)), Some((45, 80))));
+        assert!(menu.hover_changed(Some((4, 4)), Some((55, 80))));
+        assert!(menu.hover_changed(Some((55, 80)), None));
     }
     #[test]
     fn search_order() {

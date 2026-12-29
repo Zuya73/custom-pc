@@ -215,6 +215,8 @@ pub struct Dock {
     open: bool,
     initial_focus: HWND,
     menu_dirty: bool,
+    backdrop: Option<Pixmap>,
+    motion: art::Motion,
     hover: Option<Hit>,
     hov_time: Instant,
     shown_tip: bool,
@@ -261,6 +263,8 @@ impl Dock {
             open: false,
             initial_focus: null_mut(),
             menu_dirty: true,
+            backdrop: None,
+            motion: art::Motion::new(),
             hover: None,
             hov_time: now,
             shown_tip: false,
@@ -288,6 +292,9 @@ impl Dock {
         self.flyout.notify(message);
     }
     pub fn invalidate(&mut self) {
+        self.backdrop = None;
+        self.launcher.invalidate();
+        self.motion.invalidate();
         self.dirty = true;
         self.menu_dirty = true;
         self.flyout.invalidate();
@@ -477,6 +484,9 @@ impl Dock {
         if self.is_menu(h) && self.open {
             let r = bounds(h).unwrap_or(self.layout.menu());
             let (x, y) = menu_point(r, p);
+            if let Some(i) = self.launcher.pin(x, y) {
+                self.motion.launch(i + 2);
+            }
             if self.launcher.click(x, y, self.apps.list()) {
                 self.close()
             }
@@ -496,6 +506,7 @@ impl Dock {
             Some(Hit::Weather) => open(crate::weather::URL),
             Some(Hit::Dock(i)) => {
                 if let Some(app) = self.apps.list().get(i - 2) {
+                    self.motion.launch(i);
                     dock_apps::activate(app)
                 }
             }
@@ -614,36 +625,42 @@ impl Dock {
             self.acrylic && self.open && !self.opening,
         );
     }
-    fn paint_bar(&self, fonts: &Fonts, progress: f32) -> Pixmap {
+    fn paint_bar(&mut self, fonts: &Fonts, progress: f32) -> Pixmap {
         let l = self.layout;
-        let mut bg = art::background(
-            l.logical_width,
-            fonts,
-            self.weather.as_ref().map(|(n, s, c)| (*n, s.as_str(), *c)),
-            self.hover == Some(Hit::Weather),
-        );
+        // The entire unhovered tray and weather layer stays fixed during icon animation.
+        let mut bg = if let Some(cached) = &self.backdrop {
+            cached.clone()
+        } else {
+            let mut bg = art::background(
+                l.logical_width,
+                fonts,
+                self.weather.as_ref().map(|(n, s, c)| (*n, s.as_str(), *c)),
+                self.hover == Some(Hit::Weather),
+            );
+
+            let t = art::tray(
+                fonts,
+                match self.hover {
+                    Some(Hit::Tray(i)) => Some(i),
+                    _ => None,
+                },
+                progress,
+                &self.language,
+                self.overflow.visible(),
+            );
+            part(&mut bg, &t, l.tray);
+            if !matches!(self.hover, Some(Hit::Tray(_))) {
+                self.backdrop = Some(bg.clone());
+            }
+            bg
+        };
         let d = art::dock(
             fonts,
             &self.apps.list()[..l.count],
-            match self.hover {
-                Some(Hit::Dock(i)) => Some(i),
-                _ => None,
-            },
-            progress,
+            &mut self.motion,
             self.open,
         );
         part(&mut bg, &d, l.dock);
-        let t = art::tray(
-            fonts,
-            match self.hover {
-                Some(Hit::Tray(i)) => Some(i),
-                _ => None,
-            },
-            progress,
-            &self.language,
-            self.overflow.visible(),
-        );
-        part(&mut bg, &t, l.tray);
         fit_image(bg, l.bar)
     }
     pub fn tick(&mut self, forecast: Option<&Forecast>) -> Option<Rect> {
@@ -673,6 +690,7 @@ impl Dock {
         let n = Instant::now();
         let reset = !self.enabled || self.layout.bar != bar;
         if reset {
+            self.backdrop = None;
             if self.enabled {
                 self.up();
                 self.flyout.hide();
@@ -728,6 +746,7 @@ impl Dock {
         if due || reset {
             let lang = language();
             if lang != self.language {
+                self.backdrop = None;
                 self.language = lang;
                 self.dirty = true;
             }
@@ -735,6 +754,7 @@ impl Dock {
             let minute = draw::local();
             if weather != self.weather || minute != self.minute {
                 self.dirty = true;
+                self.backdrop = None;
                 self.minute = minute;
                 self.weather = weather
             }
@@ -784,8 +804,9 @@ impl Dock {
 
         if let Some((start, from, to)) = self.slide {
             let t = (start.elapsed().as_secs_f32() / 0.18).min(1.);
-            self.layout.dock = to + ((from - to) as f32 * (1. - t).powi(3)).round() as i32;
-            self.dirty = true;
+            let x = to + ((from - to) as f32 * (1. - t).powi(3)).round() as i32;
+            self.dirty |= self.layout.dock != x;
+            self.layout.dock = x;
             if t >= 1. {
                 self.slide = None;
             }
@@ -793,6 +814,9 @@ impl Dock {
         let p = cursor();
         let h = self.layout.hit(p);
         if h != self.hover {
+            if matches!(h, Some(Hit::Weather | Hit::Tray(_))) || self.hover == Some(Hit::Weather) {
+                self.backdrop = None;
+            }
             self.hover = h;
             self.hov_time = Instant::now();
             self.shown_tip = false;
@@ -805,15 +829,25 @@ impl Dock {
             let mouse = (p.x >= r.x && p.x < r.right() && p.y >= r.y && p.y < r.bottom())
                 .then(|| menu_point(r, p));
             if mouse != self.menu_mouse {
+                self.menu_dirty |= self.launcher.hover_changed(self.menu_mouse, mouse);
                 self.menu_mouse = mouse;
-                self.menu_dirty = true
             }
         }
         let k = (self.hov_time.elapsed().as_secs_f32() / 0.14).min(1.);
-        let moving = h.is_some() && k < 1. && crate::ui::animations_enabled();
+        let animate = crate::ui::animations_enabled();
+        let moving = self.motion.advance(
+            if let Some(Hit::Dock(i)) = h {
+                Some(i)
+            } else {
+                None
+            },
+            self.layout.count,
+            animate,
+        ) || (matches!(h, Some(Hit::Tray(_))) && k < 1. && animate);
         let r = self.layout.bar;
         let tray_fading = self.overflow.animate(fonts, r, h == Some(Hit::Tray(0)));
         if self.expanded != self.overflow.visible() {
+            self.backdrop = None;
             self.expanded = self.overflow.visible();
             self.dirty = true
         }
@@ -1005,7 +1039,11 @@ fn render_local_panel() {
     assert!(!list.is_empty());
     let l = Layout::new(Rect::new(0, 1392, 2560, 48), list.len());
     let mut bg = art::background(2560, &fonts, Some((-7, "Облачно", false)), false);
-    part(&mut bg, &art::dock(&fonts, list, None, 1., true), l.dock);
+    part(
+        &mut bg,
+        &art::dock(&fonts, list, &mut art::Motion::new(), true),
+        l.dock,
+    );
     part(
         &mut bg,
         &art::tray(&fonts, None, 1., &language(), false),

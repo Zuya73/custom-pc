@@ -3,8 +3,14 @@ use crate::draw::{ICE, LILAC, PINK};
 use tiny_skia::Pixmap;
 pub fn spectrum(width: i32, levels: &[f32], cfg: &Settings, phase: f32) -> Pixmap {
     let mut b = Pixmap::new(width as u32, 54).unwrap();
+    paint(&mut b, levels, cfg, phase);
+    b
+}
+pub fn paint(b: &mut Pixmap, levels: &[f32], cfg: &Settings, phase: f32) {
+    let width = b.width() as i32;
+    b.data_mut().fill(0);
     if levels.is_empty() || !levels.iter().any(|v| *v > 0.001) {
-        return b;
+        return;
     }
     // Keep a constant visual pitch independently of the FFT band count.
     let half = (width / 12).max(1);
@@ -15,6 +21,7 @@ pub fn spectrum(width: i32, levels: &[f32], cfg: &Settings, phase: f32) -> Pixma
     };
     let palette = [ICE, LILAC, PINK, LILAC, ICE].map(crate::palette::map);
     let style = cfg.spectrum_style;
+    let phase = if cfg.animations { phase } else { 0. };
     let height_limit = 0.46 * cfg.spectrum_height.clamp(30, 100) as f32;
     let gain = cfg.sensitivity.clamp(50, 200) as f32 / 100.;
     let pixels = b.data_mut();
@@ -45,23 +52,43 @@ pub fn spectrum(width: i32, levels: &[f32], cfg: &Settings, phase: f32) -> Pixma
                 (255. * a) as u8,
             ];
             let off = ((y * width + col) * 4) as usize;
-            pixels[off..off + 4].copy_from_slice(&rgba);
+            if pixels[off + 3] < rgba[3] {
+                pixels[off..off + 4].copy_from_slice(&rgba);
+            }
         };
         if style == 1 || style == 4 {
-            let next = (((i as f32 + 1.5) / half as f32) * last as f32).min(last as f32);
-            let j = next as usize;
-            let v = band(j) + (band((j + 1).min(last)) - band(j)) * next.fract();
-            let end = 50. - height_limit * (v * gain).clamp(0., 1.).powf(0.82) * edge;
+            // Cubic B-spline. Shared tangents avoid seams on steep peaks.
+            let sample = |idx: i32| {
+                let z = ((idx as f32 + 0.5) / half as f32).clamp(0., 1.);
+                let pos = z * last as f32;
+                let j = pos as usize;
+                let v = band(j) + (band((j + 1).min(last)) - band(j)) * pos.fract();
+                50. - height_limit * (v * gain).clamp(0., 1.).powf(0.82) * ((1. - z) * 16.).min(1.)
+            };
+            let (p0, p1, p2, p3) = (sample(i - 1), top, sample(i + 1), sample(i + 2));
             for dx in 0..6 {
                 let col = x + dx - 3;
-                let ridge = top + (end - top) * dx as f32 / 6.;
+                let t = dx as f32 / 6.;
+                let ridge = (p0 * (1. - t).powi(3)
+                    + p1 * (4. - 6. * t * t + 3. * t.powi(3))
+                    + p2 * (1. + 3. * t + 3. * t * t - 3. * t.powi(3))
+                    + p3 * t.powi(3))
+                    / 6.;
+                let height = 51. - ridge;
+                let curtain = if style == 4 {
+                    0.5 + 0.5 * (col as f32 * 0.055 + phase * 1.8).sin()
+                } else {
+                    0.
+                };
                 for y in (ridge as i32 - 5)..54 {
                     let d = y as f32 - ridge;
                     let a = if style == 1 {
                         (1.7 - d.abs()).clamp(0., 1.) + 0.23 * (1. - d.abs() / height).max(0.)
                     } else {
                         let t = ((d + 5.) / (height + 7.)).clamp(0., 1.);
-                        t * t * 0.88 + 0.15 * (1. - d.abs() / 5.).max(0.)
+                        let strand =
+                            (1. - (d - height * (0.24 + 0.2 * curtain)).abs() / 3.).max(0.);
+                        t * t * 0.85 + 0.28 * (1. - d.abs() / 5.).max(0.) + 0.27 * curtain * strand
                     };
                     paint(col, y, a);
                     paint(width - 1 - col, y, a);
@@ -100,9 +127,23 @@ pub fn spectrum(width: i32, levels: &[f32], cfg: &Settings, phase: f32) -> Pixma
             }
         }
     }
-    b
 }
 
+#[test]
+fn no_decorative_drift_with_animations_disabled() {
+    for style in [3, 4] {
+        let cfg = Settings {
+            animations: false,
+            spectrum_style: style,
+            ..Settings::new(Default::default())
+        };
+        let levels = [0.35, 0.75, 0.1];
+        assert_eq!(
+            spectrum(516, &levels, &cfg, 0.).data(),
+            spectrum(516, &levels, &cfg, 1.).data()
+        );
+    }
+}
 #[test]
 fn wide_spectrum() {
     assert!(

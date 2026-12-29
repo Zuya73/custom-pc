@@ -288,6 +288,7 @@ pub struct Shell {
     tray: Layer,
     start: Layer,
     bars: Layer,
+    spectrum: Option<tiny_skia::Pixmap>,
     last_active: HWND,
     menu: HWND,
     since: Instant,
@@ -316,6 +317,7 @@ impl Shell {
             tray: Layer::new("Neon · Трей", false),
             start: Layer::new("Neon · Меню", false),
             bars: Layer::new("Neon · Спектр", false),
+            spectrum: None,
             last_active: null_mut(),
             menu: null_mut(),
             since: Instant::now(),
@@ -487,22 +489,31 @@ impl Shell {
             return fading;
         };
         let mut peak = 0f32;
+        let attack = 1. - (-dt / 0.041).exp();
+        let release = 1. - (-dt * 1000. / cfg.spectrum_decay.clamp(60, 300) as f32).exp();
         for (v, x) in self.levels.iter_mut().zip(target) {
-            let k = if *x > *v {
-                0.041
-            } else {
-                cfg.spectrum_decay.clamp(60, 300) as f32 / 1000.
-            };
-            *v += (*x - *v) * (1. - (-dt / k).exp());
+            *v += (*x - *v) * if *x > *v { attack } else { release };
             peak = peak.max(*v);
         }
         if peak < 0.019 {
             self.bars.hide();
             return fading;
         }
+        if self
+            .spectrum
+            .as_ref()
+            .is_none_or(|b| b.width() != r.w as u32)
+        {
+            self.spectrum = tiny_skia::Pixmap::new(r.w as u32, 54);
+        }
+        let Some(frame) = &mut self.spectrum else {
+            self.bars.hide();
+            return fading;
+        };
+        crate::visualizer::paint(frame, &self.levels, cfg, phase);
         self.bars.upload(
             r,
-            &crate::visualizer::spectrum(r.w, &self.levels, cfg, phase),
+            frame,
             ((peak * 1600.).min(255.) * cfg.spectrum_opacity.min(100) as f32 / 100.) as u8,
         );
         self.bars.place(r, HWND_BOTTOM);
