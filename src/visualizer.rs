@@ -111,6 +111,8 @@ pub fn paint(b: &mut Pixmap, levels: &[f32], cfg: &Settings, phase: f32) {
     let phase = if cfg.animations { phase } else { 0. };
     let height_limit = 0.46 * cfg.spectrum_height.clamp(30, 100) as f32;
     let gain = cfg.sensitivity.clamp(50, 200) as f32 / 100.;
+    let raster_height = b.height().min(54) as i32;
+    let mut wave = None;
     let pixels = b.data_mut();
     let count = if style == 2 { half * 2 } else { half };
     for i in 0..count {
@@ -129,7 +131,7 @@ pub fn paint(b: &mut Pixmap, levels: &[f32], cfg: &Settings, phase: f32) {
         });
         let x = margin + (if style == 2 { i } else { half + i }) * step + step / 2;
         let mut paint = |col: i32, y: i32, alpha: f32| {
-            if !(0..width).contains(&col) || !(0..54).contains(&y) {
+            if !(0..width).contains(&col) || !(0..raster_height).contains(&y) {
                 return;
             }
             let a = alpha.clamp(0., 1.);
@@ -177,7 +179,10 @@ pub fn paint(b: &mut Pixmap, levels: &[f32], cfg: &Settings, phase: f32) {
                     phase,
                 )
             };
-            let (p0, p1, p2, p3) = (sample(i - 1), top, sample(i + 1), sample(i + 2));
+            let (p0, p2) = wave.unwrap_or_else(|| (sample(i - 1), sample(i + 1)));
+            let p1 = top;
+            let p3 = sample(i + 2);
+            wave = Some((p1, p3));
             for dx in 0..6 {
                 let col = x + dx - 3;
                 let t = dx as f32 / 6.;
@@ -436,4 +441,17 @@ fn segmented_dashboard_has_gaps_and_falls_silent() {
     }
     paint(&mut b, &[0.; 64], &cfg, 0.);
     assert!(b.data().iter().all(|&v| v == 0));
+}
+
+#[test]
+fn short_surfaces_clip_spectrum() {
+    let mut cfg = Settings::new(Default::default());
+    for style in 0..=4 {
+        cfg.spectrum_style = style;
+        let levels = [0.6; 68];
+        let full = spectrum(640, &levels, &cfg, 0.);
+        let mut small = Pixmap::new(640, 40).unwrap();
+        paint(&mut small, &levels, &cfg, 0.);
+        assert_eq!(small.data(), &full.data()[..small.data().len()]);
+    }
 }

@@ -1267,7 +1267,7 @@ impl View {
 
         for (i, (name, action, control)) in list.iter().enumerate() {
             let y = 90 + 53 * i as i32;
-            let hot = matches!(self.hover,Some(Hit::Row(n,_)|Hit::Inspect(n)) if n==i)
+            let hot = matches!(self.hover,Some(Hit::Row(n,_)|Hit::Inspect(n)|Hit::Star(n)) if n==i)
                 || self.focus == Some(i);
             let chosen = self.selected == i && !matches!(self.tab, 7..=9 | 15 | 16);
             let confirm = self.session.confirm == Some(*action);
@@ -1310,7 +1310,10 @@ impl View {
             if let Some(bounds) = range {
                 tools::track(&mut b, 243, y + 34, 252, bounds);
             }
-            tools::star_row(&mut b, cfg, *action, y);
+            if self.hover == Some(Hit::Star(i)) {
+                tile(&mut b, 514, y + 10, 28, 28, [116, 72, 148, 220]);
+            }
+            tools::star_row(&mut b, cfg, *action, y, hot || chosen);
             match action {
                 Action::Accent => {
                     for (i, ink) in [ICE, LILAC, PINK].into_iter().enumerate() {
@@ -1659,6 +1662,30 @@ fn bounds(a: Rect) -> Rect {
     let h = (H as f32 * k).round().max(1.) as i32;
     Rect::new(a.x + (a.w - w) / 2, a.y + (a.h - h) / 2, w, h)
 }
+fn refit(current: Rect, work: Rect) -> Rect {
+    let size = bounds(work);
+    Rect::new(current.x, current.y, size.w, size.h).fit(work)
+}
+#[test]
+fn settings_remain_accessible_after_monitor_change() {
+    let first = bounds(Rect::new(0, 0, 2560, 1392));
+    let small = Rect::new(0, 0, 800, 550);
+    let r = refit(first, small);
+    assert_eq!(r, r.fit(small));
+    assert!(r.w <= small.w && r.h <= small.h);
+    assert_eq!(
+        local(
+            r,
+            POINT {
+                x: r.x + r.w / 2,
+                y: r.y + r.h / 2
+            }
+        )
+        .0,
+        W / 2
+    );
+    assert_eq!(refit(r, Rect::new(0, 0, 2560, 1392)).w, W);
+}
 fn local(r: Rect, p: POINT) -> (i32, i32) {
     (
         ((p.x - r.x) * W).div_euclid(r.w.max(1)),
@@ -1738,7 +1765,9 @@ impl Center {
         if v.session.dialog.is_some() || !v.search.open && !c.is_alphanumeric() {
             return;
         }
-        v.search.open = true;
+        if !v.search.open {
+            v.search.start(false);
+        }
         v.search.push(c);
         self.last = None;
     }
@@ -1923,6 +1952,17 @@ impl Center {
         self.view = None;
         self.last = None;
         self.drag = None;
+    }
+    pub fn reposition(&mut self) {
+        if let Some(view) = self.view.as_mut() {
+            // Cancel drafts in the old coordinate space, retain the current page.
+            self.drag = None;
+            view.slider = None;
+            view.split_drag = false;
+            view.session.editor.cancel();
+            self.rect = refit(self.rect, area());
+            self.last = None;
+        }
     }
     pub fn show(&mut self, cfg: &Settings, f: &Fonts) {
         if self.view.is_none() {
@@ -2244,7 +2284,7 @@ impl Center {
         } else {
             self.drag = None
         }
-        let hot = if v.search.open {
+        let hot = if v.search.open || unsafe { GetForegroundWindow() } != self.window.hwnd {
             None
         } else {
             v.pick(cfg, &self.displayed, x, y)

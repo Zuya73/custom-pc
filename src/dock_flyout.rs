@@ -1,3 +1,5 @@
+#[path = "dock_microphone.rs"]
+mod microphone;
 #[path = "dock_mixer.rs"]
 pub mod mixer;
 #[path = "dock_quick.rs"]
@@ -80,6 +82,7 @@ pub struct Flyout {
     kind: usize,
     notices: Vec<(String, String)>,
     quick: quick::Quick,
+    pressed_audio: Option<(u128, bool)>,
     speed: Option<(f64, f64)>,
     alpha: u8,
     volume: Level,
@@ -109,6 +112,7 @@ impl Flyout {
             kind: 0,
             notices: Vec::new(),
             quick: Default::default(),
+            pressed_audio: None,
             speed: None,
             alpha: 0,
             volume: None,
@@ -160,6 +164,7 @@ impl Flyout {
             5 => self.mixer.as_ref().map_or(182, mixer::Mixer::height),
             3 | 4 => 380,
             1 => self.quick.height(),
+            2 => 210,
             _ => 160,
         };
         Rect::new(bar.right() - WIDTH - 8, bar.y - height - 8, WIDTH, height)
@@ -203,6 +208,7 @@ impl Flyout {
         self.dirty = true;
         self.month = draw::local().date().with_day(1).unwrap();
         if k == 2 {
+            self.quick.mic.open();
             self.default_output();
             let _ = self.send.send(Action::Read);
         }
@@ -258,6 +264,18 @@ impl Flyout {
         }
     }
     pub fn down(&mut self, h: HWND, p: POINT) {
+        self.pressed_audio = None;
+        let mic_hit = self.owns(h)
+            && bounds(h).is_some_and(|r| {
+                let (x, y) = (p.x - r.x, p.y - r.y);
+                self.pressed_audio = self.panel.as_ref().and_then(|panel| panel.audio_at(x, y));
+                match self.kind {
+                    1 => self.quick.microphone_at(x, y),
+                    2 => (18..228).contains(&x) && (153..191).contains(&y),
+                    _ => false,
+                }
+            });
+        self.quick.mic.press(mic_hit);
         if self.owns(h) && self.kind == 5 {
             if let (Some(r), Some(mixer)) = (bounds(h), self.mixer.as_mut()) {
                 if mixer.down(p.x - r.x, p.y - r.y) {
@@ -271,7 +289,7 @@ impl Flyout {
         }
         if self.owns(h) && self.kind == 2 {
             if let Some(r) = bounds(h) {
-                if (52..=94).contains(&(p.y - r.y)) {
+                if (52..=94).contains(&(p.y - r.y)) && self.volume.is_some() {
                     self.last_value = None;
                     self.dragging = true;
                     unsafe {
@@ -300,6 +318,8 @@ impl Flyout {
         }
     }
     pub fn up(&mut self) {
+        self.pressed_audio = None;
+        self.quick.mic.press(false);
         if let Some(mixer) = self.mixer.as_mut() {
             mixer.up();
         }
@@ -327,6 +347,9 @@ impl Flyout {
             match action {
                 system::Task::None => (),
                 system::Task::AudioLink(id, connected) => {
+                    if self.pressed_audio.take() != Some((id, connected)) {
+                        return;
+                    }
                     if let Some(panel) = self.panel.as_mut() {
                         panel.change_link(id, connected)
                     }
@@ -409,14 +432,15 @@ impl Flyout {
             return;
         }
 
-        let column = match x {
-            18..=119 => 0,
-            127..=228 => 1,
-            236..=337 => 2,
-            _ => return,
-        };
-        if self.kind == 2 && (104..=142).contains(&y) {
+        if self.kind == 2 && (104..142).contains(&y) {
+            let column = match x {
+                18..119 => 0,
+                127..228 => 1,
+                236..337 => 2,
+                _ => return,
+            };
             match column {
+                0 if self.volume.is_none() => self.toggle(system::OUTPUT),
                 0 => {
                     let _ = self.send.send(Action::Toggle);
                 }
@@ -428,6 +452,15 @@ impl Flyout {
                 _ => self.toggle(system::OUTPUT),
             }
         }
+        if self.kind == 2 && (153..191).contains(&y) {
+            if (18..228).contains(&x) {
+                self.quick.mic.toggle();
+                self.dirty = true;
+            } else if (236..337).contains(&x) {
+                self.hide();
+                open("ms-settings:sound");
+            }
+        }
     }
     pub fn animate(&mut self, fonts: &Fonts, bar: Rect) -> bool {
         if !self.visible() {
@@ -435,6 +468,8 @@ impl Flyout {
         }
         if self.kind == 1 {
             self.dirty |= self.quick.tick();
+        } else if self.kind == 2 {
+            self.dirty |= self.quick.mic.tick();
         }
         if let Some(panel) = self.panel.as_mut() {
             self.dirty |= panel.tick();
@@ -544,7 +579,7 @@ impl Flyout {
             2 => {
                 let (volume, mute) = self.volume.unwrap_or_default();
                 let title = if self.volume.is_none() {
-                    "Звук".into()
+                    "Нет данных о громкости".into()
                 } else if mute {
                     format!("Без звука   ·   {volume}%")
                 } else {
@@ -582,7 +617,9 @@ impl Flyout {
                 );
                 button(
                     &mut b,
-                    if mute {
+                    if self.volume.is_none() {
+                        "К выбору"
+                    } else if mute {
                         "Включить"
                     } else {
                         "Без звука"
@@ -603,6 +640,25 @@ impl Flyout {
                     101,
                 );
                 button(&mut b, "Устройства", 236, 104, 101);
+                button(&mut b, self.quick.mic.label(), 18, 153, 210);
+                button(&mut b, "Ввод", 236, 153, 101);
+                circle(
+                    &mut b,
+                    34.,
+                    172.,
+                    3.5,
+                    if self.quick.mic.on() { ICE } else { PINK },
+                    T,
+                );
+                if let Some(msg) = self.quick.mic.message() {
+                    fill(
+                        &mut b,
+                        &round(18., 151., 211., 43., 11.),
+                        &solid([53, 29, 59, 255]),
+                        T,
+                    );
+                    crate::launcher::label(&mut b, f, msg, (25, 172, 196), 12., PINK);
+                }
             }
             3 => {
                 text(
@@ -762,6 +818,14 @@ fn flyout_render_test() {
             popup.wheel(false);
             assert_eq!(popup.month.month(), 2);
             assert!(popup.month.with_day(29).is_some());
+        }
+        if kind == 1 || kind == 2 {
+            let start = Instant::now();
+            while popup.quick.mic.label() == "Микрофон …" {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                popup.quick.mic.tick();
+                std::thread::sleep(Duration::from_millis(12));
+            }
         }
         let r = popup.rect(bar);
         assert!(r.bottom() < bar.y && r.right() <= bar.right());

@@ -278,6 +278,16 @@ fn hit(x: i32, y: i32, has_cover: bool) -> Option<usize> {
         crate::music::button_at(x, y - OFFSET)
     }
 }
+#[derive(PartialEq, Eq)]
+struct Appearance {
+    pink: [u8; 4],
+    hide_cover: bool,
+    blur: bool,
+    custom: bool,
+    stage: bool,
+    art: u8,
+    animations: bool,
+}
 #[derive(Default)]
 pub(crate) struct Expanded {
     stage: Option<Layer>,
@@ -291,7 +301,7 @@ pub(crate) struct Expanded {
     anchor: Option<Rect>,
     hot: Option<usize>,
     last: Option<Track>,
-    colors: Option<([u8; 4], bool, bool, bool)>,
+    colors: Option<Appearance>,
     image: Option<Pixmap>,
     fade: Option<(Instant, Pixmap)>,
 }
@@ -370,12 +380,15 @@ impl Expanded {
         } else {
             None
         };
-        let colors = Some((
-            crate::palette::map(PINK),
-            s.hide_cover,
-            s.cover_blur,
-            s.accent == 5 && m.accent == Some(s.custom_color),
-        ));
+        let colors = Some(Appearance {
+            pink: crate::palette::map(PINK),
+            hide_cover: s.hide_cover,
+            blur: s.cover_blur,
+            custom: s.accent == 5 && m.accent == Some(s.custom_color),
+            stage: s.music_stage,
+            art: s.music_art,
+            animations: s.animations,
+        });
         if self.anchor == Some(anchor)
             && self.last.as_ref() == Some(m)
             && hot == self.hot
@@ -389,10 +402,9 @@ impl Expanded {
         self.colors = colors;
         self.hot = hot;
         let b = paint(f, m, s, hot);
-        let new_track = self
-            .last
-            .as_ref()
-            .is_some_and(|v| v.key != m.key || v.cover_id != m.cover_id);
+        let new_track = self.last.as_ref().is_some_and(|v| {
+            v.key != m.key || v.cover_id != m.cover_id || v.cover.is_some() != m.cover.is_some()
+        });
         let opening = self.last.is_none() && s.animations;
         if s.music_stage {
             let screen = layer::monitor_rect(anchor, true);
@@ -417,6 +429,8 @@ impl Expanded {
         } else {
             self.stage = None;
         }
+        let old_mode = self.art_mode;
+        let old_turn = self.turn;
         self.art_mode = if s.hide_cover || m.cover.is_none() {
             0
         } else {
@@ -431,18 +445,43 @@ impl Expanded {
         }
         self.last_paint = None;
         if new_track && s.animations {
-            self.fade = self.image.take().map(|old| (Instant::now(), old));
+            self.fade = self.image.take().map(|mut old| {
+                if let Some(art) = self.last.as_ref().and_then(|v| v.cover.as_deref()) {
+                    art_view::detail(
+                        &mut old,
+                        art,
+                        old_mode,
+                        old_turn,
+                        &[0.; crate::audio::BANDS],
+                    );
+                }
+                (Instant::now(), old)
+            });
         }
         let layer = self.layer.as_mut().unwrap();
-        if self.fade.is_none() {
+        if self.fade.is_none() && (opening || self.art_mode == 0) {
+            let mut first;
+            let b = if let Some(album) = m.cover.as_deref().filter(|_| self.art_mode != 0) {
+                first = b.clone();
+                art_view::detail(
+                    &mut first,
+                    album,
+                    self.art_mode,
+                    self.turn,
+                    &[0.; crate::audio::BANDS],
+                );
+                &first
+            } else {
+                &b
+            };
             let display = if self.stage.is_some() {
-                Some(art_view::zoomed(&b, self.at))
+                Some(art_view::zoomed(b, self.at))
             } else {
                 None
             };
             layer.upload(
                 self.at,
-                display.as_ref().unwrap_or(&b),
+                display.as_ref().unwrap_or(b),
                 if opening { 24 } else { 255 },
             );
         }
@@ -470,9 +509,11 @@ impl Expanded {
         let Some(layer) = self.layer.as_mut() else {
             return false;
         };
-        let opening = layer.fade();
+        if layer.fade() {
+            return true;
+        }
         let Some(image) = &self.image else {
-            return opening;
+            return false;
         };
         let now = Instant::now();
         if self.fade.is_none()
@@ -481,7 +522,7 @@ impl Expanded {
                     .last_paint
                     .is_some_and(|p| !self.rotating || now.duration_since(p).as_millis() < 30))
         {
-            return opening;
+            return false;
         }
         if let Some(start) = self.last_paint.filter(|_| self.rotating) {
             self.turn = (self.turn + now.duration_since(start).as_secs_f32().min(0.1) / 9.).fract();
@@ -512,12 +553,8 @@ impl Expanded {
         if self.stage.is_some() {
             frame = art_view::zoomed(&frame, self.at);
         }
-        if !opening {
-            layer.upload(self.at, &frame, 255);
-        } else {
-            self.last_paint = None
-        }
-        self.fade.is_some() || opening
+        layer.upload(self.at, &frame, 255);
+        self.fade.is_some()
     }
 }
 #[cfg(test)]

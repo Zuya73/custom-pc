@@ -61,9 +61,18 @@ unsafe extern "system" fn shell_event(
     let (dock, shell) = WATCH.get();
     repair(dock, shell);
 }
+const EVENTS: [u32; 6] = [
+    EVENT_SYSTEM_FOREGROUND,
+    EVENT_OBJECT_REORDER,
+    EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_OBJECT_FOCUS,
+    EVENT_OBJECT_SHOW,
+    EVENT_OBJECT_HIDE,
+];
 #[derive(Default)]
 pub struct Guard {
-    hooks: Vec<HWINEVENTHOOK>,
+    hooks: Vec<(u32, HWINEVENTHOOK)>,
+    attempted: Option<std::time::Instant>,
     pid: u32,
 }
 impl Guard {
@@ -80,22 +89,27 @@ impl Guard {
             }
         }
         if pid == self.pid && (pid == 0 || WATCH.get() == (dock, shell)) {
-            return;
+            // Keep healthy subscriptions. Explorer can reject individual event hooks
+            // while its taskbar is starting, so retry only the missing ones.
+            if pid == 0
+                || self.hooks.len() == EVENTS.len()
+                || self.attempted.is_some_and(|t| t.elapsed().as_secs() < 2)
+            {
+                return;
+            }
+        } else {
+            self.clear();
         }
-        self.clear();
         if pid == 0 {
             return;
         }
         self.pid = pid;
         WATCH.set((dock, shell));
-        for event in [
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_OBJECT_REORDER,
-            EVENT_OBJECT_LOCATIONCHANGE,
-            EVENT_OBJECT_FOCUS,
-            EVENT_OBJECT_SHOW,
-            EVENT_OBJECT_HIDE,
-        ] {
+        self.attempted = Some(std::time::Instant::now());
+        for event in EVENTS {
+            if self.hooks.iter().any(|&(n, _)| n == event) {
+                continue;
+            }
             let hook = unsafe {
                 SetWinEventHook(
                     event,
@@ -108,13 +122,14 @@ impl Guard {
                 )
             };
             if !hook.is_null() {
-                self.hooks.push(hook)
+                self.hooks.push((event, hook))
             }
         }
     }
     fn clear(&mut self) {
         WATCH.set((null_mut(), null_mut()));
-        for hook in self.hooks.drain(..) {
+        self.attempted = None;
+        for (_, hook) in self.hooks.drain(..) {
             unsafe {
                 UnhookWinEvent(hook);
             }

@@ -1,16 +1,38 @@
 const tabs = new Map();
 const actions = ['prev', 'play', 'next', 'like','shuffle','repeat','seek'];
-let native = null, timer, selected, last = '', sent = 0;
+let native = null, timer, selected, last = '', sent = 0, retry, delay = 500;
 let supportsCover=false, lastCover;
 
 function stop() {
   clearInterval(timer);
+  if (retry !== undefined) clearTimeout(retry);
+  retry = undefined;
   const old = native;
   native = selected = null;
   last = '';
   supportsCover=false;
   lastCover=undefined;
-  old?.disconnect();
+  try { old?.disconnect(); } catch { /* The host may have already exited. */ }
+}
+
+function reconnect() {
+  stop();
+  if (!tabs.size) return;
+  retry = setTimeout(() => {
+    retry = undefined;
+    start();
+  }, delay);
+  delay = Math.min(delay * 2, 8000);
+}
+
+function sendTab(port, message) {
+  try { port.postMessage(message); }
+  catch {
+    // A closing tab must not prevent a second tab receiving its heartbeat.
+    tabs.delete(port);
+    if (!tabs.size) stop();
+    else if (selected === port) publish();
+  }
 }
 
 function publish() {
@@ -33,7 +55,8 @@ function publish() {
   const cover=best[1].cover;
   const changed=supportsCover && cover!==lastCover;
   if (changed || json !== last || now - sent >= 1200) {
-    native.postMessage(changed?{...state,cover}:state);
+    try { native.postMessage(changed?{...state,cover}:state); }
+    catch { reconnect(); return; }
     if(changed)lastCover=cover;
     last = json;
     sent = now;
@@ -41,17 +64,18 @@ function publish() {
 }
 
 function start() {
-  if (native || !tabs.size) return;
-  const port = native = chrome.runtime.connectNative('ru.neontokyo.music');
+  if (native || retry !== undefined || !tabs.size) return;
+  try { native = chrome.runtime.connectNative('ru.neontokyo.music'); }
+  catch { reconnect(); return; }
+  const port = native;
   port.onDisconnect.addListener(() => {
     void chrome.runtime.lastError;
-    if (native === port) {
-      stop();
-      setTimeout(start, 4000);
-    }
+    if (native === port) reconnect();
   });
   port.onMessage.addListener(m => {
-    if(port===native && m.coverSize===88){
+    if (port !== native) return;
+    delay = 500;
+    if(m.coverSize===88){
       supportsCover=true;
       publish();
       return;
@@ -60,10 +84,10 @@ function start() {
     if (!current || port !== native || Date.now() - current.time >= 3500) return;
     const i = actions.indexOf(m.action);
     if (i >= 0 && (current.state.mask & (1 << i)) && m.key === current.state.key)
-      selected.postMessage(m);
+      sendTab(selected, m);
   });
   timer = setInterval(() => {
-    for (const p of tabs.keys()) p.postMessage({action: 'status'});
+    for (const p of tabs.keys()) sendTab(p, {action: 'status'});
   }, 400);
 }
 
@@ -84,5 +108,5 @@ chrome.runtime.onConnect.addListener(p => {
     else publish();
   });
   start();
-  p.postMessage({action: 'status'});
+  sendTab(p, {action: 'status'});
 });

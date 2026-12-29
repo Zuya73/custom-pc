@@ -53,8 +53,9 @@ impl Preview {
             opacity: (255. - 215. * (1. - u).powi(3)) as u8,
             ..unsafe { std::mem::zeroed() }
         };
-        unsafe {
-            DwmUpdateThumbnailProperties(self.thumbnail, &props);
+        if unsafe { DwmUpdateThumbnailProperties(self.thumbnail, &props) } < 0 {
+            self.hide();
+            return false;
         }
         if u >= 1. {
             self.opened = None;
@@ -69,7 +70,7 @@ impl Preview {
                 DwmUnregisterThumbnail(self.thumbnail);
                 self.thumbnail = 0;
             }
-            if !self.host.is_null() {
+            if !self.host.is_null() && IsWindowVisible(self.host) != 0 {
                 ShowWindow(self.host, SW_HIDE);
             }
         }

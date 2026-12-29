@@ -34,7 +34,7 @@ struct Analyzer {
     bins: Vec<Complex32>,
     scratch: Vec<Complex32>,
     peak: f32,
-    rate: f32,
+    bands: [(f32, f32); BANDS],
 }
 impl Analyzer {
     fn new(rate: u32) -> Self {
@@ -45,7 +45,16 @@ impl Analyzer {
             ring: [0.; N],
             cursor: 0,
             peak: -40.,
-            rate: rate as f32,
+            bands: {
+                let rate = rate as f32;
+                let hi = 16000f32.min(rate * 0.47);
+                let mut last = 1.0_f32;
+                std::array::from_fn(|i| {
+                    let freq = ((1. + hi / 115.).powf((i + 1) as f32 / BANDS as f32) - 1.) * 115.;
+                    last = (freq * N as f32 / rate).max(last + 0.05);
+                    (last, 3.8 * (freq.max(100.) / 100.).log2())
+                })
+            },
             window: std::array::from_fn(|i| {
                 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / (N - 1) as f32).cos()
             }),
@@ -66,12 +75,9 @@ impl Analyzer {
         self.fft
             .process_with_scratch(&mut self.bins, &mut self.scratch);
         let mut levels = [0.; BANDS];
-        let mut last = 1.;
+        let mut last = 1.0_f32;
         let mut top = -110f32;
-        let hi = 16000f32.min(self.rate * 0.47);
-        for (i, v) in levels.iter_mut().enumerate() {
-            let freq = ((1. + hi / 115.).powf((i + 1) as f32 / BANDS as f32) - 1.) * 115.;
-            let end = (freq * N as f32 / self.rate).max(last + 0.05);
+        for (v, &(end, correction)) in levels.iter_mut().zip(&self.bands) {
             let mut energy = 0.;
             let mut max = 0f32;
             for (k, bin) in self
@@ -86,7 +92,7 @@ impl Analyzer {
                 max = max.max(q);
             }
             *v = 10. * (1e-15 + 0.65 * max + 0.35 * energy / (end - last).max(1.)).log10()
-                + 3.8 * (freq.max(100.) / 100.).log2();
+                + correction;
             top = top.max(*v);
             last = end;
         }
@@ -298,6 +304,18 @@ mod tests {
             .unwrap();
         assert!((20..=23).contains(&peak) && *value > 0.8);
     }
+    #[test]
+    fn ordered_bands() {
+        for rate in [8000, 44100, 48000, 96000, 192000, 384000] {
+            let a = Analyzer::new(rate);
+            let mut last = 1.0_f32;
+            for (end, correction) in a.bands {
+                assert!(end > last && end < N as f32 / 2. && correction.is_finite());
+                last = end;
+            }
+        }
+    }
+
     #[test]
     fn signed_samples() {
         let f = Format {

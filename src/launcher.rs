@@ -206,19 +206,9 @@ fn quick(i: usize) -> bool {
         _ => false,
     }
 }
-fn rank(name: &str, query: &str) -> Option<u8> {
-    if name == query {
-        Some(0)
-    } else if name.starts_with(query) {
-        Some(1)
-    } else if name.split_whitespace().any(|w| w.starts_with(query)) {
-        Some(2)
-    } else if query.split_whitespace().all(|w| name.contains(w)) {
-        Some(3)
-    } else {
-        None
-    }
-}
+#[path = "dock_lookup.rs"]
+pub(crate) mod lookup;
+use lookup::rank;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hit {
@@ -486,6 +476,8 @@ impl Launcher {
         self.filter()
     }
     fn filter(&mut self) {
+        // Old hit regions may point at a different shortcut after re-indexing.
+        self.hits.clear();
         if self.commands() {
             self.filter_commands();
             return;
@@ -520,6 +512,7 @@ impl Launcher {
             return;
         }
         let q = self.query.trim().to_lowercase();
+        let other = lookup::alternate(&q);
         let mut matches: Vec<_> = self
             .entries
             .iter()
@@ -537,7 +530,7 @@ impl Launcher {
                         _ => true,
                     }
             })
-            .filter_map(|(i, e)| rank(&e.folded, &q).map(|r| (r, i)))
+            .filter_map(|(i, e)| lookup::score(&e.folded, &q, other.as_deref()).map(|r| (r, i)))
             .collect();
         matches.sort_by_key(|&(priority, idx)| {
             let recent = if q.is_empty() {
@@ -1235,6 +1228,7 @@ impl Launcher {
         }
         let page = self.selected / n;
         let pages = self.results.len().div_ceil(n);
+        let corrected;
         let heading = if commands {
             "Быстрые команды"
         } else if self.failed {
@@ -1248,6 +1242,21 @@ impl Launcher {
         } else {
             if self.answer.is_some() {
                 "Быстрый ответ"
+            } else if let Some(other) = self
+                .results
+                .get(self.selected)
+                .and_then(|i| self.entries.get(*i))
+                .and_then(|e| {
+                    let literal = self.query.trim().to_lowercase();
+                    if rank(&e.folded, &literal).is_none() {
+                        lookup::alternate(&literal)
+                    } else {
+                        None
+                    }
+                })
+            {
+                corrected = format!("Другая раскладка   ·   {other}");
+                corrected.as_str()
             } else {
                 "Результаты поиска"
             }
@@ -2066,6 +2075,29 @@ mod tests {
         DEADLINE.set(Some(t));
         assert!(check_timer(t));
         assert!(!check_timer(t))
+    }
+    #[test]
+    fn layout_search_keeps_literal_and_command_boundaries() {
+        let mut menu = Launcher::new();
+        menu.entries = ["Telegram", "еуду", "Яндекс Музыка"]
+            .into_iter()
+            .map(|name| Entry {
+                name: name.into(),
+                folded: name.to_lowercase(),
+                path: format!("{name}.lnk").into(),
+            })
+            .collect();
+        menu.query = "ЕУДУ".into();
+        menu.filter();
+        assert_eq!(menu.results, [1, 0]);
+        assert_eq!(menu.query, "ЕУДУ");
+        menu.query = "Zyltrc Vepsrf".into();
+        menu.filter();
+        assert_eq!(menu.results, [2]);
+        menu.query = "/buhs".into();
+        menu.filter();
+        assert!(menu.results.is_empty());
+        assert!(!menu.key(13));
     }
     #[test]
     fn search_order() {

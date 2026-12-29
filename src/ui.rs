@@ -55,12 +55,57 @@ enum Event {
     Menu(HWND),
     Show,
     Taskbar,
+    Resume,
     Display,
     Devices,
 }
 thread_local! { static EVENTS:RefCell<Vec<Event>>=const{RefCell::new(Vec::new())};
  static ANIMATIONS:std::cell::Cell<bool>=const{std::cell::Cell::new(true)};
+ static SYSTEM_MOTION:std::cell::Cell<Option<bool>>=const{std::cell::Cell::new(None)};
+ static BROADCAST_OWNER:std::cell::Cell<HWND>=const{std::cell::Cell::new(null_mut())};
  static RESTART:u32=unsafe{RegisterWindowMessageW(w!("TaskbarCreated"))};
+}
+fn broadcast(owner: bool, msg: u32, wp: WPARAM, restart: u32) -> Option<Event> {
+    if !owner {
+        return None;
+    }
+    match msg {
+        WM_DISPLAYCHANGE => Some(Event::Display),
+        WM_POWERBROADCAST if wp == PBT_APMRESUMEAUTOMATIC as usize => Some(Event::Resume),
+        WM_DEVICECHANGE if matches!(wp, 0x8000 | 0x8004 | 7) => Some(Event::Devices),
+        _ if restart != 0 && msg == restart => Some(Event::Taskbar),
+        _ => None,
+    }
+}
+#[test]
+fn shell_broadcasts_have_one_recipient_per_process() {
+    let restart = 0xc123;
+    for (msg, wp) in [
+        (WM_DISPLAYCHANGE, 0),
+        (WM_DEVICECHANGE, 7),
+        (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC as usize),
+        (restart, 0),
+    ] {
+        let deliveries = (0..32)
+            .filter(|&i| broadcast(i == 3, msg, wp, restart).is_some())
+            .count();
+        assert_eq!(deliveries, 1);
+    }
+    assert!(matches!(
+        broadcast(true, restart, 0, restart),
+        Some(Event::Taskbar)
+    ));
+    assert!(matches!(
+        broadcast(
+            true,
+            WM_POWERBROADCAST,
+            PBT_APMRESUMEAUTOMATIC as usize,
+            restart
+        ),
+        Some(Event::Resume)
+    ));
+    assert!(broadcast(true, WM_POWERBROADCAST, 0, restart).is_none());
+    assert!(broadcast(true, 0, 0, 0).is_none());
 }
 unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if matches!(msg, WM_DRAWITEM | WM_MEASUREITEM)
@@ -69,6 +114,9 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     {
         return 1;
     }
+    // Explorer, device, power and display broadcasts arrive once per top-level
+    // window. Only the permanent tray owner should rebuild shared UI state.
+    let owner = h == BROADCAST_OWNER.get();
     let event = match msg {
         WM_SETCURSOR if lp as u16 == HTCLIENT as u16 && crate::palette::set_cursor(h) => return 1,
         crate::winkey::SWITCH => Event::Switch(wp),
@@ -99,8 +147,10 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             DragFinish(hd);
             Event::Files(h, pt, files)
         }
-        WM_DISPLAYCHANGE => Event::Display,
-        WM_DEVICECHANGE if wp == 0x8000 || wp == 0x8004 || wp == 7 => Event::Devices,
+        WM_SETTINGCHANGE if owner => {
+            SYSTEM_MOTION.set(None);
+            return DefWindowProcW(h, msg, wp, lp);
+        }
         WM_MOUSEACTIVATE if GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_NOACTIVATE as isize == 0 => {
             return MA_ACTIVATE as isize
         }
@@ -140,11 +190,13 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         TRAY if lp as u32 == WM_LBUTTONUP => Event::Show,
         TRAY if lp as u32 == WM_RBUTTONUP => Event::Menu(null_mut()),
-        _ if msg != 0 && RESTART.with(|id| *id == msg) => Event::Taskbar,
-        _ => return DefWindowProcW(h, msg, wp, lp),
+        _ => match broadcast(owner, msg, wp, RESTART.with(|id| *id)) {
+            Some(event) => event,
+            None => return DefWindowProcW(h, msg, wp, lp),
+        },
     };
     EVENTS.with(|q| q.borrow_mut().push(event));
-    0
+    isize::from(msg == WM_POWERBROADCAST)
 }
 
 struct Tray(NOTIFYICONDATAW);
@@ -411,6 +463,24 @@ fn popup(
     }
 }
 
+fn weather_enabled(cfg: &Settings) -> bool {
+    !cfg.hidden[2] || (cfg.panel_mode == PanelMode::Custom && cfg.show_weather)
+}
+#[test]
+fn weather_only_polls_for_a_consumer() {
+    let mut cfg = Settings::new(Rect::new(0, 0, 2560, 1392));
+    cfg.hidden[2] = true;
+    cfg.panel_mode = PanelMode::Stock;
+    assert!(!weather_enabled(&cfg));
+    cfg.panel_mode = PanelMode::Custom;
+    cfg.show_weather = true;
+    assert!(weather_enabled(&cfg));
+    cfg.show_weather = false;
+    assert!(!weather_enabled(&cfg));
+    cfg.hidden[2] = false;
+    assert!(weather_enabled(&cfg));
+}
+
 struct Weather {
     value: Option<Forecast>,
     pending: Option<Receiver<Result<Forecast, Failure>>>,
@@ -514,6 +584,9 @@ pub(crate) fn animations_enabled() -> bool {
     if !ANIMATIONS.get() {
         return false;
     }
+    if let Some(value) = SYSTEM_MOTION.get() {
+        return value;
+    }
     let mut enabled = 1i32;
     unsafe {
         SystemParametersInfoW(
@@ -523,6 +596,7 @@ pub(crate) fn animations_enabled() -> bool {
             0,
         );
     }
+    SYSTEM_MOTION.set(Some(enabled != 0));
     enabled != 0
 }
 pub(crate) fn audio_outputs() {
@@ -581,7 +655,7 @@ struct App {
     widgets: [Layer; 4],
     extras: crate::extras::Extras,
     cfg: Settings,
-    metrics: Receiver<crate::metrics::Snapshot>,
+    metrics: crate::metrics::Feed,
     fonts: draw::Fonts,
     weather: Weather,
     music: crate::music::Music,
@@ -608,6 +682,7 @@ impl App {
         let fonts = thread::spawn(draw::Fonts::load);
         let widgets = ["Часы", "Нагрузка", "Погода", "Яндекс Музыка"]
             .map(|s| Layer::new(&format!("Neon Tokyo Rust · {s}"), true));
+        BROADCAST_OWNER.set(widgets[0].hwnd);
         let tray = Tray::new(widgets[0].hwnd);
         let area = area();
         let safe = matches!(
@@ -689,7 +764,9 @@ impl App {
             area,
         };
         app.extras.sync(&mut app.cfg, app.area);
-        app.weather.tick();
+        if weather_enabled(&app.cfg) {
+            app.weather.tick();
+        }
         app.repaint();
         Some(app)
     }
@@ -703,6 +780,11 @@ impl App {
                 self.hover = Default::default();
             }
             self.fades[i] = None;
+            self.images[i] = None;
+            return;
+        }
+        if self.schedule.covered[i] {
+            self.schedule.mark(i);
             return;
         }
         let r = self.cfg.panels[i];
@@ -799,7 +881,11 @@ impl App {
         }
         for i in 0..4 {
             if self.schedule.covered[i] {
-                self.fades[i] = None;
+                // The uploaded surface can still contain a partial blend.
+                if self.fades[i].take().is_some() {
+                    self.images[i] = None;
+                    self.schedule.mark(i);
+                }
                 continue;
             }
             let Some(f) = self.fades[i].as_mut() else {
@@ -1014,6 +1100,7 @@ impl App {
         self.shelf.bindings(self.widgets[0].hwnd, &self.cfg);
         let owner = self.widgets[0].hwnd;
         unsafe {
+            BROADCAST_OWNER.set(null_mut());
             UnregisterHotKey(owner, 41);
             UnregisterHotKey(owner, 42);
             UnregisterHotKey(owner, 46);
@@ -1289,8 +1376,26 @@ impl App {
                 }
             }
             Event::Show => self.show(),
+            Event::Resume => {
+                SYSTEM_MOTION.set(None);
+                self.metrics.invalidate();
+                self.weather.deadline = Instant::now();
+                self.poll_wall = Instant::now();
+                self.osd.devices_changed();
+                self.guard.sync(null_mut());
+                self.handle(Event::Display);
+            }
             Event::Display => {
+                self.switcher.cancel();
                 self.player.hide();
+                self.player_time = None;
+                self.schedule.invalidate();
+                for i in 0..4 {
+                    self.schedule.mark(i);
+                }
+                self.extras.repaint();
+                self.center.reposition();
+                self.dock.invalidate();
                 self.refresh_rate = crate::pacing::desktop_hz();
                 self.others.rescan();
             }
@@ -1299,7 +1404,9 @@ impl App {
                 self.others.rescan();
                 self.tray.add();
                 self.guard.sync(null_mut());
-                self.panel_tick();
+                if !self.paused {
+                    self.panel_tick();
+                }
             }
             Event::Devices => {
                 self.usb.changed();
@@ -1521,12 +1628,14 @@ impl App {
         }
         let current = area();
         if self.area != current {
+            self.center.reposition();
             self.area = current;
             self.cfg.resize(self.cfg.scale, current, false);
             self.repaint();
         }
         let now = draw::local();
-        let weather_changed = self.weather.tick();
+        let weather_changed =
+            (weather_enabled(&self.cfg) || self.weather.pending.is_some()) && self.weather.tick();
         self.center.diagnostics(
             [self.stats.cpu_c, self.stats.gpu_c, self.stats.ram_c],
             self.audio.lock().unwrap().ready,
@@ -1600,7 +1709,7 @@ impl App {
                 if !suspend {
                     let _ = self.music.tick();
                 }
-                if let Ok(stats) = self.metrics.try_recv() {
+                if let Some(stats) = self.metrics.poll() {
                     self.stats = stats;
                     self.extras.metrics();
                 }
@@ -1621,6 +1730,10 @@ impl App {
         }
         if self.paused {
             self.paused = false;
+            if self.extras.game_mode(&self.cfg) && !self.extras.game_hud(&self.cfg) {
+                self.metrics.invalidate();
+            }
+            self.schedule.invalidate();
             self.repaint();
         }
         if self.schedule.check(&self.cfg, &self.widgets) {
@@ -1634,7 +1747,7 @@ impl App {
             self.minute = now;
             self.schedule.mark(0);
         }
-        if let Ok(stats) = self.metrics.try_recv() {
+        if let Some(stats) = self.metrics.poll() {
             for (index, (name, value, level)) in [
                 ("CPU", stats.cpu_c, self.cfg.temp_limits[0]),
                 ("GPU", stats.gpu_c, self.cfg.temp_limits[1]),
@@ -1820,7 +1933,6 @@ pub fn run(smoke: bool) -> bool {
             crate::feedback::configure(&app.cfg);
         }
         let started = Instant::now();
-        let mut last = None;
         let mut pending_move = None;
         let mut clock = crate::pacing::Clock::new();
         let mut ambient = crate::ambient::Glow::default();
@@ -1833,6 +1945,7 @@ pub fn run(smoke: bool) -> bool {
         }
 
         app.tick();
+        let mut last = Instant::now();
         if !app.paused {
             app.dock.animate(&app.fonts);
         }
@@ -1884,16 +1997,17 @@ pub fn run(smoke: bool) -> bool {
                 if let Some(p) = pending_move.take() {
                     app.handle(Event::Move(p));
                 }
-                if last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(40)) {
+                if last.elapsed() >= Duration::from_millis(40) {
                     app.tick();
-                    last = Some(Instant::now());
+                    last = Instant::now();
                 } else if app.cfg.panel_mode == PanelMode::Classic && app.shell.tracking() {
                     app.shell.tick(&app.cfg);
                 }
                 let mut levels = app.audio.lock().unwrap().levels;
                 crate::visualizer::balance(&mut levels, app.cfg.eq_gain);
-                if !app.paused && draw::bass(&levels, &app.cfg) {
-                    app.extras.pulse(&app.cfg, &mut app.widgets);
+                if !app.paused && !app.clean && draw::bass(&levels, &app.cfg) {
+                    app.extras
+                        .pulse(&app.cfg, &mut app.widgets, &app.schedule.covered);
                 }
                 if !app.paused
                     && app.cfg.animations
@@ -1911,6 +2025,7 @@ pub fn run(smoke: bool) -> bool {
                 }
                 if !app.paused
                     && app.cfg.animations
+                    && !app.clean
                     && app.cfg.theme_flow
                     && app.cfg.theme_edge
                     && app.edge_tick.elapsed() >= Duration::from_millis(32)
@@ -1994,6 +2109,7 @@ pub fn run(smoke: bool) -> bool {
             }
             clock.wait();
         }
+        BROADCAST_OWNER.set(null_mut());
         UnregisterHotKey(owner, 41);
         UnregisterHotKey(owner, 42);
         UnregisterHotKey(owner, 43);

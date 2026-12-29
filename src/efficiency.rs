@@ -18,6 +18,9 @@ pub(crate) fn covered(h: HWND) -> bool {
     let Some(r) = layer::bounds(h) else {
         return false;
     };
+    covered_area(r, h)
+}
+fn covered_area(r: Rect, h: HWND) -> bool {
     if r.w < 20 || r.h < 20 {
         return false;
     }
@@ -94,6 +97,55 @@ fn bright_area(r: Rect, was: bool) -> bool {
         .map_or(was, |level| level > if was { 92 } else { 125 })
 }
 
+// The spectrum lives at desktop level, so we can sample its bounds even
+// while its own HWND is hidden. Recheck on focus and placement changes.
+#[derive(Default)]
+pub(crate) struct Occlusion {
+    last: Option<(Rect, HWND, Instant, bool)>,
+}
+impl Occlusion {
+    pub fn hidden(&mut self, r: Rect) -> bool {
+        let front = unsafe { GetForegroundWindow() };
+        self.check(r, front, Instant::now(), || {
+            covered_area(r, std::ptr::null_mut())
+        })
+    }
+    fn check(&mut self, r: Rect, front: HWND, now: Instant, probe: impl FnOnce() -> bool) -> bool {
+        if let Some((area, window, at, hidden)) = self.last {
+            if area == r && front == window && now < at {
+                return hidden;
+            }
+        }
+        let hidden = probe();
+        self.last = Some((
+            r,
+            front,
+            now + Duration::from_millis(if hidden { 90 } else { 180 }),
+            hidden,
+        ));
+        hidden
+    }
+}
+#[test]
+fn spectrum_resumes_after_focus_geometry_or_timeout() {
+    let r = Rect::new(-1920, 970, 1920, 54);
+    let mut c = Occlusion::default();
+    let now = Instant::now();
+    let first = std::ptr::null_mut();
+    let next = std::ptr::dangling_mut();
+    assert!(c.check(r, first, now, || true));
+    assert!(c.check(r, first, now, || panic!("duplicate probe")));
+    assert!(!c.check(r, next, now, || false));
+    assert!(c.check(r, first, now, || true));
+    assert!(!c.check(r, first, now + Duration::from_millis(100), || false));
+    assert!(c.check(
+        Rect { y: 60, ..r },
+        first,
+        now + Duration::from_millis(101),
+        || true
+    ));
+}
+
 #[derive(Default)]
 pub(crate) struct Schedule {
     pub covered: [bool; 4],
@@ -105,6 +157,7 @@ pub(crate) struct Schedule {
 impl Schedule {
     pub fn invalidate(&mut self) {
         self.probe = None;
+        self.covered.fill(false);
         self.brightness = None;
         self.next.fill(None);
         self.dirty.fill(false);
@@ -172,6 +225,10 @@ fn burst_coalescing_and_uncover() {
     assert!(!timer.ready(&cfg, 2));
     timer.mark(3);
     assert!(timer.ready(&cfg, 3));
+    timer.covered[2] = true;
+    timer.invalidate();
+    timer.mark(2);
+    assert!(timer.ready(&cfg, 2));
     assert!(!contains(
         Rect::new(8, 0, 100, 100),
         Rect::new(1, 0, 90, 90)

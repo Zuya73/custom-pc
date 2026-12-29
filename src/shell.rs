@@ -297,6 +297,7 @@ pub struct Shell {
     drawn: Vec<Rect>,
     span: Option<Rect>,
     pub music_zone: Option<Rect>,
+    spectrum_coverage: crate::efficiency::Occlusion,
     levels: Levels,
     previous: Instant,
 }
@@ -328,6 +329,7 @@ impl Shell {
             drawn: vec![],
             span: None,
             music_zone: None,
+            spectrum_coverage: Default::default(),
             levels: [0.; BANDS],
             previous: Instant::now(),
         }
@@ -363,6 +365,8 @@ impl Shell {
     pub fn clean(&mut self, span: Option<Rect>) {
         self.shape.restore();
         self.watch.bind(null_mut(), self.logo.hwnd);
+        self.anchor = Anchor::default();
+        self.overflow_since = None;
         self.logo.hide();
         self.frame.hide();
         self.tray.hide();
@@ -392,12 +396,17 @@ impl Shell {
                     && GetDpiForWindow(bar) == 96
             }) else {
                 self.shape.restore();
+                // Do not retain the old Start anchor while Explorer is rebuilding its windows.
+                self.watch.bind(null_mut(), self.logo.hwnd);
+                self.anchor = Anchor::default();
+                self.overflow_since = None;
                 self.frame.hide();
                 self.logo.hide();
                 self.tray.hide();
                 return;
             };
             if active != self.menu && fullscreen(active) {
+                self.overflow_since = None;
                 self.frame.hide();
                 self.logo.hide();
                 self.tray.hide();
@@ -510,6 +519,11 @@ impl Shell {
             peak = peak.max(*v);
         }
         if peak < 0.019 {
+            self.gpu.hide();
+            self.bars.hide();
+            return fading;
+        }
+        if cfg.spectrum_opacity == 0 || (cfg.pause_covered && self.spectrum_coverage.hidden(r)) {
             self.gpu.hide();
             self.bars.hide();
             return fading;

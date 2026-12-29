@@ -61,6 +61,22 @@ fn advance(index: usize, count: usize, back: bool) -> usize {
         (index + 1) % count
     }
 }
+// The snapshot is stable so late icon replies still index the same entries.
+// Bypass stale HWNDs if an application disappears during the gesture.
+fn next_live(
+    mut index: usize,
+    count: usize,
+    back: bool,
+    valid: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    for _ in 0..count {
+        index = advance(index, count, back);
+        if valid(index) {
+            return Some(index);
+        }
+    }
+    None
+}
 // WM_GETICON is a synchronous cross-process call. One slow window must not
 // block keyboard navigation. The reply channel lives for one gesture only.
 type Icons = std::sync::mpsc::Receiver<(usize, Option<Pixmap>)>;
@@ -91,7 +107,7 @@ fn same_window(h: HWND, pid: u32) -> bool {
     unsafe {
         GetWindowThreadProcessId(h, &mut current);
     }
-    current != 0 && current == pid
+    current != 0 && current == pid && unsafe { IsWindowVisible(h) != 0 }
 }
 fn first_choice(front: Option<usize>, count: usize, back: bool) -> usize {
     front.map_or_else(
@@ -183,6 +199,11 @@ impl Switcher {
                 }
             }
         }
+        if !self.live.source().is_null()
+            && !same_window(self.live.source(), self.rows[self.selected].pid)
+        {
+            self.live.hide();
+        }
         let preview = self.live.animate();
         let dirty = self.collect_icons();
         if dirty || self.slide.is_some() {
@@ -213,7 +234,19 @@ impl Switcher {
     fn collect_icons(&mut self) -> bool {
         let mut dirty = false;
         if let Some((_, rx)) = &self.icons {
-            while let Ok((i, icon)) = rx.try_recv() {
+            loop {
+                let (i, icon) = match rx.try_recv() {
+                    Ok(reply) => reply,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        // An unavailable icon worker must not keep the animation loop hot.
+                        self.icons = None;
+                        for row in &mut self.rows {
+                            row.requested = false;
+                        }
+                        break;
+                    }
+                };
                 let r = &mut self.rows[i];
                 r.requested = false;
                 r.finished = true;
@@ -260,7 +293,17 @@ impl Switcher {
             }
             self.icons = icon_worker();
         } else {
-            self.selected = advance(self.selected, self.rows.len(), cmd == 2);
+            let Some(next) = next_live(self.selected, self.rows.len(), cmd == 2, |i| {
+                same_window(self.rows[i].window, self.rows[i].pid)
+            }) else {
+                self.cancel();
+                return;
+            };
+            // Repeated Tab with one surviving window should not flash its thumbnail.
+            if self.selected == next {
+                return;
+            }
+            self.selected = next;
         }
         let _ = self.collect_icons();
         let p = layer::cursor();
@@ -427,6 +470,14 @@ impl Switcher {
             view.place(rect, HWND_TOPMOST);
         }
     }
+}
+#[test]
+fn cycling_skips_closed_windows_and_stops_when_empty() {
+    assert_eq!(next_live(0, 4, false, |i| i != 1), Some(2));
+    assert_eq!(next_live(0, 4, true, |i| i != 3), Some(2));
+    assert_eq!(next_live(2, 4, true, |i| i == 2), Some(2));
+    assert_eq!(next_live(2, 4, false, |_| false), None);
+    assert_eq!(next_live(0, 0, false, |_| true), None);
 }
 #[test]
 fn cycles_both_directions() {

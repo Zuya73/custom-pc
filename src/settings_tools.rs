@@ -69,6 +69,19 @@ struct ResultRow {
     action: Action,
     detail: Option<(usize, usize)>,
     category: &'static str,
+    card: Option<usize>,
+}
+impl ResultRow {
+    fn key(&self) -> String {
+        if let Some(i) = self.card {
+            format!("{:?}@{i}", self.action)
+        } else {
+            format!("{:?}", self.action)
+        }
+    }
+    fn starred(&self, cfg: &Settings) -> bool {
+        cfg.favorites.contains(&self.key()) || (self.card.is_some() && favorite(cfg, self.action))
+    }
 }
 const LINES: usize = 8;
 impl Search {
@@ -87,7 +100,12 @@ impl Search {
         self.index = 0;
     }
     fn results(&self, s: &Settings, session: &Session) -> Vec<ResultRow> {
-        let q = self.query.to_lowercase().replace('ё', "е");
+        let q = self.query.trim().to_lowercase();
+        let other = crate::launcher::lookup::alternate(&q);
+        let q = q.replace('ё', "е");
+        let other = other.map(|s| s.replace('ё', "е"));
+        let mut fallback = Vec::new();
+        let matches = |s: &str, q: &str| q.split_whitespace().all(|word| s.contains(word));
         let mut out = Vec::new();
         for tab in ORDER {
             for (index, (name, a, c)) in rows_for(tab, s, session.slot, session.card)
@@ -105,14 +123,17 @@ impl Search {
                 let full = format!("{} {name} {more} {a:?}", tab_name(tab))
                     .to_lowercase()
                     .replace('ё', "е");
-                if q.split_whitespace().all(|word| full.contains(word)) {
-                    out.push(ResultRow {
+                let direct = matches(&full, &q);
+                if direct || other.as_ref().is_some_and(|o| matches(&full, o)) {
+                    let target = if direct { &mut out } else { &mut fallback };
+                    target.push(ResultRow {
                         tab,
                         index,
                         name,
                         action: a,
                         detail: None,
                         category: tab_name(tab),
+                        card: None,
                     });
                 }
             }
@@ -141,27 +162,42 @@ impl Search {
                         ) {
                             continue;
                         }
-                        if self.starred && !favorite(s, a) {
+                        let row = ResultRow {
+                            tab,
+                            index,
+                            name,
+                            action: a,
+                            detail: Some((page, n)),
+                            category: card_name,
+                            card: matches!(a, Action::New(70..=72)).then_some(probe.session.card),
+                        };
+                        if self.starred && !row.starred(s) {
                             continue;
                         }
                         let full = format!("{name} {card_name} {}", tab_name(tab))
                             .to_lowercase()
                             .replace('ё', "е");
-                        if q.split_whitespace().all(|word| full.contains(word)) {
-                            out.push(ResultRow {
-                                tab,
-                                index,
-                                name,
-                                action: a,
-                                detail: Some((page, n)),
-                                category: card_name,
-                            });
+                        if matches(&full, &q) {
+                            out.push(row);
+                        } else if other.as_ref().is_some_and(|o| matches(&full, o)) {
+                            fallback.push(row);
                         }
                     }
                 }
             }
         }
-        out
+        // Prefer visible labels over incidental matches in tab names and values.
+        if !q.is_empty() {
+            out.sort_by_cached_key(|r| {
+                crate::launcher::lookup::rank(&r.name.to_lowercase().replace('ё', "е"), &q)
+                    .unwrap_or(4)
+            });
+        }
+        if out.is_empty() {
+            fallback
+        } else {
+            out
+        }
     }
 }
 impl Session {
@@ -201,7 +237,9 @@ impl Session {
         }
     }
     pub(super) fn star(&mut self, s: &mut Settings, a: Action) {
-        let key = format!("{a:?}");
+        self.toggle_key(s, format!("{a:?}"));
+    }
+    fn toggle_key(&mut self, s: &mut Settings, key: String) {
         if s.favorites.len() >= 64 && !s.favorites.contains(&key) {
             self.message = "В избранном уже 64 настройки";
             return;
@@ -239,7 +277,11 @@ impl View {
         });
     }
     pub(super) fn search_key(&mut self, s: &Settings, key: u16) {
-        let len = self.search.results(s, &self.session).len();
+        let len = if matches!(key, VK_DOWN | VK_NEXT) {
+            self.search.results(s, &self.session).len()
+        } else {
+            0
+        };
         let k = &mut self.search;
         match key {
             VK_ESCAPE => k.open = false,
@@ -262,7 +304,12 @@ impl View {
             let i = self.search.index / LINES * LINES + ((y - 120) / 48) as usize;
             if let Some(row) = self.search.results(s, &self.session).get(i).copied() {
                 if x > 833 {
-                    self.session.star(s, row.action);
+                    // Older versions saved a single global star for all cards.
+                    if row.card.is_some() && favorite(s, row.action) {
+                        self.session.star(s, row.action);
+                    } else {
+                        self.session.toggle_key(s, row.key());
+                    }
                     self.search.index = self.search.index.min(
                         self.search
                             .results(s, &self.session)
@@ -306,12 +353,11 @@ impl View {
         } else {
             &self.search.query
         };
-        label(
+        crate::launcher::label(
             b,
             f,
             head,
-            326,
-            81,
+            (326, 81, 495),
             16.,
             if self.search.query.is_empty() {
                 MUTED
@@ -342,11 +388,19 @@ impl View {
                     [45, 31, 66, 235]
                 },
             );
-            label(b, f, r.name, 327, y + 22, 14., WHITE);
-            label(b, f, r.category, 667, y + 22, 13., MUTED);
-            star(b, 854, y + 22, favorite(s, r.action));
+            crate::launcher::label(b, f, r.name, (327, y + 22, 328), 14., WHITE);
+            crate::launcher::label(b, f, r.category, (667, y + 22, 160), 13., MUTED);
+            star(b, 854, y + 22, r.starred(s));
         }
-        label(b, f, "‹  Назад", 325, 529, 14., LILAC);
+        label(
+            b,
+            f,
+            "‹  Назад",
+            325,
+            529,
+            14.,
+            if start == 0 { MUTED } else { LILAC },
+        );
         text(
             b,
             &f.semibold,
@@ -361,7 +415,19 @@ impl View {
             0.,
             PALE,
         );
-        label(b, f, "Далее  ›", 805, 529, 14., LILAC);
+        label(
+            b,
+            f,
+            "Далее  ›",
+            805,
+            529,
+            14.,
+            if start + LINES >= list.len() {
+                MUTED
+            } else {
+                LILAC
+            },
+        );
     }
 }
 pub(super) fn star(b: &mut Pixmap, x: i32, y: i32, on: bool) {
@@ -384,8 +450,11 @@ pub(super) fn star(b: &mut Pixmap, x: i32, y: i32, on: bool) {
         line(b, &p, &solid(MUTED), 1., Transform::identity());
     }
 }
-pub(super) fn star_row(b: &mut Pixmap, s: &Settings, a: Action, y: i32) {
-    star(b, 528, y + 24, favorite(s, a));
+pub(super) fn star_row(b: &mut Pixmap, s: &Settings, a: Action, y: i32, active: bool) {
+    let saved = favorite(s, a);
+    if active || saved {
+        star(b, 528, y + 24, saved);
+    }
 }
 
 pub(super) fn range(a: Action, s: &Settings, card: usize) -> Option<(i32, i32, i32, i32)> {
@@ -525,6 +594,26 @@ mod tests {
         assert!(!result.is_empty() && result.iter().all(|r| r.action == Action::Glow));
         assert!(v.session.undo(&mut s));
         assert!(s.favorites.is_empty());
+    }
+    #[test]
+    fn settings_keyboard_layout_and_card_specific_favorites() {
+        let mut s = Settings::new(Rect::new(0, 0, 1920, 1080));
+        let mut v = View::new(&s);
+        v.search.start(false);
+        v.search.query = "gjujlf".into();
+        assert!(v
+            .search
+            .results(&s, &v.session)
+            .iter()
+            .any(|r| r.action == Action::Card(2)));
+        v.search.query = "часы колонка".into();
+        assert!(v.search_click(&mut s, 854, 134));
+        v.search.start(true);
+        let list = v.search.results(&s, &v.session);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].card, Some(0));
+        v.open_result(&s);
+        assert_eq!((v.session.card, v.page), (0, 2));
     }
     #[test]
     fn slider_draft() {

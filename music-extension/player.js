@@ -1,10 +1,18 @@
-let lastImage, cachedCover;
+let lastImage, cachedCover, triedElement;
 function sampleCover(root){
   const img=root.querySelector('img[class*="Cover" i],[class*="Cover" i] img,.track__cover img,[class*="PlayerBarMeta"] img,a[href*="/album/"] img');
   const ready=img?.complete && img.naturalWidth;
   const src=(ready && (img.currentSrc||img.src)) || navigator.mediaSession?.metadata?.artwork?.[0]?.src;
   if(!src){lastImage=null;return {};}
-  if(src===lastImage)return cachedCover;
+  if(src===lastImage){
+    // Metadata can arrive first. Retry once when the actual DOM image loads.
+    if(ready && !triedElement && !cachedCover.art){
+      triedElement=true;
+      readPixels(img);
+    }
+    return cachedCover;
+  }
+  triedElement=!!ready;
   lastImage=src;
   cachedCover={};
   if(ready)readPixels(img);
@@ -60,7 +68,8 @@ function player(){
     [...document.querySelectorAll('footer,[class*="PlayerBarDesktop"],[class*="PlayerBar_"]')].find(e=>e.querySelectorAll('button').length>=3);
   if(!root)return {state:{title:'',artist:'',key:'',playing:false,liked:false,mask:0}};
   const buttons=[...root.querySelectorAll('button,[role="button"],.player-controls__btn,.d-like')].filter(e=>!e.disabled&&e.getAttribute('aria-disabled')!=='true'&&e.getClientRects().length);
-  const name=b=>[b.getAttribute('aria-label'),b.title,b.getAttribute('data-test-id'),b.getAttribute('data-testid'),b.className,b.querySelector('use')?.getAttribute('href'),b.querySelector('use')?.getAttribute('xlink:href'),b.querySelector('svg title')?.textContent].filter(Boolean).join(' ').toLowerCase();
+  const labels=new Map(buttons.map(b=>[b,[b.getAttribute('aria-label'),b.title,b.getAttribute('data-test-id'),b.getAttribute('data-testid'),b.className,b.querySelector('use')?.getAttribute('href'),b.querySelector('use')?.getAttribute('xlink:href'),b.querySelector('svg title')?.textContent].filter(Boolean).join(' ').toLowerCase()]));
+  const name=b=>labels.get(b);
   const find=re=>buttons.find(b=>re.test(name(b)));
   const prev=find(/предыдущ|previous|prevbutton|__prev|_prev\b/);
   const next=find(/следующ|nextbutton|__next|_next\b|\bnext\b/);
@@ -69,8 +78,8 @@ function player(){
   const play=buttons.find(b=>b!==repeat && b!==shuffle && /пауз|воспроизв|продолжить|играть|playbutton|pausebutton|__play|\b(play|pause)\b|_play\b|_pause\b/.test(name(b)));
   const like=buttons.find(b=>!/(?:^|\s)не нравится|dislike|не рекоменд|добавить в плейлист/.test(name(b)) && /нравится|понравивш|любим|лайк|likebutton|_like\b|d-like|\blike\b|unlike|коллекц/.test(name(b)));
   const meta=navigator.mediaSession?.metadata;
-  const title=(root.querySelector('a[href*="/track/"],[class*="Meta_title"],.track__title')?.textContent?.trim()||meta?.title||'').slice(0,160);
-  const artist=([...root.querySelectorAll('a[href*="/artist/"]')].map(e=>e.textContent.trim()).filter(Boolean).join(', ')||meta?.artist||'').slice(0,160);
+  const title=(root.querySelector('a[href*="/track/"],[class*="Meta_title"],.track__title')?.textContent?.trim()||meta?.title||'').slice(0,160).replace(/[\uD800-\uDBFF]$/,'');
+  const artist=([...root.querySelectorAll('a[href*="/artist/"]')].map(e=>e.textContent.trim()).filter(Boolean).join(', ')||meta?.artist||'').slice(0,160).replace(/[\uD800-\uDBFF]$/,'');
   const playing=play?/пауз|pause/.test(name(play))||navigator.mediaSession?.playbackState==='playing':false;
   const pressed=like?.getAttribute('aria-pressed');
   const liked=!!like && (pressed==='true' || (pressed!=='false' &&

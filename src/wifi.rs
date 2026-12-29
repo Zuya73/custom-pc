@@ -137,8 +137,7 @@ impl Network {
 
     fn matches_current(&self, current: &WLAN_CONNECTION_ATTRIBUTES) -> bool {
         let assoc = &current.wlanAssociationAttributes;
-        self.connected
-            && current.isState == wlan_interface_state_connected
+        current.isState == wlan_interface_state_connected
             && (!self.ssid.is_empty() || !self.profile.is_empty())
             && bytes(&assoc.dot11Ssid) == Some(self.ssid.as_slice())
             && wide(&current.strProfileName) == Some(self.profile.as_slice())
@@ -189,11 +188,11 @@ impl Client {
         }
     }
 
-    fn disconnect(&self, n: &Network) -> Result<(), &'static str> {
+    fn current(&self, n: &Network) -> Result<bool, &'static str> {
         let mut size = 0;
         let mut ptr = null_mut();
         unsafe {
-            check(WlanQueryInterface(
+            let rc = WlanQueryInterface(
                 self.0,
                 &n.adapter,
                 wlan_intf_opcode_current_connection,
@@ -201,16 +200,32 @@ impl Client {
                 &mut size,
                 &mut ptr,
                 null_mut(),
-            ))?;
-            let info = Owned::checked(ptr.cast::<WLAN_CONNECTION_ATTRIBUTES>())?;
-            if (size as usize) < std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>()
-                || !n.matches_current(&*info.0)
-            {
-                return Err(STALE);
+            );
+            // AutoConfig has no current connection when the adapter is idle.
+            if rc == ERROR_INVALID_STATE {
+                return Ok(false);
             }
-            check(WlanDisconnect(self.0, &n.adapter, null()))
+            check(rc)?;
+            let info = Owned::checked(ptr.cast::<WLAN_CONNECTION_ATTRIBUTES>())?;
+            if (size as usize) < std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
+                return Err(INVALID);
+            }
+            Ok(n.matches_current(&*info.0))
         }
     }
+    fn disconnect(&self, n: &Network) -> Result<(), &'static str> {
+        if !n.connected || !self.current(n)? {
+            return Err(STALE);
+        }
+        check(unsafe { WlanDisconnect(self.0, &n.adapter, null()) })
+    }
+}
+
+/// Verify against the chosen adapter. An absent row in the combined list
+/// may simply mean this adapter failed to enumerate after resume.
+pub fn changed(n: &Network) -> Result<bool, &'static str> {
+    let client = Client::open()?;
+    Ok(client.current(n)? != n.connected)
 }
 
 pub fn list() -> Result<Vec<Network>, &'static str> {

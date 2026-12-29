@@ -283,7 +283,10 @@ impl Panel {
                 self.rows.clear();
                 self.status = message;
             }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.status = "Данные недоступны",
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.rows.clear();
+                self.status = "Данные недоступны";
+            }
             _ => return false,
         }
         self.refreshed = Instant::now();
@@ -325,6 +328,22 @@ impl Panel {
             ],
         }
     }
+    fn row(&self, x: i32, y: i32) -> Option<&Item> {
+        if !(16..340).contains(&x) || y < 70 || y - 70 >= PAGE as i32 * ROW || (y - 70) % ROW >= 49
+        {
+            return None;
+        }
+        self.rows.get(self.page * PAGE + ((y - 70) / ROW) as usize)
+    }
+    pub(super) fn audio_at(&self, x: i32, y: i32) -> Option<(u128, bool)> {
+        if self.kind != BLUETOOTH || self.audio_request.is_some() {
+            return None;
+        }
+        match self.row(x, y)?.task {
+            Task::AudioLink(id, on) => Some((id, on)),
+            _ => None,
+        }
+    }
     pub fn click(&mut self, x: i32, y: i32) -> Task {
         if (16..=52).contains(&y) {
             if (16..=58).contains(&x) {
@@ -345,13 +364,7 @@ impl Panel {
                 return self.actions()[1].1.clone();
             }
         }
-        if (16..340).contains(&x) && y >= 70 && (y - 70) < PAGE as i32 * ROW && (y - 70) % ROW < 49
-        {
-            if let Some(item) = self.rows.get(self.page * PAGE + ((y - 70) / ROW) as usize) {
-                return item.task.clone();
-            }
-        }
-        Task::None
+        self.row(x, y).map_or(Task::None, |item| item.task.clone())
     }
     pub fn paint(&self, b: &mut Pixmap, f: &Fonts, hover: Option<(i32, i32)>) {
         let (title, details) = match self.kind {

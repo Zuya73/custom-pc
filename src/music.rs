@@ -46,6 +46,7 @@ pub struct Music {
     last: Instant,
     next: Instant,
     started: Instant,
+    retry: Instant,
     last_toggle: Option<(usize, Instant)>,
 }
 impl Music {
@@ -58,6 +59,7 @@ impl Music {
             last: Instant::now(),
             next: Instant::now(),
             started: Instant::now(),
+            retry: Instant::now() + Duration::from_secs(2),
             last_toggle: None,
         }
     }
@@ -67,6 +69,11 @@ impl Music {
             return false;
         }
         self.next = now + Duration::from_millis(80);
+        if (self.link.is_none() || self.album.is_none()) && now >= self.retry {
+            self.retry = now + Duration::from_secs(2);
+            self.link = self.link.take().or_else(crate::link::Link::open);
+            self.album = self.album.take().or_else(crate::link::Cover::open);
+        }
         if let Some((seq, b)) = self
             .link
             .as_ref()
@@ -78,16 +85,7 @@ impl Music {
                 if let Ok(mut t) = serde_json::from_slice::<Track>(&b) {
                     self.last = now;
                     if let Some(id) = t.cover_id {
-                        if self.track.cover_id == Some(id) {
-                            t.cover = self.track.cover.clone();
-                        } else if let Some((_, raw)) = self
-                            .album
-                            .as_ref()
-                            .and_then(|a| a.read())
-                            .filter(|(seq, _)| *seq == id)
-                        {
-                            t.cover = decode_cover(&raw).map(std::rc::Rc::new);
-                        }
+                        t.cover = load_cover(&self.track, id, || self.album.as_ref()?.read());
                     }
                     if t.key != self.track.key {
                         self.last_toggle = None;
@@ -229,6 +227,36 @@ fn bridge_health() {
         music.track.playing
     );
     assert!(!music.track.key.is_empty() && music.track.mask & 2 != 0);
+}
+
+fn load_cover(
+    previous: &Track,
+    id: u32,
+    read: impl FnOnce() -> Option<(u32, Vec<u8>)>,
+) -> Option<std::rc::Rc<tiny_skia::Pixmap>> {
+    if previous.cover_id == Some(id) && previous.cover.is_some() {
+        return previous.cover.clone();
+    }
+    let (_, raw) = read().filter(|(seq, _)| *seq == id)?;
+    decode_cover(&raw).map(std::rc::Rc::new)
+}
+
+#[test]
+fn legacy_and_late_cover() {
+    let mut previous: Track = serde_json::from_str(
+        r#"{"title":"A","artist":"B","liked":false,"playing":true,"mask":15,"key":"A|B"}"#,
+    )
+    .unwrap();
+    assert!(previous.cover_id.is_none());
+    previous.cover_id = Some(6);
+    let bytes = || b"4689ce".repeat(crate::link::COVER_SIZE.pow(2));
+    assert!(load_cover(&previous, 6, || Some((4, bytes()))).is_none());
+    previous.cover = load_cover(&previous, 6, || Some((6, bytes())));
+    let cached = load_cover(&previous, 6, || panic!("cache miss")).unwrap();
+    assert!(std::rc::Rc::ptr_eq(
+        &cached,
+        previous.cover.as_ref().unwrap()
+    ));
 }
 
 fn decode_cover(raw: &[u8]) -> Option<tiny_skia::Pixmap> {

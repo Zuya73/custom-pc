@@ -312,9 +312,9 @@ impl Extras {
     pub(crate) fn wheel(&mut self, cfg: &Settings, i: usize, forward: bool) -> bool {
         self.stacks.rotate(cfg, i, forward)
     }
-    pub(crate) fn pulse(&mut self, cfg: &Settings, widgets: &mut [Layer; 4]) {
+    pub(crate) fn pulse(&mut self, cfg: &Settings, widgets: &mut [Layer; 4], covered: &[bool; 4]) {
         for (i, w) in widgets.iter_mut().enumerate() {
-            if !self.hidden(cfg, i) {
+            if !covered[i] && !self.hidden(cfg, i) {
                 w.present(cfg.panels[i], alpha(cfg, i));
             }
         }

@@ -562,18 +562,43 @@ mod tests {
                     visible(dock),
                     higher_than(dock, bar)
                 );
-                assert!(visible(dock) && higher_than(dock, bar) && !visible(logo));
-                assert_eq!(bounds(dock), bounds(bar));
+                let foreground = unsafe { GetForegroundWindow() };
+                let b = bounds(bar).unwrap();
+                let primary_full = crate::shell::fullscreen_on(foreground, monitor_rect(b, true));
+                assert!(!visible(logo));
+                if primary_full {
+                    assert!(
+                        !visible(dock),
+                        "primary dock overlaps a fullscreen application"
+                    );
+                } else {
+                    assert!(visible(dock) && higher_than(dock, bar));
+                    assert_eq!(bounds(dock), Some(b));
+                    for x in [80, b.w / 2, b.w - 100] {
+                        unsafe {
+                            assert_eq!(
+                                WindowFromPoint(POINT {
+                                    x: b.x + x,
+                                    y: b.y + 24
+                                }),
+                                dock
+                            );
+                        }
+                    }
+                }
                 let other = find("Shell_SecondaryTrayWnd");
                 let monitor = bounds(other).map(|r| monitor_rect(r, true));
-                let foreground = unsafe { GetForegroundWindow() };
                 println!("secondary host {other:?} bounds {:?} visible {} monitor {:?} fullscreen {} custom {:?}",bounds(other),visible(other),monitor,monitor.is_some_and(|m|crate::shell::fullscreen_on(foreground,m)),bounds(app("Neon · Дополнительный док")));
                 if visible(other)
                     && bounds(other).is_some_and(|r| {
                         matches!(r.h, 48 | 60 | 72 | 84 | 96) && r.w * 48 >= 800 * r.h
                     })
                 {
+                    // A secondary bar may never have been positioned if Neon
+                    // started while a game already occupied that monitor.
+                    let full = crate::shell::fullscreen_on(foreground, monitor.unwrap());
                     let mut h = null_mut();
+                    let mut found = false;
                     loop {
                         h = unsafe {
                             FindWindowExW(
@@ -583,18 +608,20 @@ mod tests {
                                 wide("Neon · Дополнительный док").as_ptr(),
                             )
                         };
-                        assert!(!h.is_null(), "missing secondary dock");
-                        if bounds(h) == bounds(other) {
-                            assert!(visible(h) && higher_than(h, other));
+                        if h.is_null() {
                             break;
                         }
+                        if visible(h)
+                            && bounds(h).is_some_and(|r| monitor_rect(r, true) == monitor.unwrap())
+                        {
+                            assert!(!full, "secondary dock overlaps a fullscreen application");
+                            assert_eq!(bounds(h), bounds(other));
+                            assert!(higher_than(h, other));
+                            assert!(!found, "duplicate secondary dock");
+                            found = true;
+                        }
                     }
-                }
-                let b = bounds(bar).unwrap();
-                for x in [80, b.w / 2, b.w - 100] {
-                    unsafe {
-                        assert_eq!(WindowFromPoint(POINT { x, y: b.y + 24 }), dock);
-                    }
+                    assert_eq!(found, !full, "incorrect secondary dock visibility");
                 }
             }
             crate::config::PanelMode::Stock => {

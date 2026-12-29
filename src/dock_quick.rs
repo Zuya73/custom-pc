@@ -93,6 +93,7 @@ fn hit(wifi: bool, x: i32, y: i32) -> Option<Hit> {
 
 #[derive(Default)]
 pub(super) struct Quick {
+    pub(super) mic: microphone::Mic,
     radios: Option<[State; 2]>,
     reading: Option<Receiver<[State; 2]>>,
     next: Option<Instant>,
@@ -123,6 +124,9 @@ fn change(n: Network) -> Networks {
     // WLAN accepts commands asynchronously. Report only an observed transition.
     for _ in 0..18 {
         std::thread::sleep(Duration::from_millis(650));
+        if !wifi::changed(&n)? {
+            continue;
+        }
         let list = wifi::list()?;
         if confirmed(&n, &list) {
             return Ok(list);
@@ -149,8 +153,12 @@ fn reply<T>(pending: &mut Option<Receiver<T>>, fallback: impl FnOnce() -> T) -> 
     Some(result)
 }
 impl Quick {
+    pub(super) fn microphone_at(&self, x: i32, y: i32) -> bool {
+        hit(self.wifi, x, y) == Some(Hit::Shortcut(6))
+    }
     pub(super) fn open(&mut self) {
         self.close();
+        self.mic.open();
         self.reading = None;
         self.link = None;
         self.radios = None;
@@ -158,6 +166,7 @@ impl Quick {
         self.refresh();
     }
     pub(super) fn close(&mut self) {
+        self.mic.press(false);
         self.wifi = false;
         self.rows.clear();
         self.page = 0;
@@ -246,7 +255,22 @@ impl Quick {
         self.page = self.page.min(self.pages() - 1);
     }
     pub(super) fn tick(&mut self) -> bool {
-        let mut dirty = false;
+        let mut dirty = !self.wifi && self.mic.tick();
+        // After sleep discard stale network rows, even if the radio is still on.
+        if self.next.is_some_and(|due| {
+            Instant::now().saturating_duration_since(due) > Duration::from_secs(12)
+        }) && !self.blocked()
+        {
+            self.rows.clear();
+            self.selected = None;
+            self.fetching = None;
+            self.reading = None;
+            self.radios = None;
+            self.link = None;
+            self.page = 0;
+            self.error = None;
+            dirty = true;
+        }
         if self
             .message
             .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(6))
@@ -309,7 +333,8 @@ impl Quick {
             let msg = out
                 .as_ref()
                 .map_or_else(|e| *e, |_| "Состояние сети обновлено");
-            if self.wifi {
+            if self.wifi && !matches!(self.state(0), State::Off | State::Disabled | State::Missing)
+            {
                 self.result(out)
             }
             self.notice(msg);
@@ -349,9 +374,10 @@ impl Quick {
         match hit(self.wifi, x, y) {
             Some(Hit::Switch(i)) => return self.switch(i),
             Some(Hit::Details(0)) => {
+                self.selected = None;
                 self.wifi = true;
                 self.message = None;
-                if self.radios.is_some() {
+                if self.radios.is_some() && self.power.is_none() {
                     self.fetch()
                 }
             }
@@ -364,12 +390,18 @@ impl Quick {
                     3 => Task::Back(5),
                     4 => Task::Url("ms-settings:display"),
                     5 => Task::Center,
-                    6 => Task::Url(WIFI),
-                    7 => Task::Url(BT),
+                    6 => {
+                        self.mic.toggle();
+                        Task::None
+                    }
+                    7 => Task::Back(2),
                     _ => Task::Shortcut(&[VK_LWIN, VK_A]),
                 }
             }
-            Some(Hit::Back) => self.close(),
+            Some(Hit::Back) => {
+                self.close();
+                self.next = None;
+            }
             Some(Hit::Windows) => return Task::Url(NETWORKS),
             Some(Hit::Settings) => return Task::Url(WIFI),
             Some(Hit::Refresh) => {
@@ -393,6 +425,9 @@ impl Quick {
             Some(Hit::Apply)
                 if self.radios.is_some() && self.fetching.is_none() && !self.blocked() =>
             {
+                if matches!(self.state(0), State::Missing | State::Disabled) {
+                    return Task::Url(WIFI);
+                }
                 if self.state(0) == State::Off {
                     return self.switch(0);
                 }
@@ -621,8 +656,8 @@ impl Quick {
             "Микшер",
             "Экран",
             "Neon",
-            "Wi-Fi в Win",
-            "BT в Win",
+            self.mic.caption(),
+            "Звук",
             "Панель Win",
         ]
         .into_iter()
@@ -639,7 +674,7 @@ impl Quick {
                     38,
                 ),
                 hot == Some(Hit::Shortcut(i)),
-                false,
+                i == 6 && self.mic.on(),
             );
         }
         let rates = speed.map_or_else(
@@ -647,7 +682,7 @@ impl Quick {
             |(a, z)| format!("↓ {a:.1}    ↑ {z:.1}  КБ/с").replace('.', ","),
         );
         text(b, &f.semibold, &rates, (178., 341.), 14., 0., ICE);
-        if let Some((msg, _)) = self.message {
+        if let Some(msg) = self.mic.message().or_else(|| self.message.map(|p| p.0)) {
             label(b, f, msg, (19, 366, 318), 12.5, PINK);
         } else {
             let link = match self.ethernet {
@@ -821,6 +856,8 @@ impl Quick {
             "Подождите…"
         } else if self.state(0) == State::Off {
             "Включить Wi-Fi"
+        } else if matches!(self.state(0), State::Missing | State::Disabled) {
+            "Открыть параметры Wi-Fi"
         } else if let Some(n) = selected {
             if n.connected {
                 "Отключиться"
@@ -903,8 +940,11 @@ mod tests {
             q.click(145, 207),
             Task::Url("ms-settings:network-vpn")
         ));
-        assert!(matches!(q.click(50, 291), Task::Url(WIFI)));
-        assert!(matches!(q.click(191, 308), Task::Url(BT)));
+        assert_eq!(hit(false, 50, 291), Some(Hit::Shortcut(6)));
+        assert!(matches!(q.click(191, 308), Task::Back(2)));
+        q.wifi = true;
+        assert!(matches!(q.click(248, 412), Task::Url(WIFI)));
+        q.wifi = false;
         assert!(matches!(q.click(120, 226), Task::None));
         assert!(q.power.is_none());
     }
@@ -936,6 +976,14 @@ mod tests {
         assert!(matches!(q.click(77, 359), Task::None));
         assert!(matches!(q.click(259, 19), Task::None));
         assert!(q.fetching.is_none() && q.changing.is_none() && q.power.is_none());
+    }
+    #[test]
+    fn missing_adapter_offers_settings_not_connection() {
+        let mut q = demo();
+        q.wifi = true;
+        q.radios = Some([State::Missing, State::Off]);
+        assert!(matches!(q.click(27, 362), Task::Url(WIFI)));
+        assert!(q.power.is_none() && q.changing.is_none());
     }
     #[test]
     fn confirmed_connection_needs_matching_profile() {
@@ -974,6 +1022,7 @@ mod tests {
         let bar = Rect::new(0, 720, 1366, 48);
         for id in ["main", "networks", "off", "denied"] {
             let mut q = demo();
+            q.mic = microphone::Mic::demo();
             q.wifi = id != "main";
             match id {
                 "networks" => {

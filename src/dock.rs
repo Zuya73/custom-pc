@@ -373,6 +373,7 @@ impl Backdrop {
 }
 pub struct Dock {
     host: HWND,
+    host_pid: u32,
     pub acrylic: bool,
     glass: crate::glass::Glass,
     bar: Layer,
@@ -404,6 +405,10 @@ pub struct Dock {
     hov_time: Instant,
     shown_tip: bool,
     changed: Instant,
+    // Use the last presented opacity for reversals. Recomputing a full opening
+    // or closing ramp from its endpoint flashes when Start is tapped twice.
+    menu_from: f32,
+    menu_amount: f32,
     polled: Instant,
     menu_mouse: Option<(i32, i32)>,
     opening: bool,
@@ -414,6 +419,21 @@ pub struct Dock {
     windows: Option<Vec<(usize, String)>>,
     thermal: [Option<i32>; 2],
     pending_drop: Option<std::sync::mpsc::Receiver<bool>>,
+}
+fn same_tip(hover: Option<Hit>, old: &[dock_apps::App], next: &[dock_apps::App]) -> bool {
+    let Some(Hit::Dock(i @ 2..)) = hover else {
+        return hover.is_some();
+    };
+    old.get(i - 2)
+        .zip(next.get(i - 2))
+        .is_some_and(|(a, b)| a.same_slot(b) && a.name == b.name && a.running == b.running)
+}
+fn menu_opacity(from: f32, open: bool, progress: f32) -> f32 {
+    if open {
+        from + (1. - from) * progress
+    } else {
+        from * (1. - progress)
+    }
 }
 impl Dock {
     pub fn new() -> Self {
@@ -434,6 +454,7 @@ impl Dock {
         }
         Self {
             host: null_mut(),
+            host_pid: 0,
             acrylic: true,
             glass: Default::default(),
             bar: drop_bar(secondary),
@@ -465,6 +486,8 @@ impl Dock {
             hov_time: now,
             shown_tip: false,
             changed: now,
+            menu_from: 0.,
+            menu_amount: 0.,
             polled: now - Duration::from_secs(1),
             menu_mouse: None,
             opening: false,
@@ -548,6 +571,7 @@ impl Dock {
         self.open = false;
         self.opening = false;
         self.closing = false;
+        self.menu_amount = 0.;
         self.glass.hide();
         self.menu.hide();
 
@@ -579,8 +603,11 @@ impl Dock {
         self.opening = false;
         self.dirty = true;
         self.changed = Instant::now();
-        self.closing = self.effects && crate::ui::animations_enabled();
+        self.menu_from = self.menu_amount;
+        self.hov_time = self.changed;
+        self.closing = self.menu_from > 0. && self.effects && crate::ui::animations_enabled();
         if !self.closing {
+            self.menu_amount = 0.;
             self.glass.hide();
             self.menu.hide()
         }
@@ -603,7 +630,8 @@ impl Dock {
         self.closing = false;
         self.menu_dirty = true;
         self.changed = Instant::now();
-        self.opening = self.effects && crate::ui::animations_enabled();
+        self.menu_from = self.menu_amount;
+        self.opening = self.menu_from < 1. && self.effects && crate::ui::animations_enabled();
         self.preview.hide();
         self.tip.hide();
         self.shown_tip = false;
@@ -1019,18 +1047,21 @@ impl Dock {
     }
     fn paint_menu(&mut self, fonts: &Fonts) {
         let mut r = self.layout.menu();
-        let progress = if self.effects && crate::ui::animations_enabled() {
-            crate::motion::fraction(self.changed.elapsed().as_secs_f32() / 0.18)
-        } else {
-            1.
-        };
-        let amount = if self.opening {
-            progress
-        } else if self.closing {
-            1. - progress
-        } else {
-            1.
-        };
+        let progress =
+            if (self.opening || self.closing) && self.effects && crate::ui::animations_enabled() {
+                let distance = if self.open {
+                    1. - self.menu_from
+                } else {
+                    self.menu_from
+                };
+                crate::motion::fraction(
+                    self.changed.elapsed().as_secs_f32() / (0.18 * distance.max(0.25)),
+                )
+            } else {
+                1.
+            };
+        let amount = menu_opacity(self.menu_from, self.open, progress);
+        self.menu_amount = amount;
         if self.closing && progress >= 1. {
             self.glass.hide();
             self.menu.hide();
@@ -1135,17 +1166,29 @@ impl Dock {
                 }
             }
         }
-        let replaced = self.host != shell;
+        // Handle values can be reused before the next poll after Explorer restarts.
+        let mut shell_pid = 0;
+        if !shell.is_null() {
+            unsafe {
+                GetWindowThreadProcessId(shell, &mut shell_pid);
+            }
+        }
+        let replaced = self.host != shell || self.host_pid != shell_pid;
         if replaced {
-            if !self.host.is_null() {
+            if self.host_pid != 0 {
                 self.apps.explorer_changed();
             }
             self.up();
             self.overflow.hide();
+            self.expanded = false;
+            self.flight.hide();
+            self.hover = None;
+            self.hov_time = Instant::now();
             self.polled = Instant::now();
             self.windows = None;
         }
         self.host = shell;
+        self.host_pid = shell_pid;
         let monitor = bounds(shell)
             .map(|r| monitor_rect(r, true))
             .unwrap_or_else(screen);
@@ -1196,6 +1239,7 @@ impl Dock {
                 self.menu_mouse = None;
                 if self.closing {
                     self.closing = false;
+                    self.menu_amount = 0.;
                     self.glass.hide();
                     self.menu.hide();
                 }
@@ -1215,10 +1259,12 @@ impl Dock {
                     self.apps.request_data(limit, self.geo.progress);
                 }
             }
+            let mut same_label = false;
             if self.grab.is_none()
-                && self
-                    .apps
-                    .update(limit, |old, next| self.motion.replace(old, next))
+                && self.apps.update(limit, |old, next| {
+                    same_label = same_tip(self.hover, old, next);
+                    self.motion.replace(old, next)
+                })
             {
                 self.motion.icons_changed();
                 let windows: Vec<_> = self
@@ -1244,7 +1290,8 @@ impl Dock {
                 let keep = self
                     .preview_app()
                     .is_some_and(|app| self.preview.matches(app));
-                if !keep {
+                // Background progress and notification changes must not restart a visible tooltip.
+                if !(keep || self.shown_tip && same_label && visible(self.tip.hwnd)) {
                     self.shown_tip = false;
                     self.preview.hide();
                     self.tip.hide();
@@ -1495,6 +1542,31 @@ impl Dock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn progress_updates_do_not_dismiss_tooltips() {
+        let old = [dock_apps::test_pin(0)];
+        let mut next = old.clone();
+        next[0].progress = Some(30);
+        next[0].notifications = 2;
+        assert!(same_tip(Some(Hit::Dock(2)), &old, &next));
+        assert!(same_tip(Some(Hit::Tray(0)), &old, &[]));
+        assert!(!same_tip(Some(Hit::Dock(2)), &old, &[]));
+        next[0].running = true;
+        assert!(!same_tip(Some(Hit::Dock(2)), &old, &next));
+        next[0] = dock_apps::test_pin(1);
+        assert!(!same_tip(Some(Hit::Dock(2)), &old, &next));
+    }
+    #[test]
+    fn reversing_start_does_not_flash_or_restart_from_zero() {
+        for value in [0., 0.17, 0.5, 0.91, 1.] {
+            assert_eq!(menu_opacity(value, false, 0.), value);
+            assert_eq!(menu_opacity(value, true, 0.), value);
+            assert_eq!(menu_opacity(value, false, 1.), 0.);
+            assert_eq!(menu_opacity(value, true, 1.), 1.);
+            assert!(menu_opacity(value, false, 0.5) <= value);
+            assert!(menu_opacity(value, true, 0.5) >= value);
+        }
+    }
     #[test]
     fn tray_hover_keeps_base_and_replaces_open_state() {
         let fonts = Fonts::load().unwrap();

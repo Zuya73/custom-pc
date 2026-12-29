@@ -82,12 +82,13 @@ buttons.push(...['Перемешать','Повтор трека'].map(title=>({
   title,getAttribute(){return null},querySelector(){},getClientRects(){return [1]},click(){clicked.push(title)}
 })));
 root.querySelector=s=>s.includes('range')?range:s.includes('Cover')?{complete:true,naturalWidth:14,src:'local'}:null;
+const metaWithCover={title:'test',artist:'artist'};
 const pixels=new Uint8ClampedArray(14*14*4).fill(100);
 const full=new Uint8ClampedArray(88*88*4).fill(100);
 vm.runInNewContext(fs.readFileSync('music-extension/player.js','utf8'),{
   chrome:{runtime:{connect:()=>port}},document:{querySelector:()=>root,createElement:()=>({
     getContext:()=>({drawImage(){},getImageData(x,y,w){return {data:w===88?full:pixels}}})
-  })},navigator:{mediaSession:{metadata:{title:'test',artist:'artist'}}},
+  })},navigator:{mediaSession:{metadata:metaWithCover}},
   Event:class{constructor(type){this.type=type}},HTMLInputElement:Range
 });
 onMessage({action:'status'});
@@ -107,3 +108,44 @@ onMessage({action:'seek',key:last.key,fraction:750});
 assert.equal(range.value,135);
 assert.deepEqual(range.events,['input','change']);
 assert.equal(last.progress,750);
+
+root.querySelector=s=>s.includes('/track/')?{textContent:'a'.repeat(159)+'😀'}:null;
+onMessage({action:'status'});
+assert.equal(last.title,'a'.repeat(159));
+
+metaWithCover.artwork=[{src:'late'}];
+const lateImage={complete:false,naturalWidth:14,src:'late'};
+root.querySelector=s=>s.includes('Cover')?lateImage:null;
+onMessage({action:'status'});
+assert.equal(last.art,undefined);
+lateImage.complete=true;
+onMessage({action:'status'});
+assert.equal(last.cover.length,88*88*6);
+
+// A failed host startup, failed write and stale disconnect must all recover.
+let attach, poll, again, tries=0;
+const broken=fakePort(), recovered=fakePort(), deadTab=fakePort(), goodTab=fakePort();
+broken.postMessage=()=>{throw Error('host exited')};
+vm.runInNewContext(fs.readFileSync('music-extension/worker.js','utf8'),{
+  chrome:{runtime:{connectNative(){
+    if(++tries===1)throw Error('busy');
+    return tries===2?broken:recovered;
+  },onConnect:{addListener:f=>attach=f}}},
+  setInterval(f){poll=f},clearInterval(){},
+  setTimeout(f){again=f;return 1},clearTimeout(){}
+});
+attach(deadTab);attach(goodTab);
+assert.equal(tries,1);
+again();
+const state={key:'live',mask:15,title:'live',playing:true};
+goodTab.onMessage.fire(state);
+again();
+broken.onDisconnect.fire();
+deadTab.postMessage=()=>{throw Error('closed')};
+poll();
+goodTab.onMessage.fire(state);
+assert.equal(recovered.messages.at(-1).key,'live');
+recovered.onMessage.fire({action:'play',key:'live'});
+assert.equal(goodTab.messages.at(-1).action,'play');
+goodTab.onDisconnect.fire();
+assert(recovered.closed);
