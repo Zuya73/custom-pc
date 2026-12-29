@@ -229,7 +229,7 @@ unsafe extern "system" fn moved(
 ) {
     let (anchor, owner) = WATCH.get();
     if !anchor.is_null() && h == anchor && obj == 0 && child == 0 {
-        PostMessageW(owner, crate::ui::START_MOVED, 0, 0);
+        PostMessageW(owner, crate::events::START_MOVED, 0, 0);
     }
 }
 struct Watch {
@@ -420,7 +420,7 @@ impl Shell {
             let ready = self.anchor.ready(
                 start,
                 Instant::now(),
-                self.tracking() && crate::ui::animations_enabled(),
+                self.tracking() && crate::motion::animations_enabled(),
             );
             if !ready {
                 self.logo.hide();

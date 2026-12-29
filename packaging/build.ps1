@@ -8,6 +8,8 @@ try {
     $Iscc = (Get-Command $Iscc -ErrorAction Stop).Source
     $version = (Get-Content -LiteralPath 'Cargo.toml' | Select-String '^version = "(\d+\.\d+\.\d+)"$').Matches.Groups[1].Value
     if (!$version) { throw 'Expected a semantic version in Cargo.toml' }
+    cargo test --locked --release -p neon-tokyo --test architecture
+    if ($LASTEXITCODE) { throw 'Architecture checks failed' }
     $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build"+[char]31+"--remap-path-prefix=$pwd=/neon"
     cargo build --locked --release --bin neon-tokyo
     if ($LASTEXITCODE) { throw 'Release build failed' }

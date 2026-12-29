@@ -2,6 +2,7 @@
 use std::cell::Cell;
 thread_local! {static TIMING:Cell<(f32,u8)>=const{Cell::new((1.,0))};}
 pub fn configure(c: &crate::config::Settings) {
+    ANIMATIONS.set(c.animations);
     TIMING.set((c.motion_speed.clamp(50, 200) as f32 / 100., c.motion_curve));
 }
 pub fn fraction(t: f32) -> f32 {
@@ -27,4 +28,34 @@ fn transitions_finish_for_each_speed() {
         }
     }
     TIMING.set((1., 0));
+}
+
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
+};
+thread_local! {
+ static ANIMATIONS:std::cell::Cell<bool>=const{std::cell::Cell::new(true)};
+ static SYSTEM_MOTION:std::cell::Cell<Option<bool>>=const{std::cell::Cell::new(None)};
+}
+pub(crate) fn invalidate() {
+    SYSTEM_MOTION.set(None);
+}
+pub(crate) fn animations_enabled() -> bool {
+    if !ANIMATIONS.get() {
+        return false;
+    }
+    if let Some(value) = SYSTEM_MOTION.get() {
+        return value;
+    }
+    let mut enabled = 1i32;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut i32).cast(),
+            0,
+        );
+    }
+    SYSTEM_MOTION.set(Some(enabled != 0));
+    enabled != 0
 }

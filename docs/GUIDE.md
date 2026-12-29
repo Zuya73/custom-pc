@@ -256,7 +256,7 @@
 ```powershell
 git clone https://github.com/Zuya73/custom-pc.git
 Set-Location custom-pc
-cargo build --release --locked
+cargo build --release --locked --bin neon-tokyo
 Start-Process .\target\release\neon-tokyo.exe
 ```
 
@@ -270,12 +270,15 @@ Start-Process .\target\release\neon-tokyo.exe
 
 ### Проверки
 
+[Архитектура и правила зависимостей](ARCHITECTURE.md) описывают четыре пакета проекта. Полную проверку из корня запускает команда `powershell.exe -NoProfile -File .\tests\check.ps1`. Отдельные этапы можно запустить вручную.
+
 ```powershell
-cargo fmt --check
-cargo clippy --release --all-targets -- -D warnings
-cargo test --locked --release
+cargo fmt --all -- --check
+cargo check -p neon-platform --locked --all-targets
+cargo clippy --workspace --locked --release --all-targets -- -D warnings
+cargo test --workspace --locked --release --all-targets -- --test-threads=1
 ```
 
-Отдельный тест `cargo test --release audio::tests::device -- --ignored` открывает устройство воспроизведения Windows. Для него нужна работающая служба Windows Audio.
+Отдельный тест `cargo test --release --locked -p neon-platform audio::tests::device -- --ignored` открывает устройство воспроизведения Windows. Для него нужна работающая служба Windows Audio.
 
 Параметр `--preview` сохраняет в текущем каталоге файл `preview.png` с карточками, используя локальный кэш погоды. Параметр `--smoke` запускает интерфейс на восемь секунд и завершает процесс с кодом 2, если устройство звука или окна виджетов недоступны.

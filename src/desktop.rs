@@ -45,7 +45,6 @@ fn list_view() -> HWND {
     }
     null_mut()
 }
-#[path = "desktop_peek.rs"]
 mod peek;
 pub(crate) use peek::local as local_path;
 #[derive(Clone, PartialEq, Eq)]

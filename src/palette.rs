@@ -1,37 +1,6 @@
 use crate::{config::Settings, draw::Ink};
+pub use neon_core::desktop::THEMES;
 use std::cell::Cell;
-pub const THEMES: [&str; 30] = [
-    "Neon",
-    "Лёд",
-    "Закат",
-    "Сирень",
-    "Обои",
-    "Свой",
-    "Сакура",
-    "Матча",
-    "Океан",
-    "Янтарь",
-    "Рубин",
-    "Аврора",
-    "Графит",
-    "Лаванда",
-    "Коралл",
-    "Токио",
-    "Медь",
-    "Лагуна",
-    "Cyber Samurai",
-    "Toxic",
-    "Obsidian",
-    "Synthwave",
-    "По времени",
-    "Neon Tokyo Pro",
-    "Cyber Ice",
-    "Blackout",
-    "Crimson",
-    "Aurora",
-    "Midnight Gold",
-    "Holographic",
-];
 // Each set defines a cool highlight, the main accent and a contrasting hot stop.
 const STOPS: [[u32; 3]; THEMES.len()] = [
     [0x95adff, 0xb38eff, 0xff57bb],
@@ -160,7 +129,7 @@ pub fn select(cfg: &Settings, wall: Option<[u8; 3]>) -> bool {
     let mut step = STEPS;
     if cfg.animations && old.index == cfg.accent && matches!(cfg.accent, 3 | 4) {
         if color != old.color {
-            if crate::ui::animations_enabled() {
+            if crate::motion::animations_enabled() {
                 START.set(Some(std::time::Instant::now()));
                 previous = old.color;
                 step = 0;
@@ -500,7 +469,6 @@ fn all_themes_keep_text_legible() {
     select(&s, None);
 }
 
-#[path = "system_cursor.rs"]
 pub(crate) mod system_cursor;
 pub use system_cursor::CursorSession;
 

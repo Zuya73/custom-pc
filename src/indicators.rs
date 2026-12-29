@@ -138,7 +138,7 @@ impl Indicators {
                 l.hide();
                 self.at = None;
             } else {
-                let u = if crate::ui::animations_enabled() {
+                let u = if crate::motion::animations_enabled() {
                     (x.min(1.15 - x) / 0.14).clamp(0., 1.)
                 } else {
                     1.

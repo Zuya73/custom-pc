@@ -1,14 +1,23 @@
 //! Enumerate windows and resolve taskbar links off the compositor thread.
-#[path = "dock_badges.rs"]
+mod actions;
 mod badges;
-#[path = "dock_groups.rs"]
 pub mod groups;
-#[path = "dock_personal.rs"]
+mod icons;
 pub mod personal;
+mod progress;
+mod shell_drop;
+#[cfg(test)]
+mod tests;
 use crate::layer::{cursor, wide};
+pub(crate) use actions::focus;
+use actions::pin_text;
+pub use actions::{activate, context};
 pub(crate) use badges::enabled as badges_enabled;
 pub(crate) use badges::notification_counts;
 pub use badges::notifications_enabled;
+pub use icons::file_icon;
+pub(crate) use icons::window_icon;
+use progress::native_progress;
 use std::{
     collections::HashMap,
     mem,
@@ -18,6 +27,8 @@ use std::{
     sync::mpsc::{self, Receiver, SyncSender},
     time::{Duration, Instant},
 };
+#[cfg(test)]
+pub use tests::{test_pin, test_windows};
 use tiny_skia::Pixmap;
 use windows::{
     core::{Interface, PCWSTR},
@@ -56,104 +67,6 @@ fn wide_path(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
-fn render_icon(icon: HICON) -> Option<Pixmap> {
-    if icon.is_null() {
-        return None;
-    }
-    unsafe {
-        let mut info: BITMAPINFO = mem::zeroed();
-        let h = &mut info.bmiHeader;
-        h.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
-        h.biWidth = 32;
-        h.biHeight = -32;
-        h.biPlanes = 1;
-        h.biBitCount = 32;
-        let mut bits = null_mut();
-        let bmp = CreateDIBSection(null_mut(), &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-        if bmp.is_null() {
-            return None;
-        }
-        let dc = CreateCompatibleDC(null_mut());
-        if dc.is_null() {
-            DeleteObject(bmp);
-            return None;
-        }
-        let old = SelectObject(dc, bmp);
-        // Composite over black and white to recover alpha even for masked legacy icons.
-        let draw = |bg: u8| {
-            let mut px = [0u8; 32 * 32 * 4];
-            std::ptr::write_bytes(bits.cast::<u8>(), bg, px.len());
-            if DrawIconEx(dc, 0, 0, icon, 32, 32, 0, null_mut(), DI_NORMAL) == 0 {
-                return None;
-            }
-            GdiFlush();
-            std::ptr::copy_nonoverlapping(bits.cast::<u8>(), px.as_mut_ptr(), px.len());
-            Some(px)
-        };
-        let black = draw(0);
-        let white = draw(255);
-        SelectObject(dc, old);
-        DeleteDC(dc);
-        DeleteObject(bmp);
-        let mut out = Pixmap::new(32, 32)?;
-        for ((dst, b), w) in out
-            .data_mut()
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(black?.as_chunks::<4>().0.iter())
-            .zip(white?.as_chunks::<4>().0.iter())
-        {
-            let a = (255 - w[0].saturating_sub(b[0]))
-                .max(b[0])
-                .max(b[1])
-                .max(b[2]);
-            dst.copy_from_slice(&[b[2], b[1], b[0], a]);
-        }
-        Some(out)
-    }
-}
-pub fn file_icon(path: &Path) -> Option<Pixmap> {
-    unsafe {
-        let mut info: SHFILEINFOW = mem::zeroed();
-        let list = SHGetFileInfoW(
-            wide_path(path).as_ptr(),
-            0,
-            &mut info,
-            mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_SYSICONINDEX,
-        );
-        if list == 0 {
-            return None;
-        }
-        let icon = ImageList_GetIcon(list as isize, info.iIcon, ILD_TRANSPARENT);
-        let image = render_icon(icon);
-        DestroyIcon(icon);
-        image
-    }
-}
-pub(crate) fn window_icon(hwnd: HWND) -> Option<Pixmap> {
-    unsafe {
-        let mut icon = 0;
-        SendMessageTimeoutW(
-            hwnd,
-            WM_GETICON,
-            ICON_BIG as usize,
-            0,
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            35,
-            &mut icon,
-        );
-        if icon == 0 {
-            icon = GetClassLongPtrW(hwnd, GCLP_HICON)
-        }
-        if icon == 0 {
-            icon = GetClassLongPtrW(hwnd, GCLP_HICONSM)
-        }
-        // WM_GETICON and class icons are borrowed.
-        render_icon(icon as HICON)
-    }
-}
 fn shortcut(path: &Path) -> Option<PathBuf> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -343,12 +256,6 @@ fn wheel_index(n: usize, pos: Option<usize>, back: bool) -> usize {
         (Some(i), false) => (i + 1) % n,
     }
 }
-#[test]
-fn wheel_wraps() {
-    assert_eq!(wheel_index(3, Some(0), true), 2);
-    assert_eq!(wheel_index(3, Some(2), false), 0);
-    assert_eq!(wheel_index(2, None, false), 0)
-}
 fn sibling_windows(ids: &[Id]) -> HashMap<u32, Vec<usize>> {
     let mut groups = HashMap::<u32, Vec<usize>>::new();
     for &(hwnd, pid) in ids {
@@ -517,10 +424,6 @@ impl Cache {
 thread_local! {static PREFS_VERSION:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};}
 // Keep every pin accessible in Start, including those outside the selected
 // group. Running windows are never hidden by a pin filter.
-#[cfg(test)]
-fn arrange(apps: &mut [App], set: usize, limit: usize, group: impl Fn(&App) -> usize) -> usize {
-    arrange_rows(apps, set, limit, group, false)
-}
 fn arrange_rows(
     apps: &mut [App],
     set: usize,
@@ -544,45 +447,6 @@ fn arrange_rows(
         }
     }
     visible
-}
-#[test]
-fn explorer_restart_rejects_stale_icons() {
-    let (request, _) = mpsc::sync_channel(1);
-    let (tx, ready) = mpsc::sync_channel(1);
-    let mut apps = Apps {
-        request,
-        ready,
-        version: 0,
-        generation: 0,
-        prefs: Preferences::default(),
-        list: Vec::new(),
-        visible: 0,
-        set: 0,
-        second: false,
-    };
-    tx.send((0, vec![test_pin(0)])).unwrap();
-    apps.explorer_changed();
-    assert!(!apps.receive(8));
-    assert!(apps.list().is_empty());
-    tx.send((1, vec![test_pin(1)])).unwrap();
-    assert!(apps.receive(8));
-    assert_eq!(apps.list()[0].name, test_pin(1).name);
-}
-#[test]
-fn pin_filter_keeps_windows_and_hidden_start_entries() {
-    let mut apps = vec![test_pin(0), test_pin(1), test_pin(2)];
-    apps[2].running = true;
-    apps[2].active = true;
-    let name = apps[1].name.clone();
-    assert_eq!(
-        arrange(&mut apps, 2, 3, |a| if a.name == name { 2 } else { 1 }),
-        2
-    );
-    assert_eq!(apps[0].name, name);
-    assert!(apps[1].active);
-    assert_eq!(arrange(&mut apps, 0, 1, |_| 0), 1);
-    assert!(apps[0].active);
-    assert_eq!(arrange(&mut apps, 0, 4, |_| 0), 3);
 }
 pub struct Apps {
     version: u64,
@@ -800,387 +664,4 @@ fn belongs_to(window: usize, owner: u32) -> bool {
         GetWindowThreadProcessId(window as HWND, &mut pid);
     }
     pid != 0 && pid == owner
-}
-fn open(app: &App) {
-    if let Some(path) = &app.link {
-        unsafe {
-            let status = ShellExecuteW(
-                null_mut(),
-                wide("open").as_ptr(),
-                wide_path(path).as_ptr(),
-                null(),
-                null(),
-                SW_SHOWNORMAL,
-            );
-            if status as usize > 32 {
-                crate::feedback::play(crate::feedback::Cue::Tap);
-            }
-        }
-    }
-}
-pub(crate) fn focus(h: HWND) {
-    unsafe {
-        if IsIconic(h) != 0 {
-            ShowWindowAsync(h, SW_RESTORE);
-        }
-        let popup = GetLastActivePopup(h);
-        SetForegroundWindow(if !popup.is_null() && IsWindowVisible(popup) != 0 {
-            popup
-        } else {
-            h
-        });
-    }
-}
-pub fn activate(app: &App) {
-    if !valid(app) {
-        open(app);
-        return;
-    }
-    let h = app.window as HWND;
-    unsafe {
-        if GetForegroundWindow() == h && IsIconic(h) == 0 {
-            ShowWindowAsync(h, SW_MINIMIZE);
-        } else {
-            focus(app.window as HWND)
-        }
-    }
-}
-fn pin_text(pinned: bool) -> &'static str {
-    if pinned {
-        "Открепить от панели Neon"
-    } else {
-        "Закрепить на панели Neon"
-    }
-}
-pub fn context(app: &App, owner: HWND) -> Option<(PathBuf, bool)> {
-    unsafe {
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return None;
-        }
-        let running = valid(app);
-        if running {
-            AppendMenuW(menu, MF_STRING, 1, wide("Перейти к окну").as_ptr());
-            AppendMenuW(menu, MF_STRING, 2, wide("Закрыть окно").as_ptr());
-        }
-        if app.siblings.len() > 1 {
-            let group = CreatePopupMenu();
-            if !group.is_null() {
-                for (i, &id) in app.siblings.iter().enumerate() {
-                    if !belongs_to(id, app.pid) {
-                        continue;
-                    }
-                    let suffix = if IsIconic(id as HWND) != 0 {
-                        " · свёрнуто"
-                    } else if id == GetForegroundWindow() as usize {
-                        " · активно"
-                    } else {
-                        ""
-                    };
-                    let flags = MF_STRING | if id == app.window { MF_CHECKED } else { 0 };
-                    AppendMenuW(
-                        group,
-                        flags,
-                        100 + i,
-                        wide(&format!("Окно {}{}", i + 1, suffix)).as_ptr(),
-                    );
-                }
-                if AppendMenuW(
-                    menu,
-                    MF_POPUP,
-                    group as usize,
-                    wide(&format!("Окна процесса ({})", app.siblings.len())).as_ptr(),
-                ) == 0
-                {
-                    DestroyMenu(group);
-                }
-            }
-        }
-        if app.link.is_some() {
-            AppendMenuW(
-                menu,
-                MF_STRING,
-                3,
-                wide(if running {
-                    "Открыть ещё раз"
-                } else {
-                    "Открыть"
-                })
-                .as_ptr(),
-            );
-        }
-        if app.key().is_some() {
-            AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            groups::submenu(menu, app);
-            personal::append(menu, app);
-            AppendMenuW(
-                menu,
-                MF_STRING,
-                4,
-                wide(pin_text(app.link.is_some())).as_ptr(),
-            );
-        }
-        let p = cursor();
-        SetForegroundWindow(owner);
-        let cmd = crate::context_menu::track(menu, p, owner);
-
-        PostMessageW(owner, WM_NULL, 0, 0);
-        match cmd {
-            1 if valid(app) => focus(app.window as HWND),
-            2 if valid(app) => {
-                PostMessageW(app.window as HWND, WM_CLOSE, 0, 0);
-            }
-            3 => open(app),
-            4 => return Some((app.key()?.clone(), app.link.is_some())),
-            10..=14 => {
-                groups::assign(app, (cmd - 10) as usize);
-            }
-            21 if !app.pinned() && !personal::favorite(app) => {
-                return Some((personal::place(app, true)?, false))
-            }
-            20..=23 => personal::action(app, cmd),
-            100.. => {
-                if let Some(&id) = app.siblings.get((cmd - 100) as usize) {
-                    if belongs_to(id, app.pid) {
-                        focus(id as HWND);
-                    }
-                }
-            }
-            _ => {}
-        }
-        None
-    }
-}
-
-#[cfg(test)]
-pub fn test_windows(handles: &[usize]) -> App {
-    let mut a = test_pin(0);
-    a.window = handles[0];
-    a.pid = std::process::id();
-    a.siblings = handles.to_vec();
-    a.running = true;
-    a
-}
-#[cfg(test)]
-pub fn test_pin(n: usize) -> App {
-    let name = [
-        "Обзор",
-        "Почта",
-        "Музыка",
-        "Фото",
-        "Код",
-        "Календарь",
-        "Чат",
-        "Видео",
-    ][n % 8];
-    App {
-        name: name.into(),
-        icon: None,
-        link: Some(PathBuf::from(format!("sample-{n}.lnk"))),
-        target: None,
-        window: 0,
-        pid: 0,
-        active: false,
-        running: false,
-        notifications: 0,
-        progress: None,
-        siblings: Vec::new(),
-    }
-}
-#[test]
-fn same_process_windows_keep_stable_order() {
-    let groups = sibling_windows(&[(1, 12), (2, 0), (3, 12), (4, 7), (0, 12), (5, 0)]);
-    assert_eq!(groups.len(), 1);
-    assert_eq!(groups[&12], vec![1, 3]);
-}
-#[test]
-fn pin_preferences_round_trip() {
-    let a = PathBuf::from("a.exe");
-    let b = PathBuf::from("b.exe");
-    let app = |p: &PathBuf| App {
-        name: String::new(),
-        window: 0,
-        pid: 0,
-        icon: None,
-        active: false,
-        running: false,
-        progress: None,
-        notifications: 0,
-        siblings: Vec::new(),
-        link: Some(p.clone()),
-        target: None,
-    };
-    let mut prefs = Preferences::default();
-    prefs.toggle(&a, false);
-    prefs.toggle(&a, false);
-    assert_eq!(prefs.added.len(), 1);
-    prefs.toggle(&a, true);
-    assert!(prefs.added.is_empty());
-    assert_eq!(prefs.hidden.len(), 1);
-    prefs.toggle(&a, false);
-    assert!(prefs.hidden.is_empty());
-    prefs.order = vec![b.clone(), a.clone()];
-    let decoded: Preferences =
-        serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
-    let mut apps = vec![app(&a), app(&b)];
-    decoded.sort(&mut apps);
-    assert_eq!(apps[0].key(), Some(&b));
-    assert_eq!(apps[1].key(), Some(&a));
-}
-
-#[test]
-#[ignore = "read-only check of taskbar accessibility capabilities"]
-fn taskbar_capabilities() -> windows::core::Result<()> {
-    use windows::Win32::UI::Accessibility::*;
-    unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let probe = || -> windows::core::Result<()> {
-            let u: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-            let shell = crate::layer::find("Shell_TrayWnd");
-            let root = u.ElementFromHandle(windows::Win32::Foundation::HWND(shell))?;
-            let items = root.FindAll(TreeScope_Descendants, &u.CreateTrueCondition()?)?;
-            let (mut buttons, mut handles, mut ranges, mut progress) = (0, 0, 0, 0);
-            for i in 0..items.Length()? {
-                let el = items.GetElement(i)?;
-                if el.CurrentControlType()? == UIA_ProgressBarControlTypeId {
-                    progress += 1;
-                }
-                if el
-                    .CurrentAutomationId()
-                    .unwrap_or_default()
-                    .to_string()
-                    .to_lowercase()
-                    .starts_with("appid:")
-                {
-                    buttons += 1;
-                    if el
-                        .CurrentNativeWindowHandle()
-                        .is_ok_and(|h| !h.0.is_null() && h.0 != shell)
-                    {
-                        handles += 1;
-                    }
-                    if el
-                        .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(
-                            UIA_RangeValuePatternId,
-                        )
-                        .is_ok()
-                    {
-                        ranges += 1;
-                    }
-                }
-            }
-            println!("app buttons={buttons}, native handles={handles}, range patterns={ranges}, progress bars={progress}");
-            Ok(())
-        };
-        let res = probe();
-        CoUninitialize();
-        res
-    }
-}
-
-#[path = "dock_drop.rs"]
-mod shell_drop;
-// Sample only visible standard Win32 progress bars in the background app worker.
-fn percent(from: i32, to: i32, pos: i32) -> Option<u8> {
-    if from >= to || !(from..=to).contains(&pos) {
-        return None;
-    }
-    Some(((i64::from(pos) - i64::from(from)) * 100 / (i64::from(to) - i64::from(from))) as u8)
-}
-fn native_progress(parent: HWND) -> Option<u8> {
-    use windows_sys::Win32::UI::Controls::*;
-    if parent.is_null() {
-        return None;
-    }
-    unsafe extern "system" fn visit(h: HWND, data: LPARAM) -> BOOL {
-        let mut class = [0u16; 32];
-        let n = GetClassNameW(h, class.as_mut_ptr(), 32);
-        if n == 17
-            && class[..17]
-                .iter()
-                .copied()
-                .eq("msctls_progress32".encode_utf16())
-            && IsWindowVisible(h) != 0
-            && GetWindowLongW(h, GWL_STYLE) & PBS_MARQUEE as i32 == 0
-        {
-            *(data as *mut HWND) = h;
-            return 0;
-        }
-        1
-    }
-    unsafe {
-        let mut h: HWND = std::ptr::null_mut();
-        EnumChildWindows(parent, Some(visit), (&mut h as *mut HWND) as LPARAM);
-        if h.is_null() {
-            return None;
-        }
-        let read = |msg, arg| {
-            let mut result = 0;
-            (SendMessageTimeoutW(
-                h,
-                msg,
-                arg,
-                0,
-                SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                12,
-                &mut result,
-            ) != 0)
-                .then_some(result as i32)
-        };
-        percent(
-            read(PBM_GETRANGE, 1)?,
-            read(PBM_GETRANGE, 0)?,
-            read(PBM_GETPOS, 0)?,
-        )
-    }
-}
-#[test]
-fn task_progress_limits() {
-    assert_eq!(percent(10, 110, 60), Some(50));
-    assert_eq!(percent(10, 10, 10), None);
-    assert_eq!(percent(1, 10, 11), None);
-    assert_eq!(percent(i32::MIN, i32::MAX, i32::MAX), Some(100));
-}
-
-#[test]
-#[ignore = "interactive Windows common controls"]
-fn live_progress_control() {
-    use windows_sys::Win32::UI::Controls::*;
-    unsafe {
-        InitCommonControls();
-        let host = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            windows_sys::core::w!("Static"),
-            null(),
-            WS_POPUP | WS_VISIBLE,
-            -12000,
-            -12000,
-            100,
-            100,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            null(),
-        );
-        assert!(!host.is_null());
-        let child = CreateWindowExW(
-            0,
-            windows_sys::core::w!("msctls_progress32"),
-            null(),
-            WS_CHILD | WS_VISIBLE,
-            0,
-            0,
-            100,
-            20,
-            host,
-            null_mut(),
-            null_mut(),
-            null(),
-        );
-        assert!(!child.is_null());
-        SendMessageW(child, PBM_SETPOS, 37, 0);
-        let result = native_progress(host);
-        DestroyWindow(host);
-        assert_eq!(result, Some(37));
-    }
 }

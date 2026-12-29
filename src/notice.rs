@@ -51,7 +51,7 @@ impl Toast {
             self.hide();
             return false;
         }
-        let progress = if crate::ui::animations_enabled() {
+        let progress = if crate::motion::animations_enabled() {
             crate::motion::fraction(elapsed.min(4.5 - elapsed) / 0.19)
         } else {
             1.
@@ -63,7 +63,7 @@ impl Toast {
         };
         let alpha = (ease * 255.).max(1.) as u8;
         let step = (elapsed * 24.) as u32;
-        if self.step != step && crate::ui::animations_enabled() {
+        if self.step != step && crate::motion::animations_enabled() {
             self.step = step;
             if let Some(mut img) = self.base.clone() {
                 let w = 316. * (1. - elapsed / 4.5);

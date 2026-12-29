@@ -253,11 +253,9 @@ pub fn paint(b: &mut Pixmap, levels: &[f32], cfg: &Settings, phase: f32) {
 #[test]
 fn no_decorative_drift_with_animations_disabled() {
     for style in [3, 4] {
-        let cfg = Settings {
-            animations: false,
-            spectrum_style: style,
-            ..Settings::new(Default::default())
-        };
+        let mut cfg = Settings::new(Default::default());
+        cfg.animations = false;
+        cfg.spectrum_style = style;
         let levels = [0.35, 0.75, 0.1];
         assert_eq!(
             spectrum(516, &levels, &cfg, 0.).data(),

@@ -25,29 +25,18 @@ struct Sample {
     notes: Vec<String>,
 }
 
-#[path = "extras_actions.rs"]
 mod actions;
-#[path = "extras_servers.rs"]
 mod servers;
 pub(crate) use servers::valid_server;
-#[path = "extras_charts.rs"]
 mod charts;
-#[path = "extras_history.rs"]
 mod history;
-#[path = "extras_pages.rs"]
 mod pages;
-#[path = "card_sample.rs"]
 mod samples;
 pub(crate) use samples::card_sample;
-#[path = "extras_details.rs"]
 mod details;
-#[path = "extras_game.rs"]
 mod game;
-#[path = "extras_monitor.rs"]
 mod monitor;
-#[path = "extras_sources.rs"]
 mod sources;
-#[path = "extras_stack.rs"]
 mod stack;
 use actions::{Probe, State};
 fn extra_ids() -> impl Iterator<Item = usize> {
@@ -55,23 +44,6 @@ fn extra_ids() -> impl Iterator<Item = usize> {
         .into_iter()
         .filter_map(|id| id.checked_sub(4))
 }
-const NAMES: [&str; 15] = [
-    "Сеть",
-    "Диски",
-    "Батареи",
-    "Загрузки",
-    "Игры",
-    "Заметки",
-    "Steam",
-    "Discord",
-    "",
-    "Быстрые действия",
-    "",
-    "Корзина",
-    "Процессы",
-    "Охлаждение",
-    "",
-];
 pub struct Extras {
     stacks: stack::Stacks,
     gaming: game::Gaming,
@@ -330,7 +302,7 @@ impl Extras {
             self.placement = now + Duration::from_millis(250);
         }
         for i in extra_ids() {
-            let name = NAMES[i];
+            let name = neon_core::desktop::CARDS[i + 4].window;
             if !self.enabled[i] {
                 self.cards[i] = None;
                 continue;
@@ -396,7 +368,7 @@ impl Extras {
 
 pub(crate) fn layout(cfg: &Settings, area: Rect) -> [Rect; 15] {
     let mut copy = cfg.clone();
-    copy.arrange_cards(area);
+    copy.arrange_cards(area, crate::layer::work_for);
     for enabled in [true, false] {
         for i in extra_ids() {
             if cfg.extra[i] != enabled {

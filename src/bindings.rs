@@ -137,7 +137,7 @@ impl Profiles {
                 restore_field(v, &set[k], &old[k]);
             }
             let mut cfg: Settings = serde_json::from_value(current).ok()?;
-            cfg.active_scene.clone_from(&s.active_scene);
+            cfg.retain_scene_from(s);
             Some(cfg)
         };
         merge().unwrap_or_else(|| s.clone())
@@ -168,7 +168,7 @@ impl Profiles {
             }
         }
         let game = if s.auto_game || s.audio_games {
-            config::scenes::foreground_path().unwrap_or_default()
+            neon_platform::process::foreground_path().unwrap_or_default()
         } else {
             String::new()
         };

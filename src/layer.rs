@@ -1,4 +1,5 @@
 use crate::config::Rect;
+pub use neon_platform::display::{area, monitor_rect, screen, work_for};
 use std::{
     mem,
     ptr::{null, null_mut},
@@ -37,25 +38,6 @@ pub fn visible(h: HWND) -> bool {
         let mut cloak = 0u32;
         DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, (&mut cloak as *mut u32).cast(), 4);
         cloak == 0
-    }
-}
-pub fn area() -> Rect {
-    unsafe {
-        let mut r: RECT = mem::zeroed();
-        if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut r as *mut RECT).cast(), 0) == 0 {
-            return screen();
-        }
-        Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top)
-    }
-}
-pub fn screen() -> Rect {
-    unsafe {
-        Rect::new(
-            0,
-            0,
-            GetSystemMetrics(SM_CXSCREEN),
-            GetSystemMetrics(SM_CYSCREEN),
-        )
     }
 }
 pub fn cursor() -> POINT {
@@ -450,7 +432,7 @@ impl Layer {
         }
     }
     pub fn reveal_above(&mut self, target: HWND, r: Rect, render: impl FnOnce() -> Pixmap) {
-        if !self.shown && crate::ui::animations_enabled() {
+        if !self.shown && crate::motion::animations_enabled() {
             self.appear = Some(std::time::Instant::now());
         }
         self.above_with_alpha(
@@ -507,28 +489,6 @@ impl Drop for Layer {
     }
 }
 
-pub fn work_for(r: Rect) -> Rect {
-    monitor_rect(r, false)
-}
-pub fn monitor_rect(r: Rect, full: bool) -> Rect {
-    unsafe {
-        let rect = RECT {
-            left: r.x,
-            top: r.y,
-            right: r.right(),
-            bottom: r.bottom(),
-        };
-        let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
-        let mut info: MONITORINFO = mem::zeroed();
-        info.cbSize = mem::size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(monitor, &mut info) == 0 {
-            return area();
-        }
-        let w = if full { info.rcMonitor } else { info.rcWork };
-        Rect::new(w.left, w.top, w.right - w.left, w.bottom - w.top)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,7 +513,7 @@ mod tests {
             println!("{label} {:?} visible={}", bounds(widget), visible(widget));
             assert!(visible(widget));
         }
-        let cfg = crate::config::Settings::load(area());
+        let cfg = crate::config::Settings::load(area(), crate::layer::work_for);
         match cfg.panel_mode {
             crate::config::PanelMode::Custom => {
                 println!(

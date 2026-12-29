@@ -178,7 +178,7 @@ pub(super) fn thermal_head(b: &mut Pixmap) {
     let ((head, visible), at) = HEAD.get();
     let Some(at) = at else { return };
     let k = at.elapsed().as_secs_f32() / 0.32;
-    if k >= 1. || !crate::ui::animations_enabled() {
+    if k >= 1. || !crate::motion::animations_enabled() {
         return;
     }
     let t = crate::draw::card_overlay(b);

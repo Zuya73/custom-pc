@@ -15,7 +15,7 @@ pub(crate) fn alpha(cfg: &Settings, i: usize) -> u8 {
 // Modulate the already-uploaded premultiplied surface.
 pub(crate) fn bass(levels: &crate::audio::Levels, cfg: &Settings) -> bool {
     let (due, last) = BASS.get();
-    if !cfg.bass_cards || !crate::ui::animations_enabled() {
+    if !cfg.bass_cards || !crate::motion::animations_enabled() {
         BASS.set((None, 0));
         return last != 0;
     }

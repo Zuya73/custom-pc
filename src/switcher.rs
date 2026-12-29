@@ -340,7 +340,7 @@ impl Switcher {
             },
             Slide::at,
         );
-        self.slide = (crate::ui::animations_enabled()
+        self.slide = (crate::motion::animations_enabled()
             && (to - from).abs() > 0.05
             && (to - from).abs() <= 108.)
             .then(|| Slide {
@@ -459,7 +459,7 @@ impl Switcher {
             0.,
             PALE,
         );
-        if first && crate::ui::animations_enabled() {
+        if first && crate::motion::animations_enabled() {
             self.opening = Some(Instant::now());
         }
         let alpha = self.alpha();

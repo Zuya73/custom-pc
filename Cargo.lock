@@ -192,15 +192,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "neon-core"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "neon-platform"
+version = "0.1.0"
+dependencies = [
+ "neon-core",
+ "rustfft",
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
+name = "neon-settings"
+version = "0.1.0"
+dependencies = [
+ "neon-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "neon-tokyo"
 version = "1.9.0"
 dependencies = [
  "chrono",
  "fontdue",
+ "neon-core",
+ "neon-platform",
+ "neon-settings",
  "regex",
- "rustfft",
  "serde",
  "serde_json",
+ "syn 2.0.119",
  "tiny-skia",
  "windows",
  "windows-sys",

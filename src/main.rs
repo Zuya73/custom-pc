@@ -1,10 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod ambient;
-mod audio;
+use neon_platform::{audio, connections, metrics, radios, wifi};
+use neon_settings as config;
 mod backdrop;
 mod bindings;
-mod config;
-mod connections;
 mod context_menu;
 mod desktop;
 mod dock;
@@ -24,26 +23,25 @@ mod indicators;
 mod launcher;
 mod layer;
 mod lock_art;
-mod metrics;
 mod motion;
 mod osd;
 mod pacing;
-mod radios;
 mod switcher;
 mod updates;
-mod wifi;
 mod workspace;
 
+mod app;
+mod events;
 mod notice;
 mod overflow;
 mod palette;
+mod power;
 mod search;
 mod settings_ui;
 mod shelf;
 mod shell;
 mod tray_guard;
 mod tray_icons;
-mod ui;
 mod visualizer;
 mod weather;
 mod winkey;
@@ -51,7 +49,7 @@ fn preview() {
     let mut meter = metrics::Metrics::new();
     let fonts = draw::Fonts::load().unwrap();
     let mut b = tiny_skia::Pixmap::new(412, 456).unwrap();
-    let f = weather::Forecast::cached();
+    let f = weather::cached();
     let wait = 2;
     let mut stats = metrics::Snapshot::default();
     for _ in 0..wait {
@@ -100,7 +98,7 @@ fn main() {
         unsafe {
             let clock = FindWindowW(layer::CLASS, w!("Neon Tokyo Rust · Часы"));
             if !clock.is_null() {
-                PostMessageW(clock, ui::OPEN_CENTER, 0, 0);
+                PostMessageW(clock, events::OPEN_CENTER, 0, 0);
                 return;
             }
         }
@@ -110,13 +108,13 @@ fn main() {
         unsafe {
             let clock = FindWindowW(layer::CLASS, w!("Neon Tokyo Rust · Часы"));
             if !clock.is_null() {
-                if PostMessageW(clock, ui::SWITCH_PANEL, usize::from(custom), 0) == 0 {
+                if PostMessageW(clock, events::SWITCH_PANEL, usize::from(custom), 0) == 0 {
                     std::process::exit(1)
                 }
                 return;
             }
         }
-        let mut cfg = config::Settings::load_desktop(layer::area());
+        let mut cfg = config::Settings::load(layer::area(), crate::layer::work_for);
         cfg.panel_mode = if custom {
             config::PanelMode::Custom
         } else {
@@ -163,7 +161,7 @@ fn main() {
             message("Neon Tokyo уже запущена. Закройте её через значок в трее перед запуском другой версии.");
             return;
         }
-        if !ui::run(arg == "--smoke") {
+        if !app::run(arg == "--smoke") {
             message("Не удалось загрузить шрифты Segoe UI или создать окна Neon.");
         }
         CloseHandle(lock);

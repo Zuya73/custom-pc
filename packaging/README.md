@@ -7,13 +7,11 @@
 На машине сборки нужны Windows PowerShell 5.1, Rust с активным целевым набором `x86_64-pc-windows-gnu`, совместимый линкер и Inno Setup 6.7.3 с русским переводом. Запускайте команды в корне проекта. Если `ISCC.exe` есть в PATH, параметр `-Iscc` можно опустить.
 
 ```powershell
-cargo fmt --check
-cargo clippy --locked --release --all-targets -- -D warnings
-cargo test --locked --release --all-targets -- --test-threads=1
+powershell.exe -NoProfile -File .\tests\check.ps1
 powershell.exe -NoProfile -File .\packaging\build.ps1 -Iscc "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" -Test
 ```
 
-Сценарий читает версию из Cargo.toml, собирает приложение из зафиксированных зависимостей, проверяет уведомления и генерирует ресурсы в `target/art`. После обновления зависимостей выполните `cargo build --release --bin neon-tokyo --locked` и `.\packaging\notices.ps1`. Проверьте изменения списка лицензий перед публикацией.
+Сценарий сборки проверяет [архитектурные ограничения](../docs/ARCHITECTURE.md), читает версию из Cargo.toml, собирает приложение из зафиксированных зависимостей, проверяет уведомления и генерирует ресурсы в `target/art`. После обновления зависимостей выполните `cargo build --release --bin neon-tokyo --locked` и `.\packaging\notices.ps1`. Проверьте изменения списка лицензий перед публикацией.
 
 В `dist` появятся три файла.
 

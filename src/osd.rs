@@ -363,7 +363,7 @@ impl Osd {
             if let Some(view) = &self.view {
                 if matches!(event, Event::Volume(_)) && matches!(view.event, Event::Volume(_)) {
                     shown = view.shown;
-                    from = view.position(crate::ui::animations_enabled());
+                    from = view.position(crate::motion::animations_enabled());
                 }
             }
             self.view = Some(Overlay {
@@ -387,7 +387,7 @@ impl Osd {
             self.view = None;
             return false;
         }
-        let animated = crate::ui::animations_enabled();
+        let animated = crate::motion::animations_enabled();
         let progress = if animated {
             (view.shown.elapsed().as_secs_f32().min(duration - elapsed) / 0.18).clamp(0., 1.)
         } else {

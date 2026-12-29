@@ -157,7 +157,7 @@ impl Workspace {
             return;
         }
         if cfg.focus_border {
-            let start = if crate::ui::animations_enabled() {
+            let start = if crate::motion::animations_enabled() {
                 blend(0x30231c, edge, 0.28)
             } else {
                 edge

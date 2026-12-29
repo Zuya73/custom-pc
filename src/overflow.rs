@@ -433,7 +433,7 @@ impl Popup {
             if first {
                 self.layer.hide();
             }
-            let alpha = if first && crate::ui::animations_enabled() {
+            let alpha = if first && crate::motion::animations_enabled() {
                 25
             } else {
                 255
