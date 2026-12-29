@@ -47,7 +47,6 @@ enum Event {
     Launcher,
     Center,
     Clean,
-    Outputs,
     Down(HWND, POINT),
     RightDown(HWND, POINT),
     Up,
@@ -246,7 +245,6 @@ fn popup(
     cfg: &Settings,
     panel: Option<usize>,
     weather: &Weather,
-    track: &crate::music::Track,
     audio: audio::State,
     stats: crate::metrics::Snapshot,
 ) -> usize {
@@ -308,12 +306,7 @@ fn popup(
             item(
                 menu,
                 0,
-                [
-                    "Часы",
-                    "Нагрузка",
-                    "Ульяновск · Яндекс Погода",
-                    "Яндекс Музыка",
-                ][i],
+                ["Часы", "Нагрузка", "Ульяновск · Яндекс Погода"][i],
                 false,
             );
             divider(menu);
@@ -341,20 +334,6 @@ fn popup(
                         false,
                     );
                 }
-                divider(menu);
-            }
-            if i == 3 && !track.title.is_empty() {
-                item(menu, 34, "Изменить текст трека…", false);
-                item(
-                    menu,
-                    35,
-                    if track.lines.is_some() {
-                        "Вернуть обложку трека"
-                    } else {
-                        "Показать текст трека"
-                    },
-                    false,
-                );
                 divider(menu);
             }
             if i == 2 {
@@ -395,9 +374,6 @@ fn popup(
             }
             if i == 0 {
                 item(menu, 31, "Редактировать события…", false);
-            }
-            if i == 3 {
-                item(menu, 8, "Открыть Яндекс Музыку", false);
             }
             item(menu, 1, "Закрепить на месте", cfg.locked[i]);
         } else {
@@ -595,9 +571,6 @@ pub(crate) fn animations_enabled() -> bool {
     SYSTEM_MOTION.set(Some(enabled != 0));
     enabled != 0
 }
-pub(crate) fn audio_outputs() {
-    EVENTS.with(|q| q.borrow_mut().push(Event::Outputs));
-}
 fn recovery_settings(area: Rect) -> Settings {
     let mut s = Settings::new(area);
     s.panel_mode = PanelMode::Stock;
@@ -615,22 +588,17 @@ fn recovery_settings(area: Rect) -> Settings {
     s
 }
 struct App {
-    island: crate::island::Island,
     profiles: crate::bindings::Profiles,
     clean: bool,
     safe: bool,
-    player_time: Option<Instant>,
-    player_auto: bool,
     usb: crate::indicators::Usb,
     schedule: crate::efficiency::Schedule,
-    player: crate::player::Expanded,
     edge_tick: Instant,
     workspace: crate::workspace::Workspace,
     files: crate::file_bar::FileBar,
     normal_session: bool,
     refresh_rate: u32,
     customize: Option<mpsc::Receiver<Result<String, String>>>,
-    hover: draw::PlayerHover,
     system_cursor: Option<crate::palette::CursorSession>,
     updater: crate::updates::Updater,
     center: crate::settings_ui::Center,
@@ -644,17 +612,16 @@ struct App {
     wall: Option<[u8; 3]>,
     poll_wall: Instant,
     wall_pending: Option<mpsc::Receiver<Option<[u8; 3]>>>,
-    images: [Option<tiny_skia::Pixmap>; 4],
-    fades: [Option<Fade>; 4],
+    images: [Option<tiny_skia::Pixmap>; 3],
+    fades: [Option<Fade>; 3],
     usage: [f32; 3],
     tray: Tray,
-    widgets: [Layer; 4],
+    widgets: [Layer; 3],
     extras: crate::extras::Extras,
     cfg: Settings,
     metrics: crate::metrics::Feed,
     fonts: draw::Fonts,
     weather: Weather,
-    music: crate::music::Music,
     shell: Shell,
     others: crate::dock::Others,
     osd: crate::osd::Osd,
@@ -676,7 +643,7 @@ impl App {
     fn new() -> Option<Self> {
         // Load both fonts concurrently with Explorer discovery, hardware counters and WASAPI.
         let fonts = thread::spawn(draw::Fonts::load);
-        let widgets = ["Часы", "Нагрузка", "Погода", "Яндекс Музыка"]
+        let widgets = ["Часы", "Нагрузка", "Погода"]
             .map(|s| Layer::new(&format!("Neon Tokyo Rust · {s}"), true));
         BROADCAST_OWNER.set(widgets[0].hwnd);
         let tray = Tray::new(widgets[0].hwnd);
@@ -692,7 +659,7 @@ impl App {
         };
         ANIMATIONS.set(cfg.animations);
         crate::motion::configure(&cfg);
-        crate::palette::select(&cfg, None, None);
+        crate::palette::select(&cfg, None);
         let mut dock = crate::dock::Dock::new();
         if cfg.panel_mode == PanelMode::Custom {
             crate::dock_apps::notifications_enabled(cfg.notifications && cfg.dock_badges);
@@ -702,22 +669,17 @@ impl App {
         let stats = Default::default();
         let audio = audio::start(cfg.audio, cfg.media_only);
         let mut app = Self {
-            island: Default::default(),
             profiles: Default::default(),
             clean: false,
             safe,
-            player_time: None,
-            player_auto: false,
             usb: Default::default(),
             schedule: Default::default(),
-            player: Default::default(),
             edge_tick: Instant::now(),
             workspace: Default::default(),
             files: Default::default(),
             normal_session: false,
             refresh_rate: crate::pacing::desktop_hz(),
             customize: None,
-            hover: Default::default(),
             system_cursor: Default::default(),
             center: crate::settings_ui::Center::new(),
             extras: crate::extras::Extras::new(),
@@ -740,7 +702,6 @@ impl App {
             fonts: fonts.join().ok()??,
             metrics,
             weather: Weather::new(),
-            music: crate::music::Music::new(),
             shell: Shell::new(),
             others: Default::default(),
             osd: crate::osd::Osd::new(),
@@ -767,14 +728,8 @@ impl App {
         Some(app)
     }
     fn render(&mut self, i: usize) {
-        self.draw_card(i, true);
-    }
-    fn draw_card(&mut self, i: usize, transition: bool) {
         if self.clean || self.extras.hidden(&self.cfg, i) {
             self.widgets[i].hide();
-            if i == 3 {
-                self.hover = Default::default();
-            }
             self.fades[i] = None;
             self.images[i] = None;
             return;
@@ -785,17 +740,13 @@ impl App {
         }
         let r = self.cfg.panels[i];
         let image = self.extras.style(&self.cfg, i, &self.fonts, |fonts| {
-            if i == 3 {
-                fonts.player(r, &self.music.track)
-            } else {
-                fonts.card_base(
-                    i,
-                    r,
-                    self.stats,
-                    self.weather.value.as_ref(),
-                    self.weather.offline,
-                )
-            }
+            fonts.card_base(
+                i,
+                r,
+                self.stats,
+                self.weather.value.as_ref(),
+                self.weather.offline,
+            )
         });
         let target = self.stats.usage.map(|v| v.unwrap_or_default() as f32);
         if let Some(old) = self.images[i].replace(image) {
@@ -807,7 +758,7 @@ impl App {
                     }
                     return;
                 }
-                if transition && animations_enabled() {
+                if animations_enabled() {
                     self.fades[i] = Some(Fade {
                         start: Instant::now(),
                         old,
@@ -825,16 +776,6 @@ impl App {
             let mut frame = image.clone();
             draw::meters(&mut frame, target, &self.cfg, self.stats.vram);
             self.widgets[i].upload(r, &frame, draw::alpha(&self.cfg, i));
-        } else if i == 3 {
-            crate::palette::with_card(&self.cfg, 3, false, || {
-                self.hover.upload(
-                    image,
-                    &mut self.widgets[3],
-                    r,
-                    self.music.track.mask,
-                    draw::alpha(&self.cfg, 3),
-                )
-            });
         } else {
             self.widgets[i].upload(r, image, draw::alpha(&self.cfg, i));
         }
@@ -842,40 +783,7 @@ impl App {
     fn animate_cards(&mut self) -> bool {
         let now = Instant::now();
         let mut active = false;
-        if !self.clean && !self.extras.hidden(&self.cfg, 3) && !self.schedule.covered[3] {
-            let r = self.cfg.panels[3];
-            let mask = self.music.track.mask;
-            let p = cursor();
-            let target = if self.drag.is_none()
-                && p.x >= r.x
-                && p.x < r.right()
-                && p.y >= r.y
-                && p.y < r.bottom()
-                && unsafe { WindowFromPoint(p) } == self.widgets[3].hwnd
-            {
-                let (x, y) = self.cfg.card_point(3, r, (p.x, p.y));
-                draw::PlayerHover::hit(x * 412 / r.w, y * 154 / r.h, mask)
-            } else {
-                None
-            };
-            self.hover
-                .liked(self.music.track.liked, &self.music.track.key, now);
-            if self.hover.update(now, target) && self.fades[3].is_none() {
-                if let Some(base) = &self.images[3] {
-                    crate::palette::with_card(&self.cfg, 3, false, || {
-                        self.hover.upload(
-                            base,
-                            &mut self.widgets[3],
-                            r,
-                            mask,
-                            draw::alpha(&self.cfg, 3),
-                        )
-                    });
-                }
-            }
-            active = self.hover.moving();
-        }
-        for i in 0..4 {
+        for i in 0..self.widgets.len() {
             if self.schedule.covered[i] {
                 // The uploaded surface can still contain a partial blend.
                 if self.fades[i].take().is_some() {
@@ -890,11 +798,10 @@ impl App {
             let elapsed = now.duration_since(f.start).as_secs_f32();
             let length = match i {
                 1 => 0.32,
-                3 => 0.26,
                 _ => 0.18,
             };
             let image = self.images[i].as_ref().unwrap();
-            let mix = (ease(elapsed / if i == 3 { length } else { 0.18 }) * 256.).round() as u16;
+            let mix = (ease(elapsed / 0.18) * 256.).round() as u16;
             if mix == 256 {
                 f.frame.data_mut().copy_from_slice(image.data());
             } else {
@@ -916,11 +823,6 @@ impl App {
                 }
                 draw::meters(&mut f.frame, self.usage, &self.cfg, self.stats.vram);
             }
-            if i == 3 {
-                crate::palette::with_card(&self.cfg, 3, false, || {
-                    self.hover.paint(&mut f.frame, self.music.track.mask, false)
-                });
-            }
             self.widgets[i].upload(self.cfg.panels[i], &f.frame, draw::alpha(&self.cfg, i));
             if ease(elapsed / length) >= 1. {
                 self.fades[i] = None
@@ -933,7 +835,7 @@ impl App {
     fn repaint(&mut self) {
         self.extras.sync(&mut self.cfg, self.area);
         self.extras.repaint();
-        for i in 0..4 {
+        for i in 0..self.widgets.len() {
             self.render(i)
         }
     }
@@ -954,7 +856,6 @@ impl App {
             &self.cfg,
             i,
             &self.weather,
-            &self.music.track,
             audio_state,
             self.stats,
         );
@@ -973,28 +874,16 @@ impl App {
                 self.files.toggle();
                 return;
             }
-            34 | 35 => {
-                if self.music.text_file(cmd == 34).is_err() {
-                    self.notify("Добавьте текст трека через Блокнот");
-                }
-                self.render(3);
-                return;
-            }
             2 => self.show(),
             3 => {
                 self.weather.manual = self.weather.pending.is_some();
                 self.weather.deadline = Instant::now();
             }
-            4 | 8 => unsafe {
+            4 => unsafe {
                 ShellExecuteW(
                     null_mut(),
                     w!("open"),
-                    wide(if cmd == 8 {
-                        "https://music.yandex.ru/"
-                    } else {
-                        URL
-                    })
-                    .as_ptr(),
+                    wide(URL).as_ptr(),
                     null(),
                     null(),
                     SW_SHOWNORMAL,
@@ -1145,14 +1034,13 @@ impl App {
     }
     fn apply_settings(&mut self) {
         self.schedule.invalidate();
-        self.player.invalidate();
         if !self.cfg.notifications {
             self.toast.hide()
         }
         crate::feedback::configure(&self.cfg);
         ANIMATIONS.set(self.cfg.animations);
         crate::motion::configure(&self.cfg);
-        crate::palette::select(&self.cfg, self.music.track.accent, self.wall);
+        crate::palette::select(&self.cfg, self.wall);
         self.sync_cursor();
         self.panel_keys();
         self.shell.clean(None);
@@ -1255,13 +1143,6 @@ impl App {
                     self.switcher.input(cmd, &self.fonts)
                 }
             }
-            Event::Click(h, p) if self.indicators.owns(h) => {
-                if let Some(x) = self.indicators.press(p) {
-                    self.music.press(x, 118);
-                    self.render(3);
-                }
-            }
-            Event::Down(h, _) | Event::Menu(h) if self.indicators.owns(h) => {}
             Event::Shelf(clip) => {
                 if !self.paused
                     && (if clip {
@@ -1290,9 +1171,6 @@ impl App {
                 self.others.each(|d| d.invalidate());
                 self.save();
             }
-            Event::Outputs => self.dock.outputs(),
-            Event::Down(h, _) | Event::Menu(h) if self.island.owns(h) => {}
-            Event::Click(h, p) if self.island.owns(h) => self.island.click(p, &mut self.music),
             Event::Clean => self.desktop.toggle_clean(),
             Event::Center => self.center.show(&self.cfg, &self.fonts),
             Event::Char(h, c) if self.center.owns(h) => self.center.character(c as u32),
@@ -1308,30 +1186,12 @@ impl App {
                 }
             }
             Event::Menu(h) if self.center.owns(h) => {}
-            Event::Down(h, _) if self.player.owns(h) => {}
-            Event::Click(h, p) if self.player.owns(h) => {
-                if self.player.click(p, &mut self.music, &mut self.cfg) {
-                    self.apply_settings();
-                }
-            }
-            Event::Menu(h) if self.player.owns(h) => self.player.hide(),
             Event::Click(h, p) if self.pressed.is_some() => {
                 if let Some((i, start)) = self.pressed.take() {
                     if self.widgets[i].hwnd == h
                         && (p.x - start.x).abs() <= 3
                         && (p.y - start.y).abs() <= 3
                     {
-                        if i == 3 {
-                            self.player_auto = false;
-                            self.player_time = None;
-                            self.player.toggle(
-                                self.cfg.panels[3],
-                                &self.fonts,
-                                &self.music.track,
-                                &self.cfg,
-                            );
-                            return;
-                        }
                         if i == 2 {
                             let r = self.cfg.panels[i];
                             draw::weather_click(
@@ -1358,14 +1218,6 @@ impl App {
                 .others
                 .route(h, &mut self.dock)
                 .click(h, p, &self.fonts),
-            Event::Key(h, k)
-                if h == self.widgets[3].hwnd
-                    && self.music.track.lines.is_some()
-                    && matches!(k, 0x21 | 0x22) =>
-            {
-                self.music.scroll_text(k == 0x22);
-                self.render(3);
-            }
             Event::Key(h, k) => self.others.route(h, &mut self.dock).key(h, k),
             Event::Char(h, c) => self.others.route(h, &mut self.dock).character(h, c),
             Event::Mode(m) => self.mode(m),
@@ -1388,10 +1240,8 @@ impl App {
             }
             Event::Display => {
                 self.switcher.cancel();
-                self.player.hide();
-                self.player_time = None;
                 self.schedule.invalidate();
-                for i in 0..4 {
+                for i in 0..self.widgets.len() {
                     self.schedule.mark(i);
                 }
                 self.extras.repaint();
@@ -1441,24 +1291,7 @@ impl App {
                     return;
                 }
                 if let Some(i) = self.widgets.iter().position(|w| w.hwnd == h) {
-                    if i < 3 {
-                        self.pressed = Some((i, p));
-                    }
-                    if i == 3 {
-                        let r = self.cfg.panels[i];
-                        if self.music.press(
-                            self.cfg.card_point(i, r, (p.x, p.y)).0 * 412 / r.w,
-                            self.cfg.card_point(i, r, (p.x, p.y)).1 * 154 / r.h,
-                        ) {
-                            return;
-                        }
-                    }
-                    if i == 3
-                        && self.cfg.expand_player
-                        && (p.y - self.cfg.panels[i].y) * 154 < self.cfg.panels[i].h * 75
-                    {
-                        self.pressed = Some((3, p));
-                    }
+                    self.pressed = Some((i, p));
                     if !self.cfg.locked[i] {
                         let r = self.cfg.panels[i];
                         self.drag = Some((i, p.x - r.x, p.y - r.y));
@@ -1557,9 +1390,8 @@ impl App {
                 self.desktop.toggle_clean();
                 return;
             }
-            BindArtist | BindGame | BindWallpaper | Unbind => {
-                self.profiles
-                    .command(cmd, &self.cfg, self.area, &self.music.track);
+            BindGame | BindWallpaper | Unbind => {
+                self.profiles.command(cmd, &self.cfg, self.area);
                 return;
             }
             Bench => {
@@ -1615,11 +1447,7 @@ impl App {
                 self.toast.show(&self.fonts, &msg)
             }
         }
-        if self.normal_session
-            && self
-                .profiles
-                .update(&mut self.cfg, self.area, &self.music.track)
-        {
+        if self.normal_session && self.profiles.update(&mut self.cfg, self.area) {
             self.apply_settings();
             return;
         }
@@ -1655,7 +1483,6 @@ impl App {
             [self.stats.cpu_c, self.stats.gpu_c, self.stats.ram_c],
             self.audio.lock().unwrap().ready,
             self.weather.value.is_some() && !self.weather.offline,
-            !self.music.track.title.is_empty(),
         );
         self.dock.acrylic = self.cfg.acrylic;
         self.others.configure(&self.cfg);
@@ -1682,17 +1509,10 @@ impl App {
                 .game(&self.cfg, &self.fonts, &self.stats, paused);
         }
         self.desktop.tick(&self.cfg, paused, &self.fonts);
-        self.island.tick(
-            &self.cfg,
-            &self.fonts,
-            &self.music.track,
-            paused || self.desktop.clean(),
-        );
         if self.clean != self.desktop.clean() {
             self.clean = self.desktop.clean();
             self.panel_keys();
             if self.clean {
-                self.player.hide();
                 self.extras.conceal();
                 for w in &mut self.widgets {
                     w.hide()
@@ -1704,13 +1524,7 @@ impl App {
                 self.repaint();
             }
         }
-        self.indicators.tick(
-            &self.cfg,
-            &self.fonts,
-            &self.shell,
-            &self.music.track,
-            paused,
-        );
+        self.indicators.tick(&self.cfg, &self.fonts, paused);
         let suspend = paused && self.extras.game_mode(&self.cfg);
         {
             let mut sound = self.audio.lock().unwrap();
@@ -1719,11 +1533,7 @@ impl App {
         }
         if paused {
             self.extras.hide_details();
-            self.player.hide();
             if !suspend || self.extras.game_hud(&self.cfg) {
-                if !suspend {
-                    let _ = self.music.tick();
-                }
                 if let Some(stats) = self.metrics.poll() {
                     self.stats = stats;
                     self.extras.metrics();
@@ -1789,26 +1599,6 @@ impl App {
             self.stats = stats;
             self.schedule.mark(1);
         }
-        let track = self.music.track.key.clone();
-        let changed = self.music.tick();
-        if changed {
-            crate::health::record(crate::health::Event::Player(self.music.track.mask != 0));
-        }
-        if changed {
-            if self.music.track.key != track && !self.music.track.title.is_empty() {
-                crate::visualizer::next_track(&self.cfg);
-                self.dock
-                    .notify(&format!("Музыка · {}", self.music.track.title));
-                if self.cfg.notifications && self.cfg.music_pulse && self.music.track.playing {
-                    self.toast.track(&self.fonts, &self.music.track);
-                }
-            }
-            if self.music.track.key != track && !self.schedule.covered[3] {
-                self.render(3);
-            } else {
-                self.schedule.mark(3);
-            }
-        }
         if let Some(rx) = &self.wall_pending {
             match rx.try_recv() {
                 Ok(color) => {
@@ -1836,7 +1626,7 @@ impl App {
                 self.wall_pending = Some(rx);
             }
         }
-        if crate::palette::select(&self.cfg, self.music.track.accent, self.wall) {
+        if crate::palette::select(&self.cfg, self.wall) {
             self.center.invalidate();
             self.sync_cursor();
             self.repaint();
@@ -1855,46 +1645,10 @@ impl App {
         {
             self.schedule.mark(2);
         }
-        for i in 0..4 {
+        for i in 0..self.widgets.len() {
             if self.schedule.ready(&self.cfg, i) {
                 self.render(i);
             }
-        }
-        if self.extras.hidden(&self.cfg, 3)
-            || (self.drag.is_some() && self.pressed.is_none())
-            || !self.cfg.expand_player
-        {
-            self.player.hide();
-        } else {
-            if self.cfg.player_hover {
-                let h = unsafe { WindowFromPoint(cursor()) };
-                let inside = h == self.widgets[3].hwnd || self.player.owns(h);
-                let open = self.player.open();
-                if (inside && !open) || (!inside && open && self.player_auto) {
-                    let start = self.player_time.get_or_insert_with(Instant::now);
-                    if start.elapsed() >= Duration::from_millis(if open { 360 } else { 520 }) {
-                        self.player_auto = !open;
-                        self.player_time = None;
-                        self.player.toggle(
-                            self.cfg.panels[3],
-                            &self.fonts,
-                            &self.music.track,
-                            &self.cfg,
-                        );
-                    }
-                } else {
-                    self.player_time = None
-                }
-            } else if self.player_auto {
-                self.player_auto = false;
-                self.player.hide()
-            }
-            self.player.update(
-                self.cfg.panels[3],
-                &self.fonts,
-                &self.music.track,
-                &self.cfg,
-            );
         }
         let front = desktop(unsafe { GetForegroundWindow() }) || self.front > Instant::now();
         self.extras.details(
@@ -1950,6 +1704,7 @@ pub fn run(smoke: bool) -> bool {
         let started = Instant::now();
         let mut pending_move = None;
         let mut clock = crate::pacing::Clock::new();
+        let mut rotation = crate::visualizer::Rotation::default();
         let mut ambient = crate::ambient::Glow::default();
         let mut last_animation: Option<Instant> = None;
         let owner = app.widgets[0].hwnd;
@@ -2026,20 +1781,6 @@ pub fn run(smoke: bool) -> bool {
                 }
                 if !app.paused
                     && app.cfg.animations
-                    && app.cfg.audio
-                    && app.cfg.player_bars
-                    && !app.schedule.covered[3]
-                    && !app.extras.hidden(&app.cfg, 3)
-                    && app.music.track.playing
-                    && app.music.track.lines.is_none()
-                    && visible(app.widgets[3].hwnd)
-                    && app.fades[3].is_none()
-                    && draw::player_levels(&levels)
-                {
-                    app.draw_card(3, false);
-                }
-                if !app.paused
-                    && app.cfg.animations
                     && !app.clean
                     && app.cfg.theme_flow
                     && app.cfg.theme_edge
@@ -2060,7 +1801,8 @@ pub fn run(smoke: bool) -> bool {
                     }
                     app.extras.flow(&app.cfg, t);
                 }
-                ambient.update(&app.cfg, &levels, app.paused || !app.music.track.playing);
+                rotation.update(&app.cfg, &levels, Instant::now());
+                ambient.update(&app.cfg, &levels, app.paused);
                 let switching = app.switcher.tick(&app.fonts);
                 let active = app
                     .shell
@@ -2076,9 +1818,7 @@ pub fn run(smoke: bool) -> bool {
                         && (app.toast.tick()
                             | app.indicators.animate()
                             | app.desktop.animate()
-                            | app.island.animate(&app.fonts, &app.music.track)
                             | app.workspace.animate()
-                            | app.player.animate(&levels)
                             | app.animate_cards()
                             | app.dock.animate(&app.fonts)
                             | app.osd.tick(

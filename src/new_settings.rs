@@ -16,10 +16,7 @@ pub(super) const TABS: &[(&str, &str)] = &[
         "Карточки",
         "В колонке и стопке у всех карточек один масштаб.",
     ),
-    (
-        "Плеер",
-        "Нажмите на обложку или заголовок, чтобы раскрыть плеер.",
-    ),
+    ("", ""), // reserved tab 23
     (
         "Полосы и цвет",
         "Число полос ограничено шириной экрана. Ноль означает авто.",
@@ -41,8 +38,8 @@ pub(super) const TABS: &[(&str, &str)] = &[
         "Зоны работают при перемещении окна с зажатым Shift.",
     ),
     (
-        "Сцена и частоты",
-        "Оформление плеера и баланс частот визуализации.",
+        "Баланс частот",
+        "Настройте отклик спектра на низкие, средние и высокие частоты.",
     ),
     (
         "Обмен стилями",
@@ -153,22 +150,7 @@ pub(super) fn rows(id: usize, s: &Settings, card: usize) -> Vec<Row> {
             ),
             ("Пауза под другими окнами", New(24), Toggle(s.pause_covered)),
         ],
-        3 => vec![
-            ("Раскрывать плеер", New(30), Toggle(s.expand_player)),
-            ("Обложка на размытом фоне", New(31), Toggle(s.cover_blur)),
-            ("Спектр в плеере", New(32), Toggle(s.player_bars)),
-            (
-                "Цвета обложки",
-                New(33),
-                Toggle(s.accent == 3 && !s.theme_override),
-            ),
-            (
-                "Сохранить текущие акценты",
-                New(34),
-                Button("Закрепить цвета"),
-            ),
-            ("Обложка трека", Action::Cover, Toggle(!s.hide_cover)),
-        ],
+        3 => Vec::new(),
         5 => vec![
             (
                 "Стиль значков",
@@ -252,12 +234,6 @@ pub(super) fn rows(id: usize, s: &Settings, card: usize) -> Vec<Row> {
             ),
         ],
         9 => vec![
-            (
-                "Визуализация обложки",
-                New(100),
-                Step(["Обложка", "Винил", "Кольцо", "Волна"][s.music_art as usize].into()),
-            ),
-            ("Плеер на весь экран", New(101), Toggle(s.music_stage)),
             ("Автонастройка спектра", New(102), Toggle(s.spectrum_auto)),
             (
                 "Низкие частоты",
@@ -283,6 +259,11 @@ pub(super) fn rows(id: usize, s: &Settings, card: usize) -> Vec<Row> {
             ("Очистить журнал", New(123), Button("Очистить")),
         ],
         10 => vec![
+            (
+                "Сохранить текущие акценты",
+                New(34),
+                Button("Закрепить цвета"),
+            ),
             ("Сохранить композицию", New(110), Button("Экспорт")),
             ("Загрузить композицию", New(111), Button("Импорт")),
             ("Сохранить только тему", Action::Export, Button("Экспорт")),
@@ -336,7 +317,7 @@ pub(super) fn sample(id: usize, card: usize) -> usize {
         14 | 15 => 101,
         21 | 22 => 201,
         20 | 23 | 24 | 70..=72 => 200 + card,
-        30..=34 => 203,
+        34 => 2,
         40..=45 => 0,
         50..=54 => 100,
         55 => 101,
@@ -345,7 +326,6 @@ pub(super) fn sample(id: usize, card: usize) -> usize {
         81..=84 => 11,
         90..=92 => 12,
         93 => 9,
-        100..=101 => 13,
         102..=106 => 14,
         110 | 111 => 15,
         130..=135 => 2,
@@ -353,9 +333,8 @@ pub(super) fn sample(id: usize, card: usize) -> usize {
         150 | 151 => 200,
         160..=162 | 164 => 100,
         163 => 101,
-        170..=172 => 16,
         180..=183 => 17,
-        190..=192 => 18,
+        190 | 192 => 18,
         200..=202 => 19,
         210..=212 => 20,
         _ => 2,
@@ -485,18 +464,6 @@ pub(super) fn change(session: &mut Session, s: &mut Settings, id: usize, dir: i3
         22 => s.metric_order = inc(s.metric_order, 4),
         23 => s.adaptive_contrast = !s.adaptive_contrast,
         24 => s.pause_covered = !s.pause_covered,
-        30 => s.expand_player = !s.expand_player,
-        31 => s.cover_blur = !s.cover_blur,
-        32 => s.player_bars = !s.player_bars,
-        33 => {
-            s.accent = if s.accent == 3 && !s.theme_override {
-                0
-            } else {
-                3
-            };
-            s.gradient.clear();
-            s.theme_override = false
-        }
         34 => {
             s.theme_colors = [ICE, LILAC, PINK].map(|c| {
                 let [r, g, b, _] = crate::palette::map(c);
@@ -569,8 +536,6 @@ pub(super) fn change(session: &mut Session, s: &mut Settings, id: usize, dir: i3
         91 => s.usb_osd = !s.usb_osd,
         92 => s.caret_osd = !s.caret_osd,
         93 => s.sound_style = inc(s.sound_style, 3),
-        100 => s.music_art = inc(s.music_art, 4),
-        101 => s.music_stage = !s.music_stage,
         102 => s.spectrum_auto = !s.spectrum_auto,
         103..=105 => s.eq_gain[id - 103] = val as u8,
         106 => s.eq_gain = [100; 3],

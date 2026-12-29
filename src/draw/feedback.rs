@@ -12,7 +12,7 @@ pub(crate) fn alpha(cfg: &Settings, i: usize) -> u8 {
     let attenuation = BASS.get().1;
     ((base * (255 - u16::from(attenuation)) + 127) / 255) as u8
 }
-// Modulate the already-uploaded premultiplied surface, not the glyphs or cover.
+// Modulate the already-uploaded premultiplied surface.
 pub(crate) fn bass(levels: &crate::audio::Levels, cfg: &Settings) -> bool {
     let (due, last) = BASS.get();
     if !cfg.bass_cards || !crate::ui::animations_enabled() {
@@ -62,9 +62,6 @@ impl Fonts {
                 clock_style: cfg.clock_style,
                 short_date: cfg.short_date,
                 relative_days: cfg.relative_days,
-                hide_cover: cfg.hide_cover,
-                cover_blur: cfg.cover_blur,
-                player_bars: cfg.player_bars,
                 gauge: cfg.gauge,
                 metric_order: cfg.metric_order,
             },

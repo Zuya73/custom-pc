@@ -8,7 +8,7 @@ pub(super) const LABELS: [&str; 19] = [
     "Часы",
     "Система",
     "Погода",
-    "Музыка",
+    "",
     "Сеть",
     "Диски",
     "Заряд",
@@ -30,7 +30,7 @@ pub(super) fn visible_count(s: &Settings) -> usize {
 }
 fn visible(s: &Settings, i: usize) -> bool {
     if i < 4 {
-        !s.hidden[i]
+        i != 3 && !s.hidden[i]
     } else {
         CARD_IDS.contains(&i) && s.extra[i - 4]
     }
@@ -248,10 +248,10 @@ impl Editor {
             return false;
         }
         let group = s.stacks[self.current];
-        if group != 0 && (0..4).any(|i| s.stacks[i] == group && s.locked[i]) {
+        if group != 0 && (0..3).any(|i| s.stacks[i] == group && s.locked[i]) {
             return false;
         }
-        if s.column[self.current] && (0..4).any(|i| s.column[i] && s.locked[i]) {
+        if s.column[self.current] && (0..3).any(|i| s.column[i] && s.locked[i]) {
             return false;
         }
         if self.resizing.is_some() || s.column[self.current] {
@@ -579,7 +579,7 @@ pub(super) fn scenario(b: &mut Pixmap, f: &Fonts, s: &Settings) {
         .unwrap_or("Нет привязки");
     let desc = [
         "Cyber Samurai · мониторинг и часы, без спектра",
-        "Палитра обложки · плеер и волна под музыку",
+        "Эффекты подсветки и визуализация системного звука",
         "Лёд · часы, нагрузка и прогноз без спектра",
         "Obsidian · скрывает карточки, отключает уведомления",
         "Медь · приглушённый спектр и 30 FPS",

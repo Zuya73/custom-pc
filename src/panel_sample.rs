@@ -323,7 +323,7 @@ impl Sample<'_> {
         for (i, name) in [
             "Папки",
             "Фото",
-            "Музыка",
+            "Веб",
             "Код",
             "Почта",
             "Чат",
@@ -518,7 +518,7 @@ impl Sample<'_> {
         self.label(94., 25., "Открытые окна", 15., WHITE);
         self.label(204., 25., "2 / 3", 12., LILAC);
         self.rect([18., 75., 198., 30.], 8., &[DIM]);
-        for (i, s) in ["Проекты", "Дизайн", "Музыка"].iter().enumerate() {
+        for (i, s) in ["Проекты", "Дизайн", "Видео"].iter().enumerate() {
             let y = 56. + i as f32 * 34.;
             self.icon(39., y, 22., i + 2);
             self.label(102., y, s, 13., WHITE)

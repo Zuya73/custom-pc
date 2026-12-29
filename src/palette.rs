@@ -4,7 +4,7 @@ pub const THEMES: [&str; 30] = [
     "Neon",
     "Лёд",
     "Закат",
-    "Обложка",
+    "Сирень",
     "Обои",
     "Свой",
     "Сакура",
@@ -145,12 +145,12 @@ fn daily_schedule() {
         [20, 20, 6, 6, 1, 1, 2, 2, 20, 20]
     );
 }
-pub fn select(cfg: &Settings, cover: Option<[u8; 3]>, wall: Option<[u8; 3]>) -> bool {
+pub fn select(cfg: &Settings, wall: Option<[u8; 3]>) -> bool {
     let index = current_accent(cfg.accent);
     let color = match index {
         1 => Some([71, 215, 255]),
         2 => Some([255, 126, 77]),
-        3 => cover,
+        3 => Some([199, 157, 255]),
         4 => wall,
         5 => Some(cfg.custom_color),
         _ => None,
@@ -215,7 +215,7 @@ pub(crate) fn preview<T>(cfg: &Settings, paint: impl FnOnce() -> T) -> T {
     let save = Restore(THEME.get(), CUSTOM_STOPS.with_borrow(Clone::clone));
     let mut snapshot = cfg.clone();
     snapshot.animations = false;
-    select(&snapshot, save.0.color, save.0.color);
+    select(&snapshot, save.0.color);
     paint()
 }
 pub fn radius(r: f32) -> f32 {
@@ -459,13 +459,13 @@ fn fade_has_bounded_cost_and_finishes() {
 fn preserve_contrast() {
     let mut cfg = Settings::new(crate::config::Rect::new(0, 0, 1920, 1080));
     cfg.accent = 2;
-    select(&cfg, None, None);
+    select(&cfg, None);
     assert_eq!(map([245, 245, 245, 180]), [245, 245, 245, 180]);
     let c = map(crate::draw::PINK);
     assert!(c[0] > c[2]);
     assert_eq!(c[3], 255);
     cfg.accent = 0;
-    select(&cfg, None, None);
+    select(&cfg, None);
 }
 
 #[test]
@@ -485,7 +485,7 @@ fn all_themes_keep_text_legible() {
     };
     for (i, title) in THEMES.iter().enumerate() {
         s.accent = i as u8;
-        select(&s, Some([42, 201, 156]), Some([97, 122, 230]));
+        select(&s, Some([97, 122, 230]));
         for c in [WHITE, PALE, ICE, LILAC, PINK] {
             let ink = map(c);
             let bg = map([40, 22, 57, 236]);
@@ -497,7 +497,7 @@ fn all_themes_keep_text_legible() {
         }
     }
     s.accent = 0;
-    select(&s, None, None);
+    select(&s, None);
 }
 
 #[path = "system_cursor.rs"]
@@ -600,7 +600,7 @@ struct PointerCache(Vec<Pointer>);
 impl PointerCache {
     fn fetch(&mut self, size: i32) -> Option<&Pointer> {
         let key = PointerKey::current(size);
-        // Keep the existing cursor while the cover or wallpaper is fading.
+        // Keep the existing cursor while the wallpaper is fading.
         // Creating 10 native cursor handles per fade would stall mouse input.
         if let Some(i) = self.0.iter().position(|p| {
             p.key == key || (key.step < STEPS && p.key.size == size && p.key.theme == key.theme)

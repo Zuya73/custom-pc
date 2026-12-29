@@ -9,7 +9,7 @@ try {
     $version = (Get-Content -LiteralPath 'Cargo.toml' | Select-String '^version = "(\d+\.\d+\.\d+)"$').Matches.Groups[1].Value
     if (!$version) { throw 'Expected a semantic version in Cargo.toml' }
     $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build"+[char]31+"--remap-path-prefix=$pwd=/neon"
-    cargo build --locked --release --bins
+    cargo build --locked --release --bin neon-tokyo
     if ($LASTEXITCODE) { throw 'Release build failed' }
     & "$PSScriptRoot\notices.ps1" -Check
     if (!( 'NeonArt' -as [type])) {

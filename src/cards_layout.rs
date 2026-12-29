@@ -107,7 +107,7 @@ impl Settings {
             return;
         }
         let before: [Option<Rect>; 19] = std::array::from_fn(|i| self.card_rect(i));
-        let mut anchor = (0..4).find(|&i| self.column[i] && self.locked[i] && self.present_card(i));
+        let mut anchor = (0..3).find(|&i| self.column[i] && self.locked[i] && self.present_card(i));
         for i in CARD_IDS {
             let (w, h) = self.card_size(i);
             let existing = self.card_rect(i);
@@ -171,7 +171,7 @@ impl Settings {
     }
     pub fn can_drag(&self, i: usize, separate: bool) -> bool {
         CARD_IDS.contains(&i)
-            && !(0..4).any(|j| {
+            && !(0..3).any(|j| {
                 self.locked[j]
                     && (j == i
                         || !separate && self.column[i] && self.column[j]
@@ -266,8 +266,8 @@ mod tests {
         assert_eq!(cfg.panels[1].w, 515);
         assert_eq!(cfg.column_edges(1), (true, true));
         assert_eq!(cfg.column_edges(2), (true, false));
-        assert!(cfg.panels[3].right() < cfg.panels[0].x);
         let fourth = cfg.extra_pos[0].unwrap();
+        assert!(fourth.right() < cfg.panels[0].x);
         cfg.move_card(4, Rect::new(-3000, 500, 0, 0), a);
         for p in cfg.panels {
             assert_eq!(p, p.fit(a));

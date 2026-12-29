@@ -296,7 +296,6 @@ pub struct Shell {
     overflow_since: Option<Instant>,
     drawn: Vec<Rect>,
     span: Option<Rect>,
-    pub music_zone: Option<Rect>,
     spectrum_coverage: crate::efficiency::Occlusion,
     levels: Levels,
     previous: Instant,
@@ -328,7 +327,6 @@ impl Shell {
             overflow_since: None,
             drawn: vec![],
             span: None,
-            music_zone: None,
             spectrum_coverage: Default::default(),
             levels: [0.; BANDS],
             previous: Instant::now(),
@@ -492,14 +490,10 @@ impl Shell {
             }
         }
     }
-    pub fn spectrum_at(&self, h: HWND) -> bool {
-        self.bars.hwnd == h || self.gpu.owns(h)
-    }
     pub fn animate(&mut self, target: &Levels, cfg: &Settings, phase: f32) -> bool {
         let fading = self.start.fade() | self.tray.fade() | self.logo.fade();
         let dt = self.previous.elapsed().as_secs_f32().min(0.085);
         self.previous = Instant::now();
-        self.music_zone = None;
         let Some(r) = self.span.filter(|r| cfg.audio && r.w > 320) else {
             self.gpu.hide();
             self.bars.hide();
@@ -528,7 +522,6 @@ impl Shell {
             self.bars.hide();
             return fading;
         }
-        self.music_zone = Some(r);
         let alpha = ((peak * 1600.).min(255.) * cfg.spectrum_opacity.min(100) as f32 / 100.) as u8;
         if self.gpu.render(r, &self.levels, cfg, phase, alpha) {
             self.bars.hide();

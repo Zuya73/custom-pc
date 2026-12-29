@@ -200,7 +200,7 @@ impl Desktop {
             self.shadows.clear();
             return;
         }
-        for i in 0..4 {
+        for i in 0..3 {
             if self.shadows.len() <= i {
                 self.shadows.push(Layer::new("Neon · Тень", false));
             }

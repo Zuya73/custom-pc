@@ -316,11 +316,6 @@ pub struct Spectrum {
     hidden: Option<Instant>,
 }
 impl Spectrum {
-    pub fn owns(&self, h: windows_sys::Win32::Foundation::HWND) -> bool {
-        self.host
-            .as_ref()
-            .is_some_and(|host| host.pos.is_some() && host.hwnd == h)
-    }
     pub fn hide(&mut self) {
         if let Some(host) = &mut self.host {
             if host.pos.take().is_some() {

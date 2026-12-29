@@ -23,17 +23,14 @@ pub(super) const TABS: &[(&str, &str)] = &[
         "Поведение панели",
         "Режим Neon. Настройки панели и меню «Пуск».",
     ),
-    (
-        "Музыка",
-        "Компактная капсула и оформление при смене композиции.",
-    ),
+    ("", ""), // reserved tab 37
     (
         "Позиция спектра",
         "Высота задаётся от верхнего края. Ширина — в процентах.",
     ),
     (
         "Автокомпозиции",
-        "Сохраните текущее оформление для обоев, исполнителя или игры.",
+        "Сохраните текущее оформление для обоев или игры.",
     ),
     (
         "Ярлыки и папки",
@@ -123,11 +120,7 @@ pub(super) fn rows(id: usize, s: &Settings, i: usize) -> Vec<Row> {
             ("Недавние приложения", New(163), Toggle(s.start_history)),
             ("Плавающее избранное", New(164), Toggle(s.dock_favorites)),
         ],
-        37 => vec![
-            ("Музыкальная капсула сверху", New(170), Toggle(s.island)),
-            ("След при смене трека", New(171), Toggle(s.song_trail)),
-            ("Плеер при наведении", New(172), Toggle(s.player_hover)),
-        ],
+        37 => Vec::new(),
         38 => vec![
             (
                 "Расположение",
@@ -151,12 +144,6 @@ pub(super) fn rows(id: usize, s: &Settings, i: usize) -> Vec<Row> {
             (
                 "Текущие обои",
                 Invoke(Command::BindWallpaper),
-                Button("Привязать"),
-            ),
-            ("Следовать за исполнителем", New(191), Toggle(s.auto_artist)),
-            (
-                "Текущий исполнитель",
-                Invoke(Command::BindArtist),
                 Button("Привязать"),
             ),
             ("Следовать за игрой", New(192), Toggle(s.auto_game)),
@@ -293,9 +280,6 @@ pub(super) fn edit(session: &mut Session, s: &mut Settings, id: usize, dir: i32,
         162 => s.dock_counts = !s.dock_counts,
         163 => s.start_history = !s.start_history,
         164 => s.dock_favorites = !s.dock_favorites,
-        170 => s.island = !s.island,
-        171 => s.song_trail = !s.song_trail,
-        172 => s.player_hover = !s.player_hover,
         180 => s.eq_position = (s.eq_position as i32 + dir).rem_euclid(4) as u8,
         181 => {
             s.eq_position = 3;
@@ -304,7 +288,6 @@ pub(super) fn edit(session: &mut Session, s: &mut Settings, id: usize, dir: i32,
         182 => s.eq_span = val as u8,
         183 => s.eq_dashboard = !s.eq_dashboard,
         190 => s.auto_wall = !s.auto_wall,
-        191 => s.auto_artist = !s.auto_artist,
         192 => s.auto_game = !s.auto_game,
         200 => s.clear_desktop = !s.clear_desktop,
         201 => s.icon_zoom = !s.icon_zoom,

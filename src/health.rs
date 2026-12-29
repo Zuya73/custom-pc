@@ -15,7 +15,6 @@ pub enum Event {
     Started,
     ExplorerRestarted,
     Weather(bool),
-    Player(bool),
     SaveFailed,
     Slow(u32),
     Stall(u32),
@@ -63,8 +62,6 @@ impl Event {
             Self::ExplorerRestarted => "Перезапуск Проводника",
             Self::Weather(true) => "Данные погоды получены",
             Self::Weather(false) => "Нет свежих данных погоды",
-            Self::Player(true) => "Плеер передаёт управление",
-            Self::Player(false) => "Нет активных кнопок плеера",
             Self::SaveFailed => "Ошибка записи настроек",
             Self::Explorer(x) => x.name(),
             Self::Slow(n) => return format!("Долгий кадр · {n} мс"),
@@ -84,20 +81,17 @@ const LIMIT: usize = 64;
 struct Log {
     list: VecDeque<Item>,
     weather: Option<bool>,
-    player: Option<bool>,
 }
 impl Log {
     const fn new() -> Self {
         Self {
             list: VecDeque::new(),
             weather: None,
-            player: None,
         }
     }
     fn append(&mut self, event: Event, at: Instant) {
         match event {
             Event::Weather(x) if self.weather.replace(x) == Some(x) => return,
-            Event::Player(x) if self.player.replace(x) == Some(x) => return,
             _ => {}
         }
         let mut time = unsafe { std::mem::zeroed() };

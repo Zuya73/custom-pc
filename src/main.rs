@@ -21,14 +21,11 @@ mod gpu;
 mod guides;
 mod health;
 mod indicators;
-mod island;
 mod launcher;
 mod layer;
-mod link;
 mod lock_art;
 mod metrics;
 mod motion;
-mod music;
 mod osd;
 mod pacing;
 mod radios;
@@ -40,7 +37,6 @@ mod workspace;
 mod notice;
 mod overflow;
 mod palette;
-mod player;
 mod search;
 mod settings_ui;
 mod shelf;
@@ -54,7 +50,7 @@ mod winkey;
 fn preview() {
     let mut meter = metrics::Metrics::new();
     let fonts = draw::Fonts::load().unwrap();
-    let mut b = tiny_skia::Pixmap::new(412, 607).unwrap();
+    let mut b = tiny_skia::Pixmap::new(412, 456).unwrap();
     let f = weather::Forecast::cached();
     let wait = 2;
     let mut stats = metrics::Snapshot::default();
@@ -66,20 +62,14 @@ fn preview() {
         }
     }
     println!("{stats:?}");
-    let mut m = music::Music::new();
-    m.tick();
-    for i in 0..4 {
-        let card = if i == 3 {
-            fonts.player(config::Rect::new(0, 0, 412, 154), &m.track)
-        } else {
-            fonts.card(
-                i,
-                config::Rect::new(0, 0, 412, 154),
-                stats,
-                f.as_ref(),
-                false,
-            )
-        };
+    for i in 0..3 {
+        let card = fonts.card(
+            i,
+            config::Rect::new(0, 0, 412, 154),
+            stats,
+            f.as_ref(),
+            false,
+        );
         b.draw_pixmap(
             0,
             i as i32 * 151,

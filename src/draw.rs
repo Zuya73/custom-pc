@@ -113,11 +113,8 @@ struct CardOptions {
     clock_style: u8,
     short_date: bool,
     relative_days: bool,
-    hide_cover: bool,
     gauge: bool,
     metric_order: u8,
-    cover_blur: bool,
-    player_bars: bool,
 }
 impl CardOptions {
     fn relative_day(self, index: usize) -> Option<&'static str> {
@@ -197,6 +194,9 @@ impl Fonts {
         offline: bool,
         preview: Option<NaiveDateTime>,
     ) -> Pixmap {
+        if i >= 3 {
+            return Pixmap::new(r.w as u32, r.h as u32).unwrap();
+        }
         let mut b = card_background(r);
         let s = r.w as f32 / 412.;
         let t = Transform::from_scale(s, r.h as f32 / 154.);
@@ -695,266 +695,6 @@ pub fn frame(w: i32, h: i32, boxes: &[BoxPx], radius: f32) -> Pixmap {
     }
     b
 }
-impl Fonts {
-    pub fn player(&self, r: BoxPx, m: &crate::music::Track) -> Pixmap {
-        let mut b = card_background(r);
-        let s = r.w as f32 / 412.;
-        let t = Transform::from_scale(s, r.h as f32 / 154.);
-        if let Some(colors) = (!self.options.hide_cover)
-            .then(|| cover_colors(&m.art))
-            .flatten()
-        {
-            let bg = round(5., 5., 402., 144., 17.);
-            // Album colors are image content, independent of the UI accent.
-            let stops = colors
-                .into_iter()
-                .enumerate()
-                .map(|(i, [r, g, b, a])| {
-                    GradientStop::new(i as f32 / 6., Color::from_rgba8(r, g, b, a))
-                })
-                .collect();
-            if let Some(shader) = LinearGradient::new(
-                Point::from_xy(5., 5.),
-                Point::from_xy(407., 105.),
-                stops,
-                SpreadMode::Pad,
-                Transform::identity(),
-            ) {
-                fill(
-                    &mut b,
-                    &bg,
-                    &Paint {
-                        shader,
-                        ..Default::default()
-                    },
-                    t,
-                );
-            }
-            if crate::palette::frame_style().0 {
-                line(&mut b, &bg, &edge(412., 154.), 1.5, t);
-            }
-        }
-        if self.options.cover_blur && !self.options.hide_cover {
-            if let Some(art) = &m.cover {
-                crate::player::backdrop(&mut b, art, 17.);
-            }
-        }
-        let (center, available) = if m.lines.is_some() {
-            (206., 364.)
-        } else if let Some(album) = m.cover.as_ref().filter(|_| !self.options.hide_cover) {
-            let ratio = 58. / album.width() as f32;
-            b.draw_pixmap(
-                0,
-                0,
-                album.as_ref().as_ref(),
-                &PixmapPaint {
-                    quality: FilterQuality::Bicubic,
-                    ..Default::default()
-                },
-                t.pre_translate(27., 18.).pre_scale(ratio, ratio),
-                None,
-            );
-            (243., 260.)
-        } else {
-            (206., 316.)
-        };
-        let mut label = |txt: &str, y: f32, size: f32, c: Ink| {
-            let mut pages = Vec::new();
-            let mut v = String::new();
-            let mut width = 0.;
-            for ch in txt.chars().filter(|ch| !ch.is_control()) {
-                let advance = advance(&self.semibold, ch, size * s);
-                if width + advance > available * s {
-                    v.push('…');
-                    pages.push(v);
-                    v = String::from("…");
-                    width = size * s;
-                }
-                v.push(ch);
-                width += advance;
-            }
-            pages.push(v);
-            let v = &pages[m.page % pages.len()];
-            text(
-                &mut b,
-                &self.semibold,
-                v,
-                (center * s, y * s),
-                size * s,
-                0.,
-                c,
-            );
-        };
-        if let Some(lines) = &m.lines {
-            label(
-                &format!(
-                    "ТЕКСТ   ·   {} / {}",
-                    m.line / 2 + 1,
-                    lines.len().div_ceil(2)
-                ),
-                23.,
-                11.,
-                PINK,
-            );
-            for (i, line) in lines.iter().skip(m.line).take(2).enumerate() {
-                let width = line
-                    .chars()
-                    .map(|ch| advance(&self.semibold, ch, 16. * s))
-                    .sum::<f32>();
-                let size = (16. * (348. * s / width.max(1.)).min(1.)).max(10.);
-                label(
-                    line,
-                    46. + i as f32 * 22.,
-                    size,
-                    if i == 0 { WHITE } else { PALE },
-                );
-            }
-        } else {
-            label("Я Н Д Е К С   М У З Ы К А", 23., 11., PINK);
-            label(
-                if m.title.is_empty() {
-                    "Яндекс Музыка"
-                } else {
-                    &m.title
-                },
-                48.,
-                21.,
-                WHITE,
-            );
-            label(
-                if m.mask == 0 {
-                    "Открой вкладку в Chrome"
-                } else if m.artist.is_empty() {
-                    "Моя волна"
-                } else {
-                    &m.artist
-                },
-                71.,
-                15.,
-                PALE,
-            );
-        }
-        if m.playing && m.lines.is_none() && self.options.player_bars {
-            let paint = gradient(316., 0., 66., 0., &[LILAC, PINK]);
-            for (i, h) in PLAYER_BARS.get().iter().enumerate() {
-                if *h > 0 {
-                    let height = *h as f32;
-                    fill(
-                        &mut b,
-                        &round(324. + i as f32 * 4.5, 23. - height / 2., 2.6, height, 1.3),
-                        &paint,
-                        t,
-                    );
-                }
-            }
-        }
-        if let Some(p) = m.progress.filter(|_| m.mask & 64 != 0) {
-            let width = 340. * f32::from(p.min(1000)) / 1000.;
-            fill(
-                &mut b,
-                &round(36., 84., 340., 3., 1.5),
-                &solid([196, 168, 240, 75]),
-                t,
-            );
-            if width > 0. {
-                fill(
-                    &mut b,
-                    &round(36., 84., width.max(3.), 3., 1.5),
-                    &gradient(36., 0., 340., 0., &[ICE, LILAC, PINK]),
-                    t,
-                );
-            }
-            circle(&mut b, 36. + width, 85.5, 3.2, WHITE, t);
-        }
-        player_buttons(&mut b, m, t, false);
-        b
-    }
-}
-mod hover;
-pub(crate) use hover::PlayerHover;
-pub(crate) fn player_buttons(b: &mut Pixmap, m: &crate::music::Track, t: Transform, compact: bool) {
-    for (i, x) in crate::music::BUTTON_X.into_iter().enumerate() {
-        let x = x as f32;
-        if compact && i >= 4 {
-            break;
-        }
-        let y = if compact { 27. } else { 117. };
-        let x = if compact { x - 72. } else { x };
-        let enabled = m.mask & (1 << i) != 0;
-        if !enabled && i >= 4 {
-            continue;
-        }
-        let c = if !enabled {
-            [121, 103, 145, 255]
-        } else if i == 3 || (i == 4 && m.shuffle) || (i == 5 && m.repeat) {
-            PINK
-        } else {
-            WHITE
-        };
-        if i == 1 && enabled {
-            let path = round(x - 22., y - 22., 44., 44., 22.);
-            fill(
-                b,
-                &path,
-                &gradient(x - 20., y - 20., 40., 40., &[LILAC, [208, 88, 189, 255]]),
-                t,
-            )
-        } else {
-            circle(b, x, y, 20., [104, 81, 134, 75], t);
-        }
-        let mut p = PathBuilder::new();
-        if i >= 4 {
-            for sign in [-1., 1.] {
-                let start = if i == 4 { -1. } else { -sign };
-                let end = if i == 4 { 1. } else { sign };
-                let h = y + sign * 6.;
-                p.move_to(x + start * 9., if i == 4 { y - sign * 6. } else { y });
-                if i == 4 {
-                    p.cubic_to(x, y - sign * 6., x, h, x + 7., h);
-                } else {
-                    p.quad_to(x + start * 9., h, x + start * 4., h);
-                }
-                p.line_to(x + end * 9., h);
-                p.move_to(x + end * 6., h - 3.);
-                p.line_to(x + end * 9., h);
-                p.line_to(x + end * 6., h + 3.);
-            }
-            line(b, &p.finish().unwrap(), &solid(c), 1.8, t);
-        } else if i == 3 {
-            p.move_to(x, y + 9.);
-            p.cubic_to(x - 19., y - 3., x - 6., y - 15., x, y - 6.);
-            p.cubic_to(x + 6., y - 15., x + 19., y - 3., x, y + 9.);
-            p.close();
-            let path = p.finish().unwrap();
-            if m.liked {
-                fill(b, &path, &solid(c), t)
-            } else {
-                line(b, &path, &solid(c), 2., t)
-            }
-        } else if i == 1 && m.playing {
-            for dx in [-6., 2.] {
-                fill(b, &round(x + dx, y - 8., 4., 16., 1.), &solid(c), t)
-            }
-        } else {
-            let d = if i == 0 { -1. } else { 1. };
-            let e = if i == 1 { 9. } else { 6. };
-            p.move_to(x + d * e, y);
-            p.line_to(x - 6. * d, y - e);
-            p.line_to(x - 6. * d, y + e);
-            p.close();
-            fill(b, &p.finish().unwrap(), &solid(c), t);
-            if i != 1 {
-                fill(
-                    b,
-                    &round(x + 7. * d - 1., y - 7., 2.5, 14., 1.),
-                    &solid(c),
-                    t,
-                )
-            }
-        }
-    }
-}
-
 thread_local! {
     static CARD_PAGES: std::cell::Cell<[usize;3]>=const{std::cell::Cell::new([0;3])};
 }
@@ -1451,29 +1191,6 @@ fn card_pages_wrap() {
     }
 }
 
-// Downsample the 14×14 artwork into seven softly blended vertical bands.
-fn cover_colors(art: &str) -> Option<[Ink; 7]> {
-    if art.len() != 14 * 14 * 6 || !art.is_ascii() {
-        return None;
-    }
-    let mut totals = [[0u32; 3]; 7];
-    for i in 0..196 {
-        for (k, channel) in totals[(i % 14) / 2].iter_mut().enumerate() {
-            let p = i * 6 + k * 2;
-            *channel += u32::from(u8::from_str_radix(&art[p..p + 2], 16).ok()?);
-        }
-    }
-    Some(totals.map(|c| [(c[0] / 28) as u8, (c[1] / 28) as u8, (c[2] / 28) as u8, 74]))
-}
-#[test]
-fn artwork_gradient() {
-    assert_eq!(
-        cover_colors(&"ff00aa".repeat(196)).unwrap()[3],
-        [255, 0, 170, 74]
-    );
-    assert!(cover_colors(&"🙃".repeat(294)).is_none());
-}
-
 #[test]
 #[ignore = "uses Windows fonts and a live Yandex forecast"]
 fn live_widget_pages() {
@@ -1543,7 +1260,7 @@ fn check_widget_pages(forecast: Forecast, offline: bool) {
         assert_eq!(card_page(2), 0);
     }
     let mut image = Pixmap::new(824, 462).unwrap();
-    for (n, i) in [0, 1, 1, 1, 2].into_iter().enumerate() {
+    for (n, i) in [0, 1, 1, 1, 2, 2].into_iter().enumerate() {
         cycle_card(i);
         let card = render(i);
         image.draw_pixmap(
@@ -1555,25 +1272,6 @@ fn check_widget_pages(forecast: Forecast, offline: bool) {
             None,
         );
     }
-    let track = crate::music::Track {
-        title: "Длинное название для проверки перелистывания".into(),
-        artist: "Предпросмотр".into(),
-        mask: 127,
-        liked: true,
-        playing: true,
-        progress: Some(427),
-        shuffle: true,
-        ..Default::default()
-    };
-    let card = fonts.player(r, &track);
-    image.draw_pixmap(
-        412,
-        308,
-        card.as_ref(),
-        &PixmapPaint::default(),
-        Transform::identity(),
-        None,
-    );
     if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
         image
             .save_png(std::path::PathBuf::from(dir).join("widgets-preview.png"))
@@ -1660,39 +1358,6 @@ pub(crate) fn weather_click(x: i32, y: i32, forecast: Option<&Forecast>) {
     CARD_PAGES.set(pages)
 }
 
-thread_local! {
-    static PLAYER_BARS:std::cell::Cell<[u8;12]>=const{std::cell::Cell::new([0;12])};
-    static NEXT_BARS:std::cell::Cell<Option<std::time::Instant>>=const{std::cell::Cell::new(None)};
-}
-pub(crate) fn player_levels(levels: &crate::audio::Levels) -> bool {
-    let now = std::time::Instant::now();
-    if NEXT_BARS.get().is_some_and(|at| at > now) {
-        return false;
-    }
-    NEXT_BARS.set(Some(now + std::time::Duration::from_millis(65)));
-    let next = std::array::from_fn(|i| {
-        let peak = levels[i * levels.len() / 12..(i + 1) * levels.len() / 12]
-            .iter()
-            .copied()
-            .fold(0., f32::max);
-        if peak < 0.015 {
-            0
-        } else {
-            (2. + peak.min(1.).sqrt() * 13.).round() as u8
-        }
-    });
-    PLAYER_BARS.replace(next) != next
-}
-#[test]
-fn player_spectrum_throttled() {
-    assert!(player_levels(&[0.6; crate::audio::BANDS]));
-    assert!(!player_levels(&[0.; crate::audio::BANDS]));
-    NEXT_BARS.set(None);
-    assert!(player_levels(&[0.; crate::audio::BANDS]));
-    NEXT_BARS.set(None);
-    assert!(!player_levels(&[0.; crate::audio::BANDS]));
-}
-
 #[test]
 #[ignore = "benchmark mixed-scale card rendering with Windows fonts"]
 fn mixed_scale_widget_benchmark() {
@@ -1755,14 +1420,6 @@ fn widget_render_benchmark() {
         gpu_c: Some(46),
         ..Default::default()
     };
-    let track = crate::music::Track {
-        title: "Ночной город и огни".into(),
-        artist: "Предпросмотр".into(),
-        playing: true,
-        mask: 127,
-        progress: Some(700),
-        ..Default::default()
-    };
     for pass in 0..4 {
         let now = Instant::now();
         for n in 0..2000 {
@@ -1782,7 +1439,7 @@ fn widget_render_benchmark() {
         for n in 0..200 {
             stats.usage[0] = Some(n % 101);
             black_box(fonts.card(1, r, stats, None, false));
-            black_box(fonts.player(r, &track));
+            black_box(fonts.card(0, r, stats, None, false));
         }
         println!(
             "pass {pass} labels-us {glyphs} cards-us {}",
@@ -1823,24 +1480,10 @@ fn bounded_widget_cache() {
     let base = card_background(rect);
     assert_eq!(base.data(), card_background(rect).data());
     cfg.card_opacity = 45;
-    crate::palette::select(&cfg, None, None);
+    crate::palette::select(&cfg, None);
     assert_ne!(base.data(), card_background(rect).data());
     cfg.card_opacity = 100;
-    crate::palette::select(&cfg, None, None);
-}
-
-thread_local! {static SAMPLE_PHASE:std::cell::Cell<f32>=const{std::cell::Cell::new(0.)};}
-pub(crate) fn sample_phase(t: f32) {
-    SAMPLE_PHASE.set(t);
-}
-pub(crate) fn preview_player<T>(render: impl FnOnce() -> T) -> T {
-    let t = SAMPLE_PHASE.get();
-    let old = PLAYER_BARS.replace(std::array::from_fn(|i| {
-        (9. + 6. * (i as f32 * 1.72 + t * 7.).sin()) as u8
-    }));
-    let image = render();
-    PLAYER_BARS.set(old);
-    image
+    crate::palette::select(&cfg, None);
 }
 
 pub(super) fn card_overlay(b: &Pixmap) -> Transform {

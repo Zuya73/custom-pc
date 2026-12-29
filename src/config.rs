@@ -47,7 +47,7 @@ impl Rect {
 }
 // IDs are persisted in settings, profiles, themes and layouts. Keep removed
 // slots vacant so old files cannot silently remap one card to another.
-pub(crate) const CARD_IDS: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 16, 17];
+pub(crate) const CARD_IDS: [usize; 15] = [0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 16, 17];
 const RETIRED_CARDS: [usize; 3] = [12, 14, 18];
 pub const SCALES: [i32; 15] = [
     65, 75, 80, 85, 90, 95, 100, 105, 110, 115, 120, 125, 130, 140, 150,
@@ -169,12 +169,6 @@ pub struct Settings {
     #[serde(default = "enabled")]
     pub dock_favorites: bool,
     #[serde(default)]
-    pub island: bool,
-    #[serde(default = "enabled")]
-    pub song_trail: bool,
-    #[serde(default)]
-    pub player_hover: bool,
-    #[serde(default)]
     pub eq_position: u8,
     #[serde(default)]
     pub eq_dashboard: bool,
@@ -186,8 +180,6 @@ pub struct Settings {
     pub eq_span: u8,
     #[serde(default)]
     pub auto_wall: bool,
-    #[serde(default)]
-    pub auto_artist: bool,
     #[serde(default)]
     pub auto_game: bool,
     #[serde(default)]
@@ -249,10 +241,6 @@ pub struct Settings {
     pub motion_curve: u8,
     #[serde(default = "default_halo")]
     pub halo: u8,
-    #[serde(default)]
-    pub music_art: u8,
-    #[serde(default)]
-    pub music_stage: bool,
     #[serde(default)]
     pub ambient_edges: bool,
     #[serde(default)]
@@ -318,19 +306,11 @@ pub struct Settings {
     #[serde(default = "default_color")]
     pub spectrum_rgb: [u8; 3],
     #[serde(default)]
-    pub cover_blur: bool,
-    #[serde(default = "enabled")]
-    pub player_bars: bool,
-    #[serde(default = "enabled")]
-    pub expand_player: bool,
-    #[serde(default)]
     pub clock_12h: bool,
     #[serde(default)]
     pub short_date: bool,
     #[serde(default)]
     pub relative_days: bool,
-    #[serde(default)]
-    pub hide_cover: bool,
     #[serde(default)]
     pub game_profiles: std::collections::BTreeMap<String, GameOptions>,
     #[serde(default = "enabled")]
@@ -488,8 +468,6 @@ impl Settings {
             motion_speed: 100,
             motion_curve: 0,
             halo: 50,
-            music_art: 0,
-            music_stage: false,
             ambient_edges: false,
             spectrum_auto: false,
             slot_gap: 0,
@@ -499,16 +477,12 @@ impl Settings {
             dock_counts: true,
             start_history: false,
             dock_favorites: true,
-            island: false,
-            song_trail: true,
-            player_hover: false,
             eq_position: 0,
             eq_dashboard: false,
             protected: None,
             eq_y: 80,
             eq_span: 90,
             auto_wall: false,
-            auto_artist: false,
             auto_game: false,
             audio_games: false,
             clear_desktop: false,
@@ -550,13 +524,9 @@ impl Settings {
             spectrum_gap: 0,
             spectrum_color: false,
             spectrum_rgb: default_color(),
-            cover_blur: false,
-            player_bars: true,
-            expand_player: true,
             clock_12h: false,
             short_date: false,
             relative_days: false,
-            hide_cover: false,
             dock_effects: true,
             focus_border: true,
             sound_fx: false,
@@ -614,7 +584,7 @@ impl Settings {
             spectrum_decay: decay(),
             accent: 0,
             show_weather: enabled(),
-            hidden: [false; 4],
+            hidden: [false, false, false, true],
             win_key: false,
             panel_mode: PanelMode::Custom,
             panels: [Rect::default(); 4],
@@ -688,11 +658,37 @@ impl Settings {
         Some(s)
     }
     pub(crate) fn retire_cards(&mut self) {
-        self.favorites
-            .retain(|key| !matches!(key.as_str(), "Extra(8)" | "Extra(10)" | "Extra(14)"));
-        for i in RETIRED_CARDS {
-            self.extra[i - 4] = false;
-            self.extra_pos[i - 4] = None;
+        self.favorites.retain(|key| {
+            !key.ends_with("@3")
+                && !matches!(
+                    key.as_str(),
+                    "Card(3)"
+                        | "Lock(3)"
+                        | "Cover"
+                        | "Invoke(BindArtist)"
+                        | "New(30)"
+                        | "New(31)"
+                        | "New(32)"
+                        | "New(33)"
+                        | "New(100)"
+                        | "New(101)"
+                        | "New(170)"
+                        | "New(171)"
+                        | "New(172)"
+                        | "New(191)"
+                        | "Extra(8)"
+                        | "Extra(10)"
+                        | "Extra(14)"
+                )
+        });
+        // Keep slot 3 reserved so older layouts retain all other card IDs.
+        self.hidden[3] = true;
+        self.locked[3] = false;
+        for i in std::iter::once(3).chain(RETIRED_CARDS) {
+            if i >= 4 {
+                self.extra[i - 4] = false;
+                self.extra_pos[i - 4] = None;
+            }
             self.column[i] = false;
             self.stacks[i] = 0;
             self.widget_scale[i] = 0;
@@ -745,7 +741,6 @@ impl Settings {
         self.motion_speed = self.motion_speed.clamp(50, 200);
         self.motion_curve = self.motion_curve.min(2);
         self.halo = self.halo.min(100);
-        self.music_art = self.music_art.min(3);
         self.slot_gap = self.slot_gap.min(24);
         for gain in &mut self.eq_gain {
             *gain = (*gain).min(200);
@@ -1004,14 +999,13 @@ impl Settings {
         let area = areas[0];
         let first = self.panels[0];
         let step = first.h - (self.scale * 3 + 50) / 100;
-        let paired = self.panels.iter().enumerate().all(|(i, r)| {
+        let paired = self.panels[..3].iter().enumerate().all(|(i, r)| {
             r.x == first.x - (i / 2) as i32 * first.w && r.y == first.y + (i % 2) as i32 * step
         });
-        let together = areas.iter().all(|a| *a == area)
+        let together = areas[..3].iter().all(|a| *a == area)
             && (paired
                 || align
-                || self
-                    .panels
+                || self.panels[..3]
                     .iter()
                     .enumerate()
                     .all(|(i, r)| r.x == first.x && r.y == first.y + i as i32 * step));
@@ -1027,10 +1021,10 @@ impl Settings {
         if align {
             y = area.y
         }
-        let rows = if h + 3 * step > area.h && 2 * w <= area.w {
+        let rows = if h + 2 * step > area.h && 2 * w <= area.w {
             2
         } else {
-            4
+            3
         };
         if rows == 2 {
             x = x.max(area.x + w);
@@ -1085,7 +1079,7 @@ mod tests {
         let mut s = Settings::new(a);
         for p in SCALES {
             s.resize(p, a, false);
-            for (i, r) in s.panels.iter().enumerate() {
+            for (i, r) in s.panels[..3].iter().enumerate() {
                 assert_eq!(r.right(), a.right());
                 assert_eq!(r.w, s.panels[0].w);
                 assert_eq!(r.y, i as i32 * (r.h - (3 * p + 50) / 100));
@@ -1094,14 +1088,14 @@ mod tests {
     }
     #[test]
     fn short_display_uses_two_columns_and_returns_to_one() {
-        let a = Rect::new(0, 0, 1366, 720);
+        let a = Rect::new(0, 0, 1366, 660);
         let mut s = Settings::new(a);
         s.resize(150, a, false);
         assert!(s.panels[2].right() <= s.panels[0].x);
         assert_eq!(s.panels[0].y, s.panels[2].y);
         s.resize(100, a, false);
-        assert!(s.panels.iter().all(|p| p.right() == a.right()));
-        assert!(s.panels[3].bottom() <= a.bottom());
+        assert!(s.panels[..3].iter().all(|p| p.right() == a.right()));
+        assert!(s.panels[2].bottom() <= a.bottom());
     }
     #[test]
     fn separate() {
@@ -1243,7 +1237,7 @@ mod desktop_tests {
         assert_eq!(s.panels[1].y, 32);
         assert_eq!(s.panels[2].right(), 1920);
         s.resize(100, a, true);
-        assert!(s.panels.iter().all(|r| r.right() == 1920));
+        assert!(s.panels[..3].iter().all(|r| r.right() == 1920));
     }
     #[test]
     fn migration_preserves_legacy_positions_and_bounds_values() {
@@ -1307,6 +1301,32 @@ fn protected_area_and_scaled_hits() {
 }
 
 #[test]
+fn previously_enabled_fourth_slot_is_retired_without_resetting_the_desktop() {
+    let area = Rect::new(0, 0, 1920, 1080);
+    let mut previous = Settings::new(area);
+    previous.hidden = [false, true, false, false];
+    previous.panels[0].x = 232;
+    previous.locked[3] = true;
+    previous.stacks[3] = 2;
+    previous.widget_scale[3] = 110;
+    previous.favorites = [
+        "Card(3)", "Lock(3)", "Extra(3)", "New(102)", "Card(2)", "Zoom@3",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let mut old = serde_json::to_value(&previous).unwrap();
+    old["expand_player"] = true.into();
+    old["auto_artist"] = true.into();
+    let current = Settings::decode(&serde_json::to_vec(&old).unwrap(), area).unwrap();
+    assert_eq!(current.hidden, [false, true, false, true]);
+    assert_eq!(current.panels[0], previous.panels[0]);
+    assert!(!current.can_drag(3, false) && !current.locked[3]);
+    assert_eq!((current.stacks[3], current.widget_scale[3]), (0, 0));
+    assert_eq!(current.favorites, ["Extra(3)", "New(102)", "Card(2)"]);
+    let exported = serde_json::to_value(&current).unwrap();
+    assert!(exported.get("expand_player").is_none() && exported.get("auto_artist").is_none());
+}
+#[test]
 fn old_widget_slots_do_not_shift_or_reappear_after_loading() {
     let area = Rect::new(0, 0, 2560, 1392);
     let mut previous = Settings::new(area);
@@ -1332,7 +1352,7 @@ fn old_widget_slots_do_not_shift_or_reappear_after_loading() {
     let current = Settings::decode(&serde_json::to_vec(&previous).unwrap(), area).unwrap();
     assert_eq!(current.favorites, ["Extra(9)", "Extra(13)"]);
     assert_eq!(current.extra.iter().filter(|&&b| b).count(), 12);
-    for i in CARD_IDS.into_iter().skip(4) {
+    for i in CARD_IDS.into_iter().skip(3) {
         assert!(current.extra[i - 4]);
         assert_eq!(current.extra_pos[i - 4], previous.extra_pos[i - 4]);
         assert_eq!(current.widget_alpha[i], previous.widget_alpha[i]);

@@ -16,7 +16,6 @@ fn hint(i: usize, s: &Snapshot) -> String {
             |v| format!("Клик · графики за 60 с   /   Плата {v} °C"),
         ),
         2 => "Заголовок · часы, осадки, неделя".into(),
-        3 => "Линия времени · перемотка трека".into(),
         4 => {
             let mut k = 0;
             let (mut a, mut b) = (0., 0.);
@@ -103,7 +102,7 @@ impl Extras {
         cfg: &Settings,
         fonts: &Fonts,
         stats: &Snapshot,
-        widgets: &[Layer; 4],
+        widgets: &[Layer],
         drag: bool,
     ) {
         if !cfg.widget_details || drag {

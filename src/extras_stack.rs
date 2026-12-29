@@ -46,6 +46,9 @@ fn group(cfg: &Settings, i: usize) -> Option<usize> {
         .map(usize::from)
 }
 fn enabled(cfg: &Settings, i: usize) -> bool {
+    if !CARD_IDS.contains(&i) {
+        return false;
+    }
     if i < 4 {
         !cfg.hidden[i]
     } else {
@@ -291,7 +294,7 @@ impl Extras {
             }
         }
     }
-    pub(crate) fn place_group(&mut self, cfg: &Settings, i: usize, widgets: &mut [Layer; 4]) {
+    pub(crate) fn place_group(&mut self, cfg: &Settings, i: usize, widgets: &mut [Layer]) {
         for j in CARD_IDS {
             if (j == i || cfg.column[i] && cfg.column[j]) && !self.hidden(cfg, j) {
                 if j < 4 {
@@ -312,7 +315,7 @@ impl Extras {
     pub(crate) fn wheel(&mut self, cfg: &Settings, i: usize, forward: bool) -> bool {
         self.stacks.rotate(cfg, i, forward)
     }
-    pub(crate) fn pulse(&mut self, cfg: &Settings, widgets: &mut [Layer; 4], covered: &[bool; 4]) {
+    pub(crate) fn pulse(&mut self, cfg: &Settings, widgets: &mut [Layer], covered: &[bool]) {
         for (i, w) in widgets.iter_mut().enumerate() {
             if !covered[i] && !self.hidden(cfg, i) {
                 w.present(cfg.panels[i], alpha(cfg, i));
@@ -336,7 +339,8 @@ fn stack_skips_hidden_and_rotates_both_ways() {
     cfg.stacks[3] = 1;
     cfg.stacks[4] = 1;
     cfg.extra[0] = true;
-    cfg.hidden[3] = true;
+    cfg.hidden[3] = false;
+    assert!(!enabled(&cfg, 3));
     let mut state = Stacks::default();
     state.sync(&mut cfg, area);
     assert_eq!(cfg.extra_pos[0], Some(cfg.panels[0]));

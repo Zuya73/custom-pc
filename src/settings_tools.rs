@@ -27,10 +27,11 @@ pub(super) fn halo(p: &mut Pixmap, x: i32, y: i32, level: u8) {
 }
 
 pub(super) const PER_PAGE: usize = 11;
-pub(super) const TOTAL: usize = TABS.len() + new_settings::TABS.len() + studio::TABS.len();
+// IDs 23 and 37 are retired. Keep all other routes stable.
+const TOTAL: usize = TABS.len() + new_settings::TABS.len() + studio::TABS.len() - 2;
 pub(super) const ORDER: [usize; TOTAL] = [
     0, 32, 4, 20, 33, 35, 26, 17, 30, 39, 12, 2, 10, 13, 22, 16, 34, 15, 27, 5, 14, 40, 1, 21, 25,
-    36, 18, 11, 3, 24, 38, 29, 23, 37, 28, 19, 41, 6, 31, 7, 8, 9,
+    36, 18, 11, 3, 24, 38, 29, 28, 19, 41, 6, 31, 7, 8, 9,
 ];
 pub(super) fn tab_name(tab: usize) -> &'static str {
     if tab >= 32 {
@@ -50,8 +51,16 @@ pub(super) fn hint(tab: usize) -> &'static str {
         new_settings::TABS[tab - TABS.len()].1
     }
 }
+// Preserve existing favorite IDs for system audio controls.
+fn action_key(a: Action) -> String {
+    match a {
+        Action::Equalizer => "Music".into(),
+        Action::AudioPulse => "MusicPulse".into(),
+        _ => format!("{a:?}"),
+    }
+}
 fn favorite(s: &Settings, a: Action) -> bool {
-    let key = format!("{a:?}");
+    let key = action_key(a);
     s.favorites.contains(&key)
 }
 #[derive(Default)]
@@ -76,7 +85,7 @@ impl ResultRow {
         if let Some(i) = self.card {
             format!("{:?}@{i}", self.action)
         } else {
-            format!("{:?}", self.action)
+            action_key(self.action)
         }
     }
     fn starred(&self, cfg: &Settings) -> bool {
@@ -237,7 +246,7 @@ impl Session {
         }
     }
     pub(super) fn star(&mut self, s: &mut Settings, a: Action) {
-        self.toggle_key(s, format!("{a:?}"));
+        self.toggle_key(s, action_key(a));
     }
     fn toggle_key(&mut self, s: &mut Settings, key: String) {
         if s.favorites.len() >= 64 && !s.favorites.contains(&key) {
@@ -557,6 +566,9 @@ mod tests {
         let area = Rect::new(0, 0, 1920, 1080);
         let mut s = Settings::new(area);
         s.favorites = vec![
+            "Card(3)".into(),
+            "New(30)".into(),
+            "New(191)".into(),
             "Extra(8)".into(),
             "Extra(9)".into(),
             "Extra(10)".into(),
@@ -580,6 +592,25 @@ mod tests {
         assert_eq!(v.session.card, 0);
     }
 
+    #[test]
+    fn retired_routes_cannot_reopen_from_search_or_old_ids() {
+        let mut s = Settings::new(Rect::new(0, 0, 1920, 1080));
+        let mut v = View::new(&s);
+        for tab in [23, 37] {
+            assert!(!ORDER.contains(&tab));
+            v.select(tab);
+            assert_eq!(v.tab, 0);
+        }
+        v.search.start(false);
+        for q in ["плеер", "музыка", "исполнитель", "обложка", "music"]
+        {
+            v.search.query = q.into();
+            assert!(v.search.results(&s, &v.session).is_empty(), "{q}");
+        }
+        s.favorites = vec!["Music".into(), "MusicPulse".into()];
+        v.search.start(true);
+        assert_eq!(v.search.results(&s, &v.session).len(), 2);
+    }
     #[test]
     fn nested_search_favorite_and_undo() {
         let mut s = Settings::new(Rect::new(0, 0, 1920, 1080));

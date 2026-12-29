@@ -37,15 +37,12 @@ mod theme_file;
 #[path = "settings_tools.rs"]
 mod tools;
 use crate::config::CARD_IDS;
-#[cfg(test)]
-use tools::TOTAL;
 use tools::{ORDER, PER_PAGE};
 const W: i32 = 1190;
 const H: i32 = 602;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     BindWallpaper,
-    BindArtist,
     BindGame,
     Unbind,
     Bench,
@@ -135,7 +132,6 @@ enum Action {
     ClockFormat,
     DateFormat,
     DayNames,
-    Cover,
     Weight,
     Glow,
     Alpha,
@@ -147,7 +143,7 @@ enum Action {
     FileShelf,
     SoundFx,
     SoundVolume,
-    MusicPulse,
+    AudioPulse,
     BassCards,
     Explorer,
     GameHud,
@@ -207,7 +203,7 @@ enum Action {
     Scale,
     Card(usize),
     Align,
-    Music,
+    Equalizer,
     Media,
     Style,
     Height,
@@ -316,7 +312,7 @@ fn rows_for(tab: usize, s: &Settings, slot: usize, card: usize) -> Vec<Row> {
                 Scale,
                 Step(format!("{} %", s.scale)),
             ));
-            for (i, name) in ["Часы", "Системный монитор", "Погода", "Яндекс Музыка"]
+            for (i, name) in ["Часы", "Системный монитор", "Погода"]
                 .into_iter()
                 .enumerate()
             {
@@ -325,7 +321,7 @@ fn rows_for(tab: usize, s: &Settings, slot: usize, card: usize) -> Vec<Row> {
             list.push(("Расположение", Align, Button("Выровнять справа")));
         }
         3 => list.extend([
-            ("Эквалайзер", Music, Toggle(s.audio)),
+            ("Эквалайзер", Equalizer, Toggle(s.audio)),
             ("Только при воспроизведении", Media, Toggle(s.media_only)),
             (
                 "Визуализация",
@@ -442,7 +438,7 @@ fn rows_for(tab: usize, s: &Settings, slot: usize, card: usize) -> Vec<Row> {
                 FocusBorder,
                 Toggle(s.focus_border),
             ),
-            ("Пульс в такт музыке", MusicPulse, Toggle(s.music_pulse)),
+            ("Пульс в такт звуку", AudioPulse, Toggle(s.music_pulse)),
             ("Карточки реагируют на бас", BassCards, Toggle(s.bass_cards)),
             ("Звуки интерфейса", SoundFx, Toggle(s.sound_fx)),
             (
@@ -648,18 +644,18 @@ impl Session {
             SyncRefresh => s.sync_refresh = !s.sync_refresh,
             DockEffects => s.dock_effects = !s.dock_effects,
             FocusBorder => s.focus_border = !s.focus_border,
-            MusicPulse => s.music_pulse = !s.music_pulse,
+            AudioPulse => s.music_pulse = !s.music_pulse,
             BassCards => s.bass_cards = !s.bass_cards,
             FileShelf => s.file_shelf = !s.file_shelf,
             Explorer => s.explorer_style = !s.explorer_style,
             GameHud => s.game_hud = !s.game_hud,
             SoundFx => s.sound_fx = !s.sound_fx,
             SoundVolume => s.sound_volume = step(s.sound_volume, 5, 0, 100),
-            Lock(i) => s.locked[i] = !s.locked[i],
+            Lock(i) if i < 3 => s.locked[i] = !s.locked[i],
+            Lock(_) => return false,
             ClockFormat => s.clock_12h = !s.clock_12h,
             DateFormat => s.short_date = !s.short_date,
             DayNames => s.relative_days = !s.relative_days,
-            Cover => s.hide_cover = !s.hide_cover,
             PickCard => self.card = cycle(&CARD_IDS, self.card, dir),
             Weight => {
                 s.widget_font[self.card] =
@@ -819,12 +815,13 @@ impl Session {
                 let next = (i as i32 + dir).clamp(0, SCALES.len() as i32 - 1);
                 s.resize(SCALES[next as usize], area, false);
             }
-            Card(i) => s.hidden[i] = !s.hidden[i],
+            Card(i) if i < 3 => s.hidden[i] = !s.hidden[i],
+            Card(_) => return false,
             Align => {
                 s.extra_pos.fill(None);
                 s.resize(s.scale, area, true);
             }
-            Music => s.audio = !s.audio,
+            Equalizer => s.audio = !s.audio,
             Media => s.media_only = !s.media_only,
             Style => {
                 s.spectrum_style =
@@ -967,7 +964,6 @@ struct Diagnostics {
     temperatures: [Option<i32>; 3],
     audio: bool,
     weather: bool,
-    music: bool,
 }
 fn grid_preview(b: &mut Pixmap, f: &Fonts, cfg: &Settings) {
     let t = Transform::identity();
@@ -1107,7 +1103,9 @@ impl View {
     fn select(&mut self, tab: usize) {
         self.session.editor.cancel();
         self.slider = None;
-        self.nav = ORDER.iter().position(|t| *t == tab).unwrap_or_default() / PER_PAGE;
+        let position = ORDER.iter().position(|t| *t == tab).unwrap_or_default();
+        let tab = ORDER[position];
+        self.nav = position / PER_PAGE;
         self.tab = tab;
         if tab == 31 {
             self.compare = None;
@@ -1579,7 +1577,7 @@ impl View {
                     "Автопроверка выключена. Используйте кнопку «Проверить»."
                 },
                 if self.update.can_install {
-                    "Закройте вкладки Яндекс Музыки. Neon перезапустится."
+                    "После установки обновления Neon перезапустится."
                 } else {
                     "Здесь появляются стабильные версии программы и компонентов."
                 },
@@ -1600,13 +1598,12 @@ impl View {
             for (i, (name, state)) in [
                 ("Аудиовыход", self.diag.audio),
                 ("Погода", self.diag.weather),
-                ("Музыка", self.diag.music),
             ]
             .into_iter()
             .enumerate()
             {
-                let x = 225 + i as i32 * 170;
-                tile(&mut b, x, 319, 165, 73, [46, 34, 65, 136]);
+                let x = 225 + i as i32 * 255;
+                tile(&mut b, x, 319, 250, 73, [46, 34, 65, 136]);
                 label(&mut b, f, name, x + 13, 339, 14., PALE);
                 label(
                     &mut b,
@@ -1892,19 +1889,12 @@ impl Center {
         }
         self.redraw(cfg, f);
     }
-    pub fn diagnostics(
-        &mut self,
-        temperatures: [Option<i32>; 3],
-        audio: bool,
-        weather: bool,
-        music: bool,
-    ) {
+    pub fn diagnostics(&mut self, temperatures: [Option<i32>; 3], audio: bool, weather: bool) {
         if let Some(v) = self.view.as_mut() {
             let diag = Diagnostics {
                 temperatures,
                 audio,
                 weather,
-                music,
             };
             if v.diag != diag && v.tab == 6 {
                 self.last = None;
@@ -2535,7 +2525,7 @@ mod tests {
         let mut s = Settings::new(Rect::new(0, 0, 1920, 1080));
         for mode in [PanelMode::Classic, PanelMode::Custom, PanelMode::Stock] {
             s.panel_mode = mode;
-            for tab in 0..TOTAL {
+            for tab in ORDER {
                 let list = rows(tab, &s, 1);
                 assert!(!list.is_empty() && list.len() <= 7);
                 for (n, item) in list.iter().enumerate() {
@@ -2587,8 +2577,11 @@ mod tests {
         let s = Settings::new(a);
         let f = Fonts::load().unwrap();
         let mut v = View::new(&s);
-        for tab in 0..TOTAL {
+        for tab in ORDER {
             v.select(tab);
+            if tab == 34 {
+                v.session.card = 16; // process list preview with synthetic data
+            }
             if tab == 6 {
                 v.usage.update();
             }

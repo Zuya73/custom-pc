@@ -60,7 +60,7 @@ mod tests {
     fn both_directions_and_punctuation() {
         for (en, ru) in [
             ("telegram", "еудупкфь"),
-            ("zyltrc vepsrf", "яндекс музыка"),
+            ("zyltrc gjujlf", "яндекс погода"),
             ("ghbdtn 2", "привет 2"),
             (",hfepth", "браузер"),
         ] {
@@ -74,7 +74,7 @@ mod tests {
     fn literal_first_and_no_duplicate() {
         assert_eq!(score("telegram desktop", "еуду", Some("tele")), Some(5));
         assert_eq!(score("еуду telegram", "еуду", Some("tele")), Some(1));
-        assert_eq!(score("яндекс музыка", "vep zyl", Some("муз янд")), Some(7));
+        assert_eq!(score("яндекс погода", "gju zyl", Some("пог янд")), Some(7));
         for q in ["", "2 * 2", "...", "telegram русский"] {
             assert_eq!(alternate(q), None);
         }

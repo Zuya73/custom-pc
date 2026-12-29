@@ -548,7 +548,7 @@ mod tests {
             visible(logo),
             higher_than(logo, bar)
         );
-        for label in ["Часы", "Нагрузка", "Погода", "Яндекс Музыка"] {
+        for label in ["Часы", "Нагрузка", "Погода"] {
             let widget = app(&format!("Neon Tokyo Rust · {label}"));
             println!("{label} {:?} visible={}", bounds(widget), visible(widget));
             assert!(visible(widget));

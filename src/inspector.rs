@@ -8,7 +8,7 @@ const NAMES: [&str; 19] = [
     "Часы",
     "Системный монитор",
     "Погода",
-    "Яндекс Музыка",
+    "",
     "Сеть",
     "Диски",
     "Заряд устройств",
@@ -61,10 +61,10 @@ impl Sample {
                 "Движение и свет",
                 "Расположение карточек",
                 "Окна и события",
-                "Плеер",
+                "",
                 "Баланс частот",
                 "Композиция",
-                "Капсула",
+                "",
                 "Эквалайзер",
                 "Автокомпозиции",
                 "Ярлыки и папки",
@@ -171,7 +171,6 @@ impl View {
             40 => Effect(19),
             41 => Effect(20),
             22 => Widget(self.session.card),
-            23 => Widget(3),
             1 => Panel([0, 1, 2, 5][self.page.min(3)]),
             2 | 10 | 13 | 16 => Widget(self.session.card),
             3 => Effect(0),
@@ -199,7 +198,7 @@ impl View {
                 .unwrap_or(Current),
             17 => match a {
                 FocusBorder => Effect(3),
-                MusicPulse | BassCards => Effect(0),
+                AudioPulse | BassCards => Effect(0),
                 SoundFx | SoundVolume => Effect(9),
                 _ => Panel(0),
             },
@@ -268,16 +267,9 @@ impl View {
                     ),
                     ("Погода без виджета", Weather, Toggle(s.show_weather)),
                 ]),
-                3 => out.extend([
-                    ("Эквалайзер", Music, Toggle(s.audio)),
-                    ("Пульс в такт музыке", MusicPulse, Toggle(s.music_pulse)),
-                ]),
                 8 => out.push(("Игровой HUD", GameHud, Toggle(s.game_hud))),
                 9 => out.push(("Текст заметки", Notes, Button("Изменить"))),
                 _ => {}
-            }
-            if i == 3 {
-                out.push(("Обложка трека", Cover, Toggle(!s.hide_cover)));
             }
             if out.len() < 5 && self.tab != 2 {
                 out.push((
@@ -310,7 +302,7 @@ impl View {
                 related(0, &[Motion]);
                 related(4, &[Acrylic]);
                 if sample == Sample::Panel(0) {
-                    related(3, &[Music, Style]);
+                    related(3, &[Equalizer, Style]);
                 } else {
                     related(11, &[VolumeOsd, Switcher]);
                 }
@@ -320,8 +312,8 @@ impl View {
                 related(17, &[DockEffects, SoundFx]);
             }
             Sample::Effect(0) => {
-                related(3, &[Music, Media, Style]);
-                related(17, &[MusicPulse, BassCards]);
+                related(3, &[Equalizer, Media, Style]);
+                related(17, &[AudioPulse, BassCards]);
                 related(0, &[Motion]);
             }
             Sample::Effect(1) => {
@@ -341,11 +333,8 @@ impl View {
             Sample::Effect(5) => {
                 related(19, &[GameHud, GameMode, Extra(13), Extra(12)]);
             }
-            Sample::Effect(16) => {
-                related(23, &[New(30), New(31), New(32), Cover]);
-            }
             Sample::Effect(17) => {
-                related(3, &[Music, Media, Style, Height, Opacity]);
+                related(3, &[Equalizer, Media, Style, Height, Opacity]);
             }
             Sample::Effect(18) => {
                 related(0, &[Accent, Motion]);
@@ -365,9 +354,8 @@ impl View {
                 related(0, &[Accent]);
                 related(4, &[Radius, Background]);
             }
-            Sample::Effect(13 | 14) => {
-                related(23, &[New(30), New(31), New(32)]);
-                related(3, &[Music, Style]);
+            Sample::Effect(14) => {
+                related(3, &[Equalizer, Style]);
             }
             Sample::Effect(6 | 7 | 9 | 12) => {
                 related(0, &[Notifications, Motion]);
@@ -442,7 +430,7 @@ impl View {
         };
         if let Sample::Widget(card) = self.sample(cfg, list) {
             self.session.card = card;
-            if row.1 == Action::PickCard && matches!(self.tab, 23 | 27 | 35) {
+            if row.1 == Action::PickCard && matches!(self.tab, 27 | 35) {
                 self.select(22);
             }
         }
@@ -773,33 +761,15 @@ impl View {
         }
         match self.sample(cfg, list) {
             Sample::Effect(0) => cfg.audio,
-            Sample::Effect(10 | 13 | 14 | 16 | 17) => true,
-            Sample::Widget(3) => cfg.player_bars,
+            Sample::Effect(10 | 14 | 17) => true,
             Sample::Widget(_) => cfg.theme_flow && cfg.theme_edge,
             _ => false,
         }
     }
     fn paint_example(&self, b: &mut Pixmap, sample: Sample, f: &Fonts, s: &Settings) {
-        if sample == Sample::Widget(3)
-            && s.player_bars
-            && s.animations
+        if self.phase > 0.
             && self.compare.is_none()
-            && self.phase > 0.
-        {
-            crate::draw::sample_phase(self.phase);
-            let player = sample.image(f, s);
-            crate::draw::sample_phase(0.);
-            b.draw_pixmap(
-                X,
-                86,
-                player.as_ref(),
-                &Default::default(),
-                Transform::identity(),
-                None,
-            );
-        } else if self.phase > 0.
-            && self.compare.is_none()
-            && (matches!(sample, Sample::Effect(10 | 13 | 14 | 16 | 17))
+            && (matches!(sample, Sample::Effect(10 | 14 | 17))
                 || (sample == Sample::Effect(0) && s.audio))
             && s.animations
         {
@@ -978,11 +948,10 @@ mod tests {
         let mut s = Settings::new(area);
         let fonts = Fonts::load().unwrap();
         let mut v = View::new(&s);
-        crate::palette::select(&s, None, None);
+        crate::palette::select(&s, None);
         let mut times = Vec::new();
         for (tab, row, page, file) in [
             (2, 2, 1, "monitor"),
-            (2, 4, 0, "player"),
             (2, 3, 1, "forecast"),
             (2, 1, 1, "time"),
             (1, 0, 1, "start"),
@@ -1016,11 +985,11 @@ mod tests {
         println!("Inspector render CPU median {} us", times[times.len() / 2]);
         v.select(2);
         let list = rows(2, &s, 1);
-        v.inspect(&list, 4);
+        v.inspect(&list, 3);
         let before = v.draw(&s, &fonts, &list);
         v.activate(&mut s, &list, list.len() + 2, -1, area);
         let after = v.draw(&s, &fonts, &list);
         assert!(before.data() != after.data());
-        assert_eq!(s.widget_alpha[3], 95);
+        assert_eq!(s.widget_alpha[2], 95);
     }
 }

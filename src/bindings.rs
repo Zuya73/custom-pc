@@ -1,7 +1,6 @@
 //! Explicit local associations. Store only the portable visual layout, never full settings.
 use crate::{
     config::{self, Rect, Settings},
-    music::Track,
     settings_ui::{self, Command},
 };
 use serde_json::Value;
@@ -39,16 +38,12 @@ impl Map {
         fs::write(&p, bytes).ok()?;
         fs::rename(p, dir.join("bindings.json")).ok()
     }
-    fn target(&self, s: &Settings, game: &str, artist: &str, wall: &str) -> Option<String> {
-        [
-            (s.auto_game, "game", game),
-            (s.auto_artist, "artist", artist),
-            (s.auto_wall, "wall", wall),
-        ]
-        .into_iter()
-        .filter(|(on, _, v)| *on && !v.is_empty())
-        .map(|(_, k, v)| format!("{k}:{}", v.trim().to_lowercase()))
-        .find(|k| self.layouts.contains_key(k))
+    fn target(&self, s: &Settings, game: &str, wall: &str) -> Option<String> {
+        [(s.auto_game, "game", game), (s.auto_wall, "wall", wall)]
+            .into_iter()
+            .filter(|(on, _, v)| *on && !v.is_empty())
+            .map(|(_, k, v)| format!("{k}:{}", v.trim().to_lowercase()))
+            .find(|k| self.layouts.contains_key(k))
     }
 }
 #[derive(Default)]
@@ -64,12 +59,11 @@ pub struct Profiles {
     audio: crate::dock::GameAudio,
 }
 impl Profiles {
-    pub fn command(&mut self, cmd: Command, s: &Settings, area: Rect, t: &Track) {
+    pub fn command(&mut self, cmd: Command, s: &Settings, area: Rect) {
         if self.action.is_some() {
             return;
         }
         let bytes = settings_ui::capture_layout(s, area);
-        let artist = t.artist.trim().to_lowercase();
         let active = self.active.clone();
         let (tx, rx) = channel();
         self.action = Some(rx);
@@ -92,14 +86,13 @@ impl Profiles {
                             crate::backdrop::wallpaper_id()
                                 .ok_or("Нет активных обоев Wallpaper Engine")?
                         ),
-                        Command::BindArtist if !artist.is_empty() => format!("artist:{artist}"),
                         Command::BindGame => {
                             let Some(p) = settings_ui::choose_game() else {
                                 return Ok(String::new());
                             };
                             format!("game:{}", p.to_lowercase())
                         }
-                        _ => return Err("Сначала включи трек с исполнителем".into()),
+                        _ => return Err("Неизвестный тип привязки".into()),
                     };
                     m.last.clone_from(&key);
                     m.layouts.insert(
@@ -149,13 +142,13 @@ impl Profiles {
         };
         merge().unwrap_or_else(|| s.clone())
     }
-    pub fn update(&mut self, s: &mut Settings, area: Rect, t: &Track) -> bool {
+    pub fn update(&mut self, s: &mut Settings, area: Rect) -> bool {
         let now = Instant::now();
         if self.due.is_some_and(|d| now < d) {
             return false;
         }
         self.due = Some(now + Duration::from_millis(750));
-        if !(s.auto_artist || s.auto_wall || s.auto_game || s.audio_games) {
+        if !(s.auto_wall || s.auto_game || s.audio_games) {
             self.audio.sync(false);
             return self.transition(None, s, area);
         }
@@ -190,7 +183,7 @@ impl Profiles {
                         .layouts
                         .contains_key(&format!("game:{}", game.to_lowercase()))),
         );
-        let target = map.target(s, &game, if t.playing { &t.artist } else { "" }, &self.wall);
+        let target = map.target(s, &game, &self.wall);
         self.transition(target, s, area)
     }
     fn transition(&mut self, target: Option<String>, s: &mut Settings, area: Rect) -> bool {
@@ -233,7 +226,7 @@ fn restore_field(current: &mut Value, set: &Value, before: &Value) {
 }
 pub fn bench(cfg: Settings) -> Result<String, String> {
     let f = crate::draw::Fonts::load().ok_or("Шрифты недоступны")?;
-    crate::palette::select(&cfg, None, None);
+    crate::palette::select(&cfg, None);
     let mut times = Vec::new();
     for i in 0..44 {
         let now = Instant::now();
@@ -255,20 +248,19 @@ fn priority_restore_and_user_change() {
     let mut p = Profiles::default();
     let mut m = Map::default();
     s.auto_wall = true;
-    s.auto_artist = true;
     s.auto_game = true;
     let mut alt = s.clone();
     alt.radius = 12;
     alt.gradient = vec![[1, 2, 3], [4, 5, 6]];
-    for k in ["wall:a", "artist:b", "game:c"] {
+    for k in ["wall:a", "game:c"] {
         m.layouts.insert(
             k.into(),
             serde_json::from_slice(&settings_ui::capture_layout(&alt, area)).unwrap(),
         );
     }
-    let key = m.target(&s, "C", "b", "a");
+    let key = m.target(&s, "C", "a");
     assert_eq!(key.as_deref(), Some("game:c"));
-    assert_eq!(m.target(&s, "d", "B", "a").as_deref(), Some("artist:b"));
+    assert_eq!(m.target(&s, "d", "a").as_deref(), Some("wall:a"));
     p.map = Some(m);
     assert!(p.transition(key, &mut s, area));
     assert_eq!(s.gradient, alt.gradient);

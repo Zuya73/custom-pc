@@ -7,7 +7,7 @@ use windows_sys::Win32::{
     Foundation::CloseHandle, System::Threading::*, UI::WindowsAndMessaging::*,
 };
 
-pub const SCENES: [&str; 6] = ["Gaming", "Music", "Work", "Cinema", "Night", "Showcase"];
+pub const SCENES: [&str; 6] = ["Gaming", "Audio", "Work", "Cinema", "Night", "Showcase"];
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Restore {
@@ -21,11 +21,11 @@ impl Settings {
         // behavior, app associations, permissions or monitor coordinates.
         let (accent, fps, style, hidden, audio, alerts, opacity) = match id {
             0 => (18, 60, 2, [false, false, true, true], false, false, 100),
-            1 => (3, 120, 1, [false, true, true, false], true, true, 95),
+            1 => (3, 120, 1, [false, true, true, true], true, true, 95),
             2 => (1, 60, 0, [false, false, false, true], false, true, 100),
             3 => (20, 30, 0, [true; 4], false, false, 100),
-            4 => (16, 30, 4, [false, true, false, false], true, false, 84),
-            5 => (21, 144, 3, [false; 4], true, true, 95),
+            4 => (16, 30, 4, [false, true, false, true], true, false, 84),
+            5 => (21, 144, 3, [false, false, false, true], true, true, 95),
             _ => return,
         };
         self.accent = accent;
@@ -160,6 +160,6 @@ mod tests {
         s.switch_scene(Some(3));
         s.auto_scenes = false;
         assert!(auto_scene(&mut s));
-        assert_eq!(s.hidden, [false; 4]);
+        assert_eq!(s.hidden, [false, false, false, true]);
     }
 }

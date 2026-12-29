@@ -1,6 +1,8 @@
-//! Settings previews only. No Extras, Layer, time source, player or background sampler.
+//! Settings previews only. No Extras, Layer, time source or background sampler.
 use super::*;
-use crate::{draw, metrics::Memory, music::Track, weather::Forecast};
+#[cfg(test)]
+use crate::draw;
+use crate::{metrics::Memory, weather::Forecast};
 use tiny_skia::PixmapPaint;
 
 fn stats() -> Snapshot {
@@ -53,75 +55,6 @@ fn forecast() -> &'static Forecast {
         .expect("fixed forecast fixture")
     })
 }
-fn player() -> Track {
-    let t = Transform::identity();
-    let mut art = Pixmap::new(58, 58).unwrap();
-    fill(
-        &mut art,
-        &round(0., 0., 58., 58., 9.),
-        &gradient(
-            0.,
-            0.,
-            12.,
-            58.,
-            &[[26, 12, 71, 255], [138, 45, 165, 255], [252, 117, 166, 255]],
-        ),
-        t,
-    );
-    draw::circle(&mut art, 35., 23., 13., [255, 195, 142, 255], t);
-    for j in 0..5 {
-        fill(
-            &mut art,
-            &round(21., 21. + j as f32 * 3., 28., 1. + j as f32 * 0.25, 0.),
-            &solid([175, 54, 149, 255]),
-            t,
-        );
-    }
-    for (n, h) in [17., 8., 25., 11., 16., 6., 10., 15., 20.]
-        .into_iter()
-        .enumerate()
-    {
-        let x = 2. + 6. * n as f32;
-        fill(
-            &mut art,
-            &round(x, 46. - h, 6., h, 0.),
-            &solid([30, 13, 65, 255]),
-            t,
-        );
-        for j in 0..(h as i32 / 4) {
-            fill(
-                &mut art,
-                &round(x + 1., 48. - h + j as f32 * 4., 2., 1., 0.),
-                &solid(ICE),
-                t,
-            )
-        }
-    }
-    for j in 0..3 {
-        fill(
-            &mut art,
-            &round(
-                6. + j as f32 * 6.,
-                47. + j as f32 * 3.,
-                46. - j as f32 * 12.,
-                1.5,
-                0.75,
-            ),
-            &solid([42, 14, 78, 255]),
-            t,
-        );
-    }
-    Track {
-        title: "Ночной экспресс".into(),
-        artist: "Neon Avenue".into(),
-        liked: true,
-        mask: 127,
-        cover: Some(std::rc::Rc::new(art)),
-        progress: Some(475),
-        art: "34226268204b".repeat(98),
-        ..Default::default()
-    }
-}
 fn extra(f: &Fonts, r: Rect, index: usize, stats: &Snapshot) -> Pixmap {
     let mut data = Sample::default();
     let state = State::default();
@@ -169,7 +102,7 @@ fn extra(f: &Fonts, r: Rect, index: usize, stats: &Snapshot) -> Pixmap {
                 [
                     ("Игра", 5640, 384),
                     ("Браузер", 1216, 83),
-                    ("Плеер", 230, 25),
+                    ("Терминал", 230, 25),
                 ]
                 .map(|(name, mib, cpu)| monitor::Row {
                     name: name.into(),
@@ -187,7 +120,7 @@ pub(crate) fn card_sample(f: &Fonts, cfg: &Settings, i: usize) -> Pixmap {
     // Keep the 412x154 desktop layout intact and remove only the transparent
     // top/bottom margins. Per-card opacity normally lives on the native window.
     let mut result = Pixmap::new(412, 150).unwrap();
-    if !crate::config::CARD_IDS.contains(&i) {
+    if i == 3 || !crate::config::CARD_IDS.contains(&i) {
         return result;
     }
     let r = Rect::new(0, 0, 412, 154);
@@ -201,7 +134,6 @@ pub(crate) fn card_sample(f: &Fonts, cfg: &Settings, i: usize) -> Pixmap {
                 }
                 b
             }
-            3 => crate::draw::preview_player(|| fonts.player(r, &player())),
             _ => extra(fonts, r, i - 4, &s),
         }
     });
@@ -280,7 +212,7 @@ mod tests {
     fn preview_switches_are_scoped_to_the_selected_card() {
         let fonts = Fonts::load().unwrap();
         let mut cfg = Settings::new(Rect::new(0, 0, 1920, 1080));
-        let original = [0, 1, 2, 3].map(|i| card_sample(&fonts, &cfg, i));
+        let original = [0, 1, 2].map(|i| card_sample(&fonts, &cfg, i));
         cfg.clock_12h = true;
         let twelve = card_sample(&fonts, &cfg, 0);
         assert_ne!(original[0].data(), twelve.data());
@@ -288,23 +220,16 @@ mod tests {
         let compact = card_sample(&fonts, &cfg, 0);
         assert_ne!(compact.data(), twelve.data());
         cfg.relative_days = true;
-        cfg.hide_cover = true;
         let weather = card_sample(&fonts, &cfg, 2);
-        let music = card_sample(&fonts, &cfg, 3);
         assert_ne!(weather.data(), original[2].data());
-        assert_ne!(music.data(), original[3].data());
         assert_eq!(card_sample(&fonts, &cfg, 1).data(), original[1].data());
         assert_eq!(card_sample(&fonts, &cfg, 0).data(), compact.data());
-        let styled = fonts.for_card(&cfg, 3);
-        let r = Rect::new(0, 0, 412, 154);
-        let mut track = player();
-        let hidden = styled.player(r, &track);
-        track.cover = None;
-        track.art.clear();
-        assert_eq!(hidden.data(), styled.player(r, &track).data());
         if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
             let mut gallery = Pixmap::new(824, 300).unwrap();
-            for (i, p) in [twelve, compact, weather, music].iter().enumerate() {
+            for (i, p) in [twelve, compact, original[2].clone(), weather]
+                .iter()
+                .enumerate()
+            {
                 gallery.draw_pixmap(
                     (i % 2) as i32 * 412,
                     (i / 2) as i32 * 150,
@@ -323,9 +248,9 @@ mod tests {
     fn all_sample_cards_are_distinct_and_respect_opacity() {
         let fonts = Fonts::load().unwrap();
         let mut cfg = Settings::new(Rect::new(0, 0, 1920, 1080));
-        let mut gallery = Pixmap::new(412 * 4, 150 * 4).unwrap();
+        let mut gallery = Pixmap::new(412 * 3, 150 * 5).unwrap();
         let mut previous = Vec::<Pixmap>::new();
-        for id in [12, 14, 18] {
+        for id in [3, 12, 14, 18] {
             assert!(card_sample(&fonts, &cfg, id).data().iter().all(|v| *v == 0));
         }
         for (slot, i) in crate::config::CARD_IDS.into_iter().enumerate() {
@@ -338,8 +263,8 @@ mod tests {
             assert!(faint.pixel(206, 75).unwrap().alpha() < image.pixel(206, 75).unwrap().alpha());
             cfg.widget_alpha[i] = 100;
             gallery.draw_pixmap(
-                slot as i32 % 4 * 412,
-                slot as i32 / 4 * 150,
+                slot as i32 % 3 * 412,
+                slot as i32 / 3 * 150,
                 image.as_ref(),
                 &PixmapPaint::default(),
                 Transform::identity(),

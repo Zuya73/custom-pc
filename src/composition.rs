@@ -17,8 +17,11 @@ pub(super) struct Design {
     eq_y: u8,
     eq_span: u8,
     eq_dashboard: bool,
-    island: bool,
-    song_trail: bool,
+    // Accept old exports while never writing or using retired fields.
+    #[serde(default, skip_serializing, rename = "island")]
+    _legacy_top: bool,
+    #[serde(default, skip_serializing, rename = "song_trail")]
+    _legacy_trail: bool,
     dock_second: bool,
     dock_counts: bool,
     dock_launch: bool,
@@ -36,8 +39,8 @@ impl Design {
             eq_y: s.eq_y,
             eq_span: s.eq_span,
             eq_dashboard: s.eq_dashboard,
-            island: s.island,
-            song_trail: s.song_trail,
+            _legacy_top: false,
+            _legacy_trail: false,
             dock_second: s.dock_second,
             dock_launch: s.dock_launch,
             dock_counts: s.dock_counts,
@@ -64,8 +67,6 @@ impl Design {
         s.eq_y = self.eq_y;
         s.eq_span = self.eq_span;
         s.eq_dashboard = self.eq_dashboard;
-        s.island = self.island;
-        s.song_trail = self.song_trail;
         s.dock_second = self.dock_second;
         s.dock_counts = self.dock_counts;
         s.dock_launch = self.dock_launch;
@@ -78,13 +79,16 @@ macro_rules! layout {
  #[serde(deny_unknown_fields)]
  pub(super) struct Layout {
     #[serde(default)] design:Option<Box<Design>>,
+    #[serde(default,skip_serializing,rename="player_bars")] _legacy_bars:bool,
+    #[serde(default,skip_serializing,rename="music_art")] _legacy_art:u8,
+    #[serde(default,skip_serializing,rename="cover_blur")] _legacy_blur:bool,
     neon_composition:u8, frame:[i32;2], panels:[[i32;2];4], extras:[Option<[i32;2]>;15],
     $($name:$ty),*
  }
  impl Layout{
     pub(super) fn capture(s:&Settings, area:Rect)->Self{
         let origin=|r:Rect|[r.x-area.x,r.y-area.y];
-        Self{neon_composition:1,design:Some(Box::new(Design::capture(s))), frame:[area.w,area.h],panels:s.panels.map(origin),extras:s.extra_pos.map(|r|r.map(origin)),$($name:s.$name),*}
+        Self{neon_composition:1,_legacy_bars:false,_legacy_art:0,_legacy_blur:false,design:Some(Box::new(Design::capture(s))), frame:[area.w,area.h],panels:s.panels.map(origin),extras:s.extra_pos.map(|r|r.map(origin)),$($name:s.$name),*}
     }
     fn copy_fields(&self,s:&mut Settings){$(s.$name=self.$name;)*}
  }
@@ -100,7 +104,7 @@ layout!(
   start_columns:u8,start_scale:u8,start_side:u8,show_weather:bool,
   gauge:bool,metric_order:u8,adaptive_contrast:bool,clock_style:u8,clock_12h:bool,short_date:bool,relative_days:bool,
   animations:bool,motion_speed:u8,motion_curve:u8,halo:u8,focus_border:bool,ambient_edges:bool,
-  player_bars:bool,music_art:u8,cover_blur:bool,music_pulse:bool,bass_cards:bool,
+  music_pulse:bool,bass_cards:bool,
   spectrum_count:u16,spectrum_width:u8,spectrum_gap:u8,spectrum_color:bool,spectrum_rgb:[u8;3],
   spectrum_style:u8,spectrum_height:u8,spectrum_opacity:u8,sensitivity:u8,spectrum_decay:u16,spectrum_auto:bool,eq_gain:[u8;3],
 );
@@ -173,6 +177,15 @@ mod tests {
         let area = Rect::new(0, 0, 1920, 1080);
         let s = Settings::new(area);
         let mut doc = serde_json::to_value(Layout::capture(&s, area)).unwrap();
+        assert!(doc.get("music_art").is_none());
+        assert!(doc["design"].get("island").is_none());
+        doc["music_art"] = 2.into();
+        doc["cover_blur"] = true.into();
+        doc["player_bars"] = true.into();
+        doc["design"]["island"] = true.into();
+        doc["design"]["song_trail"] = true.into();
+        doc["hidden"][3] = false.into();
+        doc["widget_alpha"][3] = 65.into();
         for id in [12, 13, 14, 15, 18] {
             doc["extra"][id - 4] = true.into();
             doc["extras"][id - 4] = serde_json::json!([100, 300]);
@@ -183,6 +196,8 @@ mod tests {
             .unwrap()
             .apply(&s, area)
             .unwrap();
+        assert!(applied.hidden[3]);
+        assert_eq!(applied.widget_alpha[3], s.widget_alpha[3]);
         for id in [12, 14, 18] {
             assert!(!applied.extra[id - 4]);
             assert!(applied.extra_pos[id - 4].is_none());

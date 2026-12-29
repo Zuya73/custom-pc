@@ -18,7 +18,7 @@ const ROW: i32 = 42;
 const MAX: usize = 6;
 
 fn drag_copy(path: PathBuf) {
-    // The modal OLE drag must not stall the dock, player or keyboard handling.
+    // The modal OLE drag must not stall the dock or keyboard handling.
     std::thread::spawn(move || unsafe {
         use windows::{
             core::HSTRING,

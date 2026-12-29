@@ -2085,7 +2085,7 @@ mod tests {
     #[test]
     fn layout_search_keeps_literal_and_command_boundaries() {
         let mut menu = Launcher::new();
-        menu.entries = ["Telegram", "еуду", "Яндекс Музыка"]
+        menu.entries = ["Telegram", "еуду", "Яндекс Погода"]
             .into_iter()
             .map(|name| Entry {
                 name: name.into(),
@@ -2097,7 +2097,7 @@ mod tests {
         menu.filter();
         assert_eq!(menu.results, [1, 0]);
         assert_eq!(menu.query, "ЕУДУ");
-        menu.query = "Zyltrc Vepsrf".into();
+        menu.query = "Zyltrc Gjujlf".into();
         menu.filter();
         assert_eq!(menu.results, [2]);
         menu.query = "/buhs".into();
@@ -2109,7 +2109,7 @@ mod tests {
     fn search_order() {
         assert_eq!(rank("telegram", "telegram"), Some(0));
         assert_eq!(rank("telegram desktop", "tele"), Some(1));
-        assert_eq!(rank("яндекс музыка", "муз"), Some(2));
+        assert_eq!(rank("яндекс погода", "пог"), Some(2));
         assert_eq!(rank("visual studio code", "code vis"), Some(3));
         assert_eq!(rank("telegram", "studio"), None);
     }

@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     config::{Rect, Settings},
-    dock_draw as bar, draw,
+    dock_draw as bar,
     metrics::{Memory, Snapshot},
 };
 use tiny_skia::FilterQuality;
@@ -13,7 +13,7 @@ use tiny_skia::FilterQuality;
 const APPS: [(&str, u32, u8); 16] = [
     ("Браузер", 0xe774, 0),
     ("Проводник", 0xe838, 1),
-    ("Музыка", 0xe8d6, 2),
+    ("Часы", 0xe823, 2),
     ("Сообщения", 0xe8bd, 3),
     ("Фото", 0xeb9f, 4),
     ("Терминал", 0xe756, 5),
@@ -114,7 +114,7 @@ fn taskbar(f: &Fonts, apps: &[App], now: chrono::NaiveDateTime) -> Pixmap {
     composite(&mut b, &bar::thermal(f, [None, Some(62)]), 1252, 0, 1.);
     b
 }
-fn cards(f: &Fonts, b: &mut Pixmap, now: chrono::NaiveDateTime, sky: &Pixmap) {
+fn cards(f: &Fonts, b: &mut Pixmap, now: chrono::NaiveDateTime) {
     let memory = |used, total| Some(Memory { used, total });
     let stats = Snapshot {
         gpu_c: Some(62),
@@ -128,24 +128,8 @@ fn cards(f: &Fonts, b: &mut Pixmap, now: chrono::NaiveDateTime, sky: &Pixmap) {
     let day = |low: i32, high: i32, rain: bool| serde_json::json!({"low":low,"high":high,"rain":rain,"snow":false,"storm":false});
     let weather=serde_json::from_value(serde_json::json!({"at":now,"temp":16,"condition":"Ясно","night":true,"days":[day(12,21,false),day(14,22,false),day(11,19,true)]})).unwrap();
     let r = Rect::new(0, 0, 344, 129);
-    let mut art = Pixmap::new(88, 88).unwrap();
-    composite(&mut art, sky, -119, -19, 0.09);
-    let track = crate::music::Track {
-        title: "Ночной экспресс".into(),
-        artist: "Neon Avenue".into(),
-        playing: true,
-        liked: true,
-        mask: 127,
-        progress: Some(630),
-        cover: Some(std::rc::Rc::new(art)),
-        ..Default::default()
-    };
-    for i in 0..4 {
-        let mut card = if i < 3 {
-            f.card_frame(i, r, stats, Some(&weather), false, Some(now))
-        } else {
-            draw::preview_player(|| f.player(r, &track))
-        };
+    for i in 0..3 {
+        let mut card = f.card_frame(i, r, stats, Some(&weather), false, Some(now));
         if i == 1 {
             f.sample_bars(&mut card, &stats)
         }
@@ -179,7 +163,7 @@ fn desktop_showcase() {
     composite(&mut desktop, &taskbar(&f, &apps[..10], now), 0, 852, 1.);
     let menu = launcher.draw(&f, &apps[..6], Some((304, 156)));
     composite(&mut desktop, &menu, 24, 100, 1.);
-    cards(&f, &mut desktop, now, &sky);
+    cards(&f, &mut desktop, now);
     desktop.save_png(dir.join("desktop.png")).unwrap();
     let mut queries = Pixmap::new(1460, 266).unwrap();
     composite(&mut queries, &sky, -150, -400, 0.72);

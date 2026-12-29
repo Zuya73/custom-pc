@@ -640,10 +640,8 @@ pub(super) fn animate(f: &Fonts, cfg: &Settings, kind: usize, phase: f32) -> Pix
         10 => c.motion(cfg, phase),
         11 => c.magnets(cfg),
         12 => c.zones(cfg),
-        13 => c.music_art(cfg, phase),
         14 => c.bands(cfg, phase),
         15 => c.composition(cfg),
-        16 => c.island(cfg, phase),
         17 => c.location(cfg, phase),
         18 => c.bindings(cfg),
         19 => c.icons(cfg),
@@ -843,71 +841,6 @@ impl Canvas<'_> {
             if cfg.usb_osd { WHITE } else { DIM },
         );
     }
-    fn music_art(&mut self, cfg: &Settings, phase: f32) {
-        self.status(
-            ["Обложка", "Винил", "Кольцо спектра", "Волна"][cfg.music_art as usize],
-            if cfg.music_stage {
-                "Во весь экран"
-            } else {
-                "Карточка"
-            },
-            true,
-        );
-        if cfg.music_stage {
-            self.tile([16., 40., 380., 99.], 11., PANEL);
-        }
-        let x = 75.;
-        let y = 89.;
-        match cfg.music_art {
-            1 => {
-                circle(&mut self.image, x, y, 44., INSET, T);
-                for r in [42., 37., 32., 27.] {
-                    self.outline([x - r, y - r, 2. * r, 2. * r], r);
-                }
-                circle(&mut self.image, x, y, 17., LILAC, T);
-                circle(
-                    &mut self.image,
-                    x + phase.cos() * 10.,
-                    y + phase.sin() * 10.,
-                    3.,
-                    PINK,
-                    T,
-                );
-                circle(&mut self.image, x, y, 3., INSET, T);
-            }
-            2 => {
-                for i in 0..66 {
-                    let a = i as f32 * std::f32::consts::TAU / 66.;
-                    let r = 35. + (a * 7. + phase * 3.).sin() * 4. + (a * 3. - phase).sin() * 4.;
-                    circle(
-                        &mut self.image,
-                        x + r * a.cos(),
-                        y + r * a.sin(),
-                        1.7,
-                        if i < 33 { PINK } else { ICE },
-                        T,
-                    );
-                }
-                circle(&mut self.image, x, y, 21., PANEL, T);
-                self.label("N", x, y, 21., WHITE);
-            }
-            3 => {
-                for i in 0..21 {
-                    let h = 8. + (phase * 3. + i as f32 * 0.45).sin().abs() * 54.;
-                    self.band([x - 42. + i as f32 * 4., y - h / 2., 3., h], 1.5);
-                }
-            }
-            _ => {
-                self.band([32., 46., 86., 86.], 12.);
-                circle(&mut self.image, x, y, 26., PANEL, T);
-                self.label("N", x, y, 24., WHITE);
-            }
-        }
-        self.left("Night Drive", 146., 63., 19., WHITE);
-        self.left("Neon Tokyo", 146., 87., 14., SUB);
-        self.tile([146., 110., 237., 5.], 2.5, PANEL);
-        self.band([146., 110., 107. + (phase * 6.) % 120., 5.], 2.5);
-    }
     fn bands(&mut self, cfg: &Settings, phase: f32) {
         self.status(
             "Усиление спектра",
@@ -961,46 +894,6 @@ impl Canvas<'_> {
     }
 }
 impl Canvas<'_> {
-    fn island(&mut self, cfg: &Settings, phase: f32) {
-        self.status(
-            "Музыка",
-            if cfg.island {
-                "Капсула сверху"
-            } else {
-                "Капсула скрыта"
-            },
-            cfg.island,
-        );
-        let x = if cfg.island { 66. } else { 114. };
-        let y = if cfg.island { 46. } else { 63. };
-        let w = 412. - 2. * x;
-        self.tile([x, y, w, 48.], 23., INSET);
-        self.outline([x, y, w, 48.], 23.);
-        self.band([x + 9., y + 8., 32., 32.], 12.);
-        self.left("Night Drive", x + 53., y + 23., 15., WHITE);
-        if cfg.island {
-            for j in 0..11 {
-                let h = 7. + (j as f32 * 0.75 + phase * 4.).sin().abs() * 14.;
-                self.band([x + w - 76. + j as f32 * 5., y + 24. - h * 0.5, 3., h], 1.5);
-            }
-        }
-        if cfg.song_trail {
-            self.band([x + 30., y + 52., w - 60., 2.], 1.);
-        }
-        if cfg.player_hover {
-            for dir in [-1., 1.] {
-                self.tile([204.5 + dir * 3., y + 61., 3., 12.], 1., LILAC);
-                let x = 206. + dir * 28.;
-                let mut arrow = PathBuilder::new();
-                arrow.move_to(x + dir * 5., y + 67.);
-                arrow.line_to(x - dir * 4., y + 61.);
-                arrow.line_to(x - dir * 4., y + 73.);
-                arrow.close();
-                fill(&mut self.image, &arrow.finish().unwrap(), &solid(LILAC), T);
-                self.tile([x + dir * 6. - 1., y + 61., 2., 12.], 1., LILAC);
-            }
-        }
-    }
     fn location(&mut self, cfg: &Settings, phase: f32) {
         self.status("Эквалайзер", &format!("Ширина {} %", cfg.eq_span), true);
         self.tile([20., 41., 372., 93.], 8., INSET);
@@ -1033,24 +926,20 @@ impl Canvas<'_> {
     }
     fn bindings(&mut self, cfg: &Settings) {
         self.status("Автокомпозиции", "По событию", true);
-        for (i, (title, on)) in [
-            ("Обои", cfg.auto_wall),
-            ("Музыка", cfg.auto_artist),
-            ("Игра", cfg.auto_game),
-        ]
-        .into_iter()
-        .enumerate()
+        for (i, (title, on)) in [("Обои", cfg.auto_wall), ("Игра", cfg.auto_game)]
+            .into_iter()
+            .enumerate()
         {
-            let x = 20. + i as f32 * 126.;
-            self.tile([x, 47., 119., 82.], 11., PANEL);
+            let x = 20. + i as f32 * 190.;
+            self.tile([x, 47., 182., 82.], 11., PANEL);
             if on {
-                self.outline([x, 47., 119., 82.], 11.);
-                self.band([x + 31., 59., 57., 5.], 2.5);
+                self.outline([x, 47., 182., 82.], 11.);
+                self.band([x + 62., 59., 57., 5.], 2.5);
             }
-            self.label(title, x + 59., 82., 15., WHITE);
+            self.label(title, x + 91., 82., 15., WHITE);
             self.label(
                 if on { "Авто" } else { "Вручную" },
-                x + 59.,
+                x + 91.,
                 109.,
                 13.,
                 if on { ICE } else { DIM },
@@ -1075,7 +964,7 @@ impl Canvas<'_> {
         if cfg.folder_peek {
             self.tile([94., 44., 296., 86.], 10., PANEL);
             self.outline([94., 44., 296., 86.], 10.);
-            for (n, title) in ["Фото", "Музыка", "Игры"].iter().enumerate() {
+            for (n, title) in ["Фото", "Проекты", "Игры"].iter().enumerate() {
                 let x = 122. + n as f32 * 93.;
                 self.folder(x, 58., true);
                 self.label(title, x + 19., 108., 13., PALE);
@@ -1121,7 +1010,7 @@ mod tests {
     fn live_previews_reflect_options() {
         let fonts = Fonts::load().unwrap();
         let mut s = Settings::new(crate::config::Rect::new(0, 0, 2560, 1440));
-        for kind in 10..=20 {
+        for kind in [10, 11, 12, 14, 15, 17, 18, 19, 20] {
             let before = animate(&fonts, &s, kind, 0.28);
             match kind {
                 10 => {
@@ -1137,10 +1026,6 @@ mod tests {
                     s.caret_osd = true;
                     s.usb_osd = true;
                 }
-                13 => {
-                    s.music_art = 2;
-                    s.music_stage = true;
-                }
                 14 => {
                     s.spectrum_auto = true;
                     s.eq_gain = [60, 140, 165];
@@ -1148,10 +1033,6 @@ mod tests {
                 15 => {
                     s.extra = [true; 15];
                     s.retire_cards();
-                }
-                16 => {
-                    s.island = true;
-                    s.player_hover = true;
                 }
                 17 => {
                     s.eq_dashboard = true;

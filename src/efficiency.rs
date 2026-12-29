@@ -148,11 +148,11 @@ fn spectrum_resumes_after_focus_geometry_or_timeout() {
 
 #[derive(Default)]
 pub(crate) struct Schedule {
-    pub covered: [bool; 4],
+    pub covered: [bool; 3],
     probe: Option<Instant>,
     brightness: Option<Instant>,
-    next: [Option<Instant>; 4],
-    dirty: [bool; 4],
+    next: [Option<Instant>; 3],
+    dirty: [bool; 3],
 }
 impl Schedule {
     pub fn invalidate(&mut self) {
@@ -162,7 +162,7 @@ impl Schedule {
         self.next.fill(None);
         self.dirty.fill(false);
     }
-    pub fn check(&mut self, cfg: &Settings, widgets: &[Layer; 4]) -> bool {
+    pub fn check(&mut self, cfg: &Settings, widgets: &[Layer; 3]) -> bool {
         let now = Instant::now();
         if self.probe.is_some_and(|p| p > now) {
             return false;
@@ -223,8 +223,8 @@ fn burst_coalescing_and_uncover() {
     assert!(timer.ready(&cfg, 2));
     timer.mark(2);
     assert!(!timer.ready(&cfg, 2));
-    timer.mark(3);
-    assert!(timer.ready(&cfg, 3));
+    timer.mark(1);
+    assert!(timer.ready(&cfg, 1));
     timer.covered[2] = true;
     timer.invalidate();
     timer.mark(2);

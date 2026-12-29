@@ -426,7 +426,7 @@ fn free_slot(cfg: &Settings, area: Rect, index: usize) -> Rect {
         !cfg.panels
             .iter()
             .enumerate()
-            .any(|(i, p)| !cfg.hidden[i] && touches(*p))
+            .any(|(i, p)| i < 3 && !cfg.hidden[i] && touches(*p))
             && !extra_ids()
                 .any(|i| i != index && cfg.extra[i] && cfg.extra_pos[i].is_some_and(touches))
     };
@@ -915,8 +915,10 @@ fn free_slot_avoids_existing_cards() {
         let p = positions[i];
         let r = free_slot(&cfg, area, i);
         assert_eq!(r, p);
-        assert_eq!(r.x, area.right() - 412 * (1 + (4 + slot as i32) / 9));
-        assert_eq!(r.y, ((4 + slot as i32) % 9) * 151);
+        // The three visible desktop cards occupy rows 0–2. Reserved ID 3 takes no space.
+        let cell = 3 + slot as i32;
+        assert_eq!(r.x, area.right() - 412 * (1 + cell / 9));
+        assert_eq!(r.y, (cell % 9) * 151);
         cfg.extra_pos[i] = Some(r);
     }
 }

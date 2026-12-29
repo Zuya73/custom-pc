@@ -235,7 +235,6 @@ const INVALID: Problem = "Релиз неполный или не прошёл �
 const NETWORK: Problem = "Нет ответа от GitHub. Повторите позже";
 const DISK: Problem = "Не удалось записать установщик";
 const VERIFY: Problem = "Файл не прошёл проверку SHA-256";
-const BUSY: Problem = "Закройте вкладки Яндекс Музыки и повторите";
 const RECHECK: Problem = "Релиз изменился. Проверьте обновления снова";
 
 fn inspect(bytes: &[u8]) -> Result<Option<ReleaseInfo>, Problem> {
@@ -316,10 +315,7 @@ impl Job {
                 if latest.as_ref() != Some(chosen) {
                     return Err(RECHECK);
                 }
-                let music = dir.join("neon-music.exe");
-                if music.exists() && OpenOptions::new().write(true).open(music).is_err() {
-                    return Err(BUSY);
-                }
+                // Inno checks legacy file ownership and locks before replacing anything.
                 Ok(Outcome::Ready(stage(chosen, &cache)?))
             }
         }
@@ -527,7 +523,7 @@ mod tests {
             assert!(parse(&candidate).is_none());
         }
         for (field, value) in [
-            ("name", serde_json::json!("neon-music.exe")),
+            ("name", serde_json::json!("unrelated.exe")),
             ("digest", serde_json::Value::Null),
             ("size", serde_json::json!(LIMIT + 1)),
         ] {

@@ -355,10 +355,50 @@ fn spacing_color_and_symmetric_density() {
     }
 }
 
-thread_local! {static SONG:std::cell::Cell<u8>=const{std::cell::Cell::new(0)};}
-pub(crate) fn next_track(s: &Settings) {
-    SONG.set(if s.spectrum_auto {
-        (SONG.get() + 1) % 5
+thread_local! {static OFFSET:std::cell::Cell<u8>=const{std::cell::Cell::new(0)};}
+
+#[derive(Default)]
+pub(crate) struct Rotation {
+    last_signal: Option<std::time::Instant>,
+}
+impl Rotation {
+    // Change style on a fresh burst of system audio, never on a short beat gap.
+    pub fn update(&mut self, s: &Settings, levels: &crate::audio::Levels, now: std::time::Instant) {
+        if !s.spectrum_auto || !s.audio || s.eq_dashboard {
+            self.last_signal = None;
+            OFFSET.set(0);
+        } else if levels.iter().any(|&v| v > 0.02)
+            && self
+                .last_signal
+                .replace(now)
+                .is_some_and(|t| now.duration_since(t) >= std::time::Duration::from_secs(2))
+        {
+            next_mode(s);
+        }
+    }
+}
+#[test]
+fn rotation_waits_for_silence_and_fresh_signal() {
+    use std::time::{Duration, Instant};
+    let mut s = Settings::new(Default::default());
+    s.audio = true;
+    s.spectrum_auto = true;
+    let mut r = Rotation::default();
+    let t = Instant::now();
+    let first = mode(&s);
+    for (n, v) in [(0, 0.5), (1, 0.2), (4, 0.)] {
+        r.update(&s, &[v; crate::audio::BANDS], t + Duration::from_secs(n));
+        assert_eq!(mode(&s), first);
+    }
+    r.update(&s, &[0.2; crate::audio::BANDS], t + Duration::from_secs(5));
+    assert_ne!(mode(&s), first);
+    s.spectrum_auto = false;
+    r.update(&s, &[0.2; crate::audio::BANDS], t + Duration::from_secs(6));
+    assert_eq!(mode(&s), s.spectrum_style);
+}
+fn next_mode(s: &Settings) {
+    OFFSET.set(if s.spectrum_auto {
+        (OFFSET.get() + 1) % 5
     } else {
         0
     })
@@ -368,7 +408,7 @@ pub(crate) fn mode(s: &Settings) -> u8 {
         return 5;
     }
     if s.spectrum_auto {
-        (s.spectrum_style.min(4) + SONG.get()) % 5
+        (s.spectrum_style.min(4) + OFFSET.get()) % 5
     } else {
         s.spectrum_style
     }
@@ -392,7 +432,7 @@ pub(crate) fn balance(levels: &mut crate::audio::Levels, gains: [u8; 3]) {
     }
 }
 #[test]
-fn three_bands_and_track_rotation() {
+fn three_bands_and_mode_rotation() {
     let mut levels = [0.6; crate::audio::BANDS];
     balance(&mut levels, [0, 100, 200]);
     assert_eq!((levels[0], levels[31], levels[67]), (0., 0.6, 1.));
@@ -400,10 +440,10 @@ fn three_bands_and_track_rotation() {
     s.spectrum_auto = true;
     let first = mode(&s);
     for _ in 0..4 {
-        next_track(&s);
+        next_mode(&s);
         assert_ne!(mode(&s), first)
     }
-    next_track(&s);
+    next_mode(&s);
     assert_eq!(mode(&s), first);
 }
 pub(crate) fn bass_peak(levels: &[f32]) -> f32 {

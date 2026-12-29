@@ -7,7 +7,7 @@ Install Neon Tokyo for the current Windows user, or swap back to the last build.
 .EXAMPLE
 .\install.ps1 -Rollback
 .NOTES
-No elevation. Keeps profiles, lyrics, music bridge and settings in place.
+No elevation. Keeps profiles and settings in place.
 -MigrateFrom imports missing settings and profiles only, never executable files.
 A rollback swaps binaries. Existing preferences are preserved; an exact snapshot
 from the previous upgrade is retained as settings.preinstall.json.

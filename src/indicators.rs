@@ -1,9 +1,8 @@
-//! Transient input indicators and EQ controls. No global input hooks.
+//! Transient input indicators. No global input hooks.
 use crate::{
     config::{PanelMode, Rect, Settings},
     draw::{self, Fonts},
     layer::{self, Layer},
-    music::Track,
 };
 use std::time::{Duration, Instant};
 use tiny_skia::{Pixmap, Transform};
@@ -18,11 +17,6 @@ pub struct Indicators {
     badge: Option<Layer>,
     at: Option<(Instant, Rect)>,
     alpha: u8,
-    player: Option<Layer>,
-    controls: Option<(Rect, u8, bool, bool)>,
-    hover: draw::PlayerHover,
-    clean: Option<Pixmap>,
-    last_over: Option<Instant>,
 }
 fn card(w: i32, h: i32) -> Pixmap {
     let mut b = Pixmap::new(w as _, h as _).unwrap();
@@ -40,37 +34,9 @@ fn card(w: i32, h: i32) -> Pixmap {
 fn inside(r: Rect, p: POINT) -> bool {
     p.x >= r.x && p.x < r.right() && p.y >= r.y && p.y < r.bottom()
 }
-fn key_at(r: Rect, p: POINT) -> Option<i32> {
-    inside(r, p)
-        .then_some(p.x - r.x + 72)
-        .filter(|x| [105, 172, 239, 306].iter().any(|k| (k - x).abs() <= 25))
-}
 impl Indicators {
-    pub fn owns(&self, h: HWND) -> bool {
-        self.controls.is_some() && self.player.as_ref().is_some_and(|l| l.hwnd == h)
-    }
-    pub fn press(&self, p: POINT) -> Option<i32> {
-        key_at(self.controls?.0, p)
-    }
-    fn hide_player(&mut self) {
-        if let Some(l) = &mut self.player {
-            l.hide();
-        }
-        self.controls = None;
-        self.hover = Default::default();
-        self.clean = None;
-        self.last_over = None;
-    }
-    pub fn tick(
-        &mut self,
-        c: &Settings,
-        f: &Fonts,
-        shell: &crate::shell::Shell,
-        m: &Track,
-        paused: bool,
-    ) {
+    pub fn tick(&mut self, c: &Settings, f: &Fonts, paused: bool) {
         if paused || c.panel_mode != PanelMode::Custom {
-            self.hide_player();
             self.previous = None;
             self.at = None;
             if let Some(l) = &mut self.badge {
@@ -82,50 +48,6 @@ impl Indicators {
             self.input(c, f);
         } else {
             self.previous = None;
-        }
-        let Some(z) = shell
-            .music_zone
-            .or_else(|| self.controls.map(|k| k.0))
-            .filter(|_| m.mask & 15 != 0 && c.audio)
-        else {
-            self.hide_player();
-            return;
-        };
-        let r = Rect::new(z.x + (z.w - 267) / 2, z.bottom() - 54, 267, 54);
-        let p = layer::cursor();
-        let over = inside(r, p)
-            && unsafe {
-                let h = GetAncestor(WindowFromPoint(p), GA_ROOT);
-                self.owns(h) || shell.spectrum_at(h) || crate::shell::desktop(h)
-            };
-        if over {
-            self.last_over = Some(Instant::now());
-        } else if self
-            .last_over
-            .is_none_or(|t| t.elapsed() > Duration::from_millis(220))
-        {
-            self.hide_player();
-            return;
-        }
-        let state = (r, m.mask, m.playing, m.liked);
-        if self.controls == Some(state) {
-            return;
-        }
-        let l = self
-            .player
-            .get_or_insert_with(|| Layer::new("Neon · Плеер", true));
-        let mut b = card(267, 54);
-
-        draw::player_buttons(&mut b, m, Transform::identity(), true);
-        self.clean = Some(b.clone());
-        self.hover.paint(&mut b, m.mask, true);
-        let opening = self.controls.is_none() && c.animations;
-        if l.upload(r, &b, if opening { 24 } else { 255 }) {
-            l.place(r, HWND_TOPMOST);
-            if opening {
-                l.start_fade();
-            }
-            self.controls = Some(state);
         }
     }
     fn input(&mut self, c: &Settings, f: &Fonts) {
@@ -210,21 +132,6 @@ impl Indicators {
         }
     }
     pub fn animate(&mut self) -> bool {
-        let mut fade = self.player.as_mut().is_some_and(Layer::fade);
-        if let (Some((r, mask, _, _)), Some(l), Some(base)) =
-            (self.controls, &mut self.player, &self.clean)
-        {
-            let p = layer::cursor();
-            let target = key_at(r, p)
-                .filter(|_| unsafe { WindowFromPoint(p) } == l.hwnd)
-                .and_then(|x| draw::PlayerHover::hit(x, 117, mask));
-            if self.hover.update(Instant::now(), target) {
-                let mut b = base.clone();
-                self.hover.paint(&mut b, mask, true);
-                l.upload(r, &b, l.opacity());
-            }
-            fade |= self.hover.moving();
-        }
         if let (Some((t, r)), Some(l)) = (self.at, &mut self.badge) {
             let x = t.elapsed().as_secs_f32();
             if x >= 1.15 {
@@ -247,29 +154,11 @@ impl Indicators {
                         alpha,
                     );
                 }
-                return fade || u < 1.;
+                return u < 1.;
             }
         }
-        fade
+        false
     }
-}
-#[test]
-fn transport_edges() {
-    let r = Rect::new(-200, 104, 267, 54);
-    for i in 0..4 {
-        assert_eq!(
-            key_at(
-                r,
-                POINT {
-                    x: -167 + 67 * i,
-                    y: 117
-                }
-            ),
-            Some(105 + i * 67)
-        );
-    }
-    assert_eq!(key_at(r, POINT { x: -134, y: 130 }), None);
-    assert_eq!(key_at(r, POINT { x: -167, y: 158 }), None);
 }
 
 fn caret_rect(thread: u32, work: Rect) -> Option<Rect> {
