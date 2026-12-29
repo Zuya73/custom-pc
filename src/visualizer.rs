@@ -1,6 +1,40 @@
 use crate::config::Settings;
 use crate::draw::{ICE, LILAC, PINK};
 use tiny_skia::Pixmap;
+// The CPU fallback and GPU share the same five animated stops. Motion is
+// independent of frame rate. A fixed palette remains when motion is disabled.
+pub(crate) fn stops(cfg: &Settings, phase: f32, levels: &[f32]) -> [crate::draw::Ink; 5] {
+    let base = [ICE, LILAC, PINK, LILAC, ICE].map(crate::palette::map);
+    if !cfg.animations || !cfg.music_pulse {
+        return base;
+    }
+    let bass = levels
+        .iter()
+        .take(9)
+        .copied()
+        .fold(0., f32::max)
+        .clamp(0., 1.);
+    let f = phase * 0.68;
+    std::array::from_fn(|i| {
+        let shift = (f + i as f32 * 0.6).sin() * (0.39 + 0.32 * bass);
+        let a = base[i];
+        let b = base[if shift < 0. { (i + 3) % 4 } else { (i + 1) % 4 }];
+        let mut ink = a;
+        for j in 0..3 {
+            ink[j] = (a[j] as f32 + (b[j] as f32 - a[j] as f32) * shift.abs()).round() as u8;
+        }
+        ink
+    })
+}
+#[test]
+fn palette_motion_respects_setting() {
+    let mut c = Settings::new(Default::default());
+    c.music_pulse = true;
+    c.animations = true;
+    assert_ne!(stops(&c, 0., &[1.]), stops(&c, 1., &[1.]));
+    c.music_pulse = false;
+    assert_eq!(stops(&c, 0., &[1.]), stops(&c, 1., &[0.]));
+}
 pub fn spectrum(width: i32, levels: &[f32], cfg: &Settings, phase: f32) -> Pixmap {
     let mut b = Pixmap::new(width as u32, 54).unwrap();
     paint(&mut b, levels, cfg, phase);
@@ -19,7 +53,7 @@ pub fn paint(b: &mut Pixmap, levels: &[f32], cfg: &Settings, phase: f32) {
     let band = |i: usize| {
         (levels[i.saturating_sub(1)] + 2. * levels[i] + levels[(i + 1).min(last)]) * 0.25
     };
-    let palette = [ICE, LILAC, PINK, LILAC, ICE].map(crate::palette::map);
+    let palette = stops(cfg, phase, levels);
     let style = cfg.spectrum_style;
     let phase = if cfg.animations { phase } else { 0. };
     let height_limit = 0.46 * cfg.spectrum_height.clamp(30, 100) as f32;

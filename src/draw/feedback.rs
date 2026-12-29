@@ -1,0 +1,59 @@
+use super::*;
+use crate::config::Settings;
+use std::cell::Cell;
+use std::time::{Duration, Instant};
+
+thread_local! {
+    static BASS:Cell<(Option<Instant>,u8)>=const{Cell::new((None,0))};
+}
+pub(crate) fn alpha(cfg: &Settings, i: usize) -> u8 {
+    let base = (u16::from(cfg.widget_alpha[i].clamp(40, 100)) * 255 + 50) / 100;
+    let attenuation = BASS.get().1;
+    ((base * (255 - u16::from(attenuation)) + 127) / 255) as u8
+}
+// Modulate the already-uploaded premultiplied surface, not the glyphs or cover.
+pub(crate) fn bass(levels: &crate::audio::Levels, cfg: &Settings) -> bool {
+    let (due, last) = BASS.get();
+    if !cfg.bass_cards || !crate::ui::animations_enabled() {
+        BASS.set((None, 0));
+        return last != 0;
+    }
+    let now = Instant::now();
+    if due.is_some_and(|t| t > now) {
+        return false;
+    }
+    let low = levels
+        .iter()
+        .take(10)
+        .copied()
+        .fold(0., f32::max)
+        .clamp(0., 1.);
+    let target = if low > 0.04 {
+        ((1. - low) * 28.).round() as u8
+    } else {
+        0
+    };
+    let next = if target > last {
+        target.min(last + 6)
+    } else {
+        last.saturating_sub(12).max(target)
+    };
+    BASS.set((Some(now + Duration::from_millis(55)), next));
+    last != next
+}
+impl Fonts {
+    pub(crate) fn weight(&self, choice: u8) -> Self {
+        Self {
+            light: if choice == 1 {
+                self.semibold.clone()
+            } else {
+                self.light.clone()
+            },
+            semibold: if choice == 2 {
+                self.light.clone()
+            } else {
+                self.semibold.clone()
+            },
+        }
+    }
+}

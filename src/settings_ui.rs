@@ -21,10 +21,19 @@ mod layout_editor;
 #[path = "theme_file.rs"]
 mod theme_file;
 const W: i32 = 752;
-const H: i32 = 534;
-const ORDER: [usize; 16] = [0, 4, 12, 1, 2, 10, 13, 15, 5, 3, 14, 11, 6, 7, 8, 9];
-const NAV: i32 = 25;
-const TABS: [&str; 16] = [
+const H: i32 = 602;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    SaveWindows,
+    RestoreWindows,
+    LockArt,
+    FolderThemes,
+}
+const ORDER: [usize; 20] = [
+    0, 4, 17, 12, 1, 18, 2, 10, 13, 16, 15, 5, 3, 14, 11, 19, 6, 7, 8, 9,
+];
+const NAV: i32 = 23;
+const TABS: [&str; 20] = [
     "Оформление",
     "Панель задач",
     "Виджеты",
@@ -41,8 +50,12 @@ const TABS: [&str; 16] = [
     "Инструменты",
     "Рабочий стол",
     "Редактор",
+    "Стиль карточек",
+    "Эффекты",
+    "Окна и папки",
+    "Игры и датчики",
 ];
-const HINTS: [&str; 16] = [
+const HINTS: [&str; 20] = [
     "Цвета, анимация и производительность",
     "Ctrl + Alt + Пробел открывает «Пуск» в режиме Neon",
     "Карточки можно перемещать прямо на рабочем столе",
@@ -63,6 +76,10 @@ const HINTS: [&str; 16] = [
     "Сервисы, таймер и быстрый доступ",
     "Системные события и управление ярлыками",
     "Тяните карточку или выберите её и нажмите на пустое место",
+    "Индивидуальные параметры для каждой карточки",
+    "Подсветка, движение и системные звуки Neon",
+    "Сохранённое расположение можно восстановить по команде",
+    "Дополнительные карточки и показатели во время игры",
 ];
 const STYLES: [&str; 5] = ["Зеркало", "Волна", "Спектр", "Частицы", "Сияние"];
 
@@ -70,6 +87,25 @@ const MUTED: Ink = [184, 170, 208, 255];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
+    SyncRefresh,
+    PickCard,
+    Weight,
+    Glow,
+    Alpha,
+    Group,
+    ResetCard,
+    Invoke(Command),
+    DockEffects,
+    FocusBorder,
+    FileShelf,
+    SoundFx,
+    SoundVolume,
+    MusicPulse,
+    BassCards,
+    Explorer,
+    GameHud,
+    SaveGame,
+    ForgetGame,
     DockWidth,
     DockHeight,
     DockMargin,
@@ -144,7 +180,11 @@ enum Control {
 }
 type Row = (&'static str, Action, Control);
 
+#[cfg(test)]
 fn rows(tab: usize, s: &Settings, slot: usize) -> Vec<Row> {
+    rows_for(tab, s, slot, 0)
+}
+fn rows_for(tab: usize, s: &Settings, slot: usize, card: usize) -> Vec<Row> {
     use Action::*;
     use Control::*;
     let mut list = Vec::new();
@@ -161,7 +201,16 @@ fn rows(tab: usize, s: &Settings, slot: usize) -> Vec<Row> {
                 Notifications,
                 Toggle(s.notifications),
             ),
-            ("Частота обновления", Rate, Step(format!("{} FPS", s.fps))),
+            (
+                "Предел частоты кадров",
+                Rate,
+                Step(format!("{} FPS", s.fps)),
+            ),
+            (
+                "Учитывать частоту монитора",
+                SyncRefresh,
+                Toggle(s.sync_refresh),
+            ),
             ("Экономия ресурсов", Economy, Button("30 FPS")),
             ("Сбалансированный режим", Balanced, Button("60 FPS")),
         ]),
@@ -309,6 +358,87 @@ fn rows(tab: usize, s: &Settings, slot: usize) -> Vec<Row> {
             ),
         ]),
         15 => list.push(("Выбранная карточка", EditorCard, Step("—".into()))),
+        16 => list.extend([
+            (
+                "Карточка",
+                PickCard,
+                Step(layout_editor::LABELS[card].into()),
+            ),
+            (
+                "Начертание",
+                Weight,
+                Step(["Исходное", "Полужирное", "Тонкое"][s.widget_font[card] as usize].into()),
+            ),
+            ("Свечение", Glow, Step(format!("{} %", s.widget_glow[card]))),
+            (
+                "Непрозрачность",
+                Alpha,
+                Step(format!("{} %", s.widget_alpha[card])),
+            ),
+            (
+                "Стопка виджетов",
+                Group,
+                Step(if s.stacks[card] == 0 {
+                    "Отдельно".into()
+                } else {
+                    format!("№ {}", s.stacks[card])
+                }),
+            ),
+            ("Стиль этой карточки", ResetCard, Button("Сбросить")),
+        ]),
+        17 => list.extend([
+            ("Эффекты панели", DockEffects, Toggle(s.dock_effects)),
+            (
+                "Подсветка активного окна",
+                FocusBorder,
+                Toggle(s.focus_border),
+            ),
+            ("Пульс в такт музыке", MusicPulse, Toggle(s.music_pulse)),
+            ("Карточки реагируют на бас", BassCards, Toggle(s.bass_cards)),
+            ("Звуки интерфейса", SoundFx, Toggle(s.sound_fx)),
+            (
+                "Громкость звуков Neon",
+                SoundVolume,
+                Step(format!("{} %", s.sound_volume)),
+            ),
+        ]),
+        18 => list.extend([
+            (
+                "Расположение окон",
+                Invoke(Command::SaveWindows),
+                Button("Сохранить окна"),
+            ),
+            (
+                "Последний снимок",
+                Invoke(Command::RestoreWindows),
+                Button("Вернуть окна"),
+            ),
+            ("Полка для файлов", FileShelf, Toggle(s.file_shelf)),
+            (
+                "Фон экрана блокировки",
+                Invoke(Command::LockArt),
+                Button("Обои блокировки"),
+            ),
+            ("Заголовок Проводника", Explorer, Toggle(s.explorer_style)),
+            (
+                "Изменить значок папки",
+                Invoke(Command::FolderThemes),
+                Button("Темы папок"),
+            ),
+        ]),
+        19 => list.extend([
+            ("Процессы", Extra(12), Toggle(s.extra[12])),
+            ("Охлаждение и питание", Extra(13), Toggle(s.extra[13])),
+            ("Игровой отчёт", Extra(14), Toggle(s.extra[14])),
+            ("Игровой режим", GameMode, Toggle(s.game_mode)),
+            ("Игровой HUD", GameHud, Toggle(s.game_hud)),
+            (
+                "Запомнить HUD и режим игры",
+                SaveGame,
+                Button("Выбрать .exe"),
+            ),
+            ("Забыть профиль игры", ForgetGame, Button("Выбрать .exe")),
+        ]),
         10 => list.extend([
             ("Сеть", Extra(0), Toggle(s.extra[0])),
             ("Диски", Extra(1), Toggle(s.extra[1])),
@@ -388,6 +518,8 @@ fn cycle<T: Copy + PartialEq>(choices: &[T], value: T, dir: i32) -> T {
 }
 
 struct Session {
+    command: Option<Command>,
+    card: usize,
     editor: layout_editor::Editor,
     owner: HWND,
     dialog: Option<std::sync::mpsc::Receiver<theme_file::Reply>>,
@@ -400,6 +532,8 @@ struct Session {
 impl Session {
     fn new(cfg: &Settings) -> Self {
         Self {
+            card: 0,
+            command: None,
             editor: Default::default(),
             owner: std::ptr::null_mut(),
             dialog: None,
@@ -434,6 +568,30 @@ impl Session {
             (n as i32 + dir * amount).clamp(min, max) as u8
         };
         match action {
+            Invoke(cmd) => self.command = Some(cmd),
+            SyncRefresh => s.sync_refresh = !s.sync_refresh,
+            DockEffects => s.dock_effects = !s.dock_effects,
+            FocusBorder => s.focus_border = !s.focus_border,
+            MusicPulse => s.music_pulse = !s.music_pulse,
+            BassCards => s.bass_cards = !s.bass_cards,
+            FileShelf => s.file_shelf = !s.file_shelf,
+            Explorer => s.explorer_style = !s.explorer_style,
+            GameHud => s.game_hud = !s.game_hud,
+            SoundFx => s.sound_fx = !s.sound_fx,
+            SoundVolume => s.sound_volume = step(s.sound_volume, 5, 0, 100),
+            PickCard => self.card = (self.card as i32 + dir).rem_euclid(19) as usize,
+            Weight => {
+                s.widget_font[self.card] =
+                    (s.widget_font[self.card] as i32 + dir).rem_euclid(3) as u8
+            }
+            Glow => s.widget_glow[self.card] = step(s.widget_glow[self.card], 5, 0, 100),
+            Alpha => s.widget_alpha[self.card] = step(s.widget_alpha[self.card], 5, 40, 100),
+            Group => s.stacks[self.card] = (s.stacks[self.card] as i32 + dir).rem_euclid(5) as u8,
+            ResetCard => {
+                s.widget_alpha[self.card] = 100;
+                s.widget_font[self.card] = 0;
+                s.widget_glow[self.card] = 0;
+            }
             DockWidth => s.dock_width = (s.dock_width + dir * 2).clamp(38, 58),
             DockHeight => s.dock_height = (s.dock_height + dir).clamp(40, 48),
             DockMargin => s.dock_margin = (s.dock_margin + dir).clamp(0, 28),
@@ -454,6 +612,15 @@ impl Session {
             Unbind => {
                 s.scene_apps[s.scene as usize].clear();
                 self.message = "Привязка удалена";
+            }
+            SaveGame | ForgetGame => {
+                let options = matches!(action, SaveGame).then(|| s.game_defaults());
+                self.dialog = Some(theme_file::start(
+                    self.owner,
+                    theme_file::Request::Game(options),
+                    s,
+                ));
+                self.message = "Выберите .exe игры без запуска";
             }
             Bind => {
                 self.dialog = Some(theme_file::start(self.owner, theme_file::Request::Bind, s));
@@ -843,7 +1010,7 @@ impl View {
             );
             b.draw_pixmap(
                 24,
-                464,
+                532,
                 sample.as_ref(),
                 &tiny_skia::PixmapPaint {
                     opacity: cfg.spectrum_opacity as f32 / 100.,
@@ -853,9 +1020,9 @@ impl View {
                 None,
             );
         } else if cfg.panel_mode == PanelMode::Stock {
-            label(&mut b, f, "Панель Windows", 28, 502, 14., ICE);
+            label(&mut b, f, "Панель Windows", 28, 570, 14., ICE);
         } else {
-            label(&mut b, f, "Сток · Ctrl+Alt+F12", 28, 502, 13., ICE);
+            label(&mut b, f, "Сток · Ctrl+Alt+F12", 28, 570, 13., ICE);
         }
         tile(&mut b, 206, 25, 1, H - 50, [170, 130, 220, 53]);
         label(&mut b, f, TABS[self.tab], 229, 32, 23., WHITE);
@@ -1026,6 +1193,9 @@ impl View {
                 }
             }
         }
+        if self.tab == 16 {
+            layout_editor::preview(&mut b, f, cfg, self.session.card);
+        }
         if self.tab == 15 {
             self.session.editor.draw(&mut b, f, cfg);
         }
@@ -1110,8 +1280,8 @@ impl View {
         }
         if let Some((head, a, bottom)) = info {
             if self.tab == 0 {
-                label(&mut b, f, a, 230, 422, 13., MUTED);
-                label(&mut b, f, bottom, 230, 444, 13., MUTED);
+                label(&mut b, f, a, 230, 486, 13., MUTED);
+                label(&mut b, f, bottom, 230, 511, 13., MUTED);
             } else {
                 tile(&mut b, 225, 360, 505, 98, [46, 34, 65, 136]);
                 label(&mut b, f, head, 240, 381, 15., LILAC);
@@ -1119,7 +1289,7 @@ impl View {
                 label(&mut b, f, bottom, 240, 432, 13., PALE);
             }
         }
-        tile(&mut b, 226, 472, 502, 1, [178, 132, 211, 65]);
+        tile(&mut b, 226, 540, 502, 1, [178, 132, 211, 65]);
         label(
             &mut b,
             f,
@@ -1131,7 +1301,7 @@ impl View {
                 _ => self.session.message,
             },
             231,
-            498,
+            566,
             13.,
             if self.session.confirm.is_some() {
                 PINK
@@ -1139,11 +1309,12 @@ impl View {
                 MUTED
             },
         );
-        label(&mut b, f, "Esc   Закрыть", 638, 498, 13., PALE);
+        label(&mut b, f, "Esc   Закрыть", 638, 566, 13., PALE);
         b
     }
 }
 pub struct Center {
+    frames: layout_editor::Frames,
     window: Layer,
     rect: Rect,
     view: Option<View>,
@@ -1169,6 +1340,7 @@ impl Center {
         }
         Self {
             window,
+            frames: Default::default(),
             rect: Rect::default(),
             view: None,
             last: None,
@@ -1198,6 +1370,12 @@ impl Center {
             }
             v.diag = diag;
         }
+    }
+    pub fn take_command(&mut self) -> Option<Command> {
+        self.view.as_mut()?.session.command.take()
+    }
+    pub fn frame(&mut self, ms: f32) {
+        self.frames.sample(ms);
     }
     pub fn poll(&mut self, cfg: &mut Settings) -> bool {
         use theme_file::Reply;
@@ -1232,6 +1410,16 @@ impl Center {
             Reply::Status(msg) => {
                 v.session.message = msg;
                 false
+            }
+            Reply::Game(path, options) => {
+                let changed = cfg.set_game(&path, options);
+                v.session.message = match (changed, options.is_some()) {
+                    (true, true) => "HUD и режим сохранены для выбранной игры",
+                    (true, false) => "Профиль игры удалён",
+                    (false, true) => "Не удалось сохранить профиль",
+                    (false, false) => "Для этой игры профиль не найден",
+                };
+                changed
             }
             Reply::Bind(path) => {
                 cfg.bind_scene(path);
@@ -1280,8 +1468,11 @@ impl Center {
     }
     fn redraw(&mut self, cfg: &Settings, f: &Fonts) {
         if let Some(view) = self.view.as_ref() {
-            self.displayed = rows(view.tab, cfg, view.session.slot);
-            let img = view.draw(cfg, f, &self.displayed);
+            self.displayed = rows_for(view.tab, cfg, view.session.slot, view.session.card);
+            let mut img = view.draw(cfg, f, &self.displayed);
+            if view.tab == 6 {
+                self.frames.draw(&mut img, f, cfg.fps);
+            }
             self.window.upload(self.rect, &img, self.alpha);
             self.last = Some(cfg.clone());
         }
@@ -1294,7 +1485,7 @@ impl Center {
             SetForegroundWindow(self.window.hwnd);
             SetFocus(self.window.hwnd);
         }
-        let list = rows(v.tab, cfg, v.session.slot);
+        let list = rows_for(v.tab, cfg, v.session.slot, v.session.card);
         if v.tab == 15
             && (v.session.editor.dragging()
                 || layout_editor::contains(p.x - self.rect.x, p.y - self.rect.y))
@@ -1331,7 +1522,7 @@ impl Center {
         let Some(v) = self.view.as_mut() else {
             return false;
         };
-        let list = rows(v.tab, cfg, v.session.slot);
+        let list = rows_for(v.tab, cfg, v.session.slot, v.session.card);
         let mut changed = false;
         match key as u16 {
             VK_ESCAPE => {
@@ -1436,6 +1627,59 @@ impl Center {
 mod tests {
     use super::*;
     #[test]
+    fn custom_style_is_independent_and_commands_are_queued() {
+        let a = Rect::new(0, 0, 1920, 1080);
+        let mut s = Settings::new(a);
+        let mut v = Session::new(&s);
+        assert!(!v.change(&mut s, Action::PickCard, -1, a));
+        assert_eq!(v.card, 18);
+        for (action, dir) in [
+            (Action::Weight, 1),
+            (Action::Group, -1),
+            (Action::Alpha, -1),
+            (Action::Glow, 1),
+        ] {
+            assert!(v.change(&mut s, action, dir, a));
+        }
+        assert_eq!(
+            (
+                s.widget_font[18],
+                s.stacks[18],
+                s.widget_alpha[18],
+                s.widget_glow[18]
+            ),
+            (1, 4, 95, 5)
+        );
+        assert_eq!(
+            (
+                s.widget_font[0],
+                s.stacks[0],
+                s.widget_alpha[0],
+                s.widget_glow[0]
+            ),
+            (0, 0, 100, 0)
+        );
+        assert!(v.change(&mut s, Action::ResetCard, 1, a));
+        assert_eq!(
+            (
+                s.widget_font[18],
+                s.stacks[18],
+                s.widget_alpha[18],
+                s.widget_glow[18]
+            ),
+            (0, 4, 100, 0)
+        );
+        for cmd in [
+            Command::SaveWindows,
+            Command::RestoreWindows,
+            Command::LockArt,
+            Command::FolderThemes,
+        ] {
+            assert!(!v.change(&mut s, Action::Invoke(cmd), 1, a));
+            assert_eq!(v.command.take(), Some(cmd));
+        }
+    }
+    #[test]
     fn cursor_scope_roundtrip() {
         let a = Rect::new(0, 0, 1920, 1080);
         let mut s = Settings::new(a);
@@ -1531,7 +1775,14 @@ mod tests {
             if tab == 6 {
                 v.usage.update();
             }
-            let image = v.draw(&s, &f, &rows(v.tab, &s, v.session.slot));
+            let mut image = v.draw(&s, &f, &rows(v.tab, &s, v.session.slot));
+            if tab == 6 {
+                let mut frames = layout_editor::Frames::default();
+                for i in 0..120 {
+                    frames.sample(8. + (i % 17) as f32);
+                }
+                frames.draw(&mut image, &f, s.fps);
+            }
             assert_eq!(image.width(), W as u32);
             if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
                 image

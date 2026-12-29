@@ -14,6 +14,17 @@ use windows_sys::{
         UI::{Controls::*, WindowsAndMessaging::*},
     },
 };
+fn warning(title: &str) -> bool {
+    [
+        "Закрыть окно",
+        "Завершить работу",
+        "Перезагрузить",
+        "Выйти из Neon",
+        "Удалить",
+    ]
+    .iter()
+    .any(|s| title.starts_with(s))
+}
 fn rgb(c: Ink) -> u32 {
     let [r, g, b, _] = crate::palette::map(c);
     u32::from_le_bytes([r, g, b, 0])
@@ -21,6 +32,8 @@ fn rgb(c: Ink) -> u32 {
 struct Entry {
     title: Vec<u16>,
     shortcut: Vec<u16>,
+    shortcut_width: i32,
+    danger: bool,
     width: u32,
     separator: bool,
 }
@@ -30,13 +43,22 @@ struct Theme {
     bg: HBRUSH,
     selected: HBRUSH,
     line: HBRUSH,
+    accent: HBRUSH,
+    warning: HBRUSH,
     height: u32,
 }
 thread_local! {static THEME:RefCell<Option<Theme>>=const{RefCell::new(None)};}
 impl Drop for Theme {
     fn drop(&mut self) {
         unsafe {
-            for h in [self.bg, self.selected, self.line, self.font] {
+            for h in [
+                self.bg,
+                self.selected,
+                self.line,
+                self.font,
+                self.accent,
+                self.warning,
+            ] {
                 if !h.is_null() {
                     DeleteObject(h);
                 }
@@ -49,7 +71,7 @@ impl Theme {
         let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(owner).clamp(96, 192);
         let count = GetMenuItemCount(menu).max(1) as u32;
         let h = (crate::layer::area().h as u32).saturating_sub(56) / count;
-        let height = (32 * dpi / 96).min(h).max(21);
+        let height = (35 * dpi / 96).min(h).max(21);
         Self {
             entries: Vec::new(),
             height,
@@ -72,6 +94,8 @@ impl Theme {
             bg: CreateSolidBrush(rgb([25, 17, 38, 255])),
             selected: CreateSolidBrush(rgb([71, 46, 99, 255])),
             line: CreateSolidBrush(rgb([75, 52, 94, 255])),
+            accent: CreateSolidBrush(rgb(LILAC)),
+            warning: CreateSolidBrush(rgb(PINK)),
         }
     }
     unsafe fn skin(&mut self, menu: HMENU, dc: HDC) {
@@ -97,11 +121,18 @@ impl Theme {
             let title = parts.next().unwrap_or_default().to_vec();
             let shortcut = parts.next().unwrap_or_default().to_vec();
             let mut size: SIZE = mem::zeroed();
-            GetTextExtentPoint32W(dc, buf.as_ptr(), len as i32, &mut size);
+            GetTextExtentPoint32W(dc, title.as_ptr(), title.len() as i32, &mut size);
+            let mut short: SIZE = mem::zeroed();
+            if !shortcut.is_empty() {
+                GetTextExtentPoint32W(dc, shortcut.as_ptr(), shortcut.len() as i32, &mut short);
+            }
+            let danger = warning(&String::from_utf16_lossy(&title));
             self.entries.push(Entry {
                 title,
                 shortcut,
-                width: (size.cx.max(0) as u32 + 78).max(155),
+                shortcut_width: short.cx.max(0),
+                danger,
+                width: ((size.cx + short.cx).max(0) as u32 + 82).max(164),
                 separator: info.fType & MFT_SEPARATOR != 0,
             });
             info.fMask = MIIM_FTYPE | MIIM_DATA;
@@ -123,14 +154,24 @@ impl Theme {
             FillRect(dc, &r, self.line);
         } else {
             let disabled = item.itemState & (ODS_DISABLED | ODS_GRAYED) != 0;
-            if item.itemState & ODS_SELECTED != 0 && !disabled {
+            let selected = item.itemState & ODS_SELECTED != 0 && !disabled;
+            if selected {
                 r.left += 3;
                 r.right -= 3;
                 r.top += 1;
                 r.bottom -= 1;
                 SelectObject(dc, self.selected);
                 SelectObject(dc, GetStockObject(NULL_PEN));
-                RoundRect(dc, r.left, r.top, r.right, r.bottom, 12, 12);
+                RoundRect(dc, r.left, r.top, r.right, r.bottom, 14, 14);
+                SelectObject(
+                    dc,
+                    if row.danger {
+                        self.warning
+                    } else {
+                        self.accent
+                    },
+                );
+                RoundRect(dc, r.left + 2, r.top + 5, r.left + 5, r.bottom - 5, 3, 3);
                 r = item.rcItem;
             }
             SelectObject(dc, self.font);
@@ -138,19 +179,34 @@ impl Theme {
             let format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
             if item.itemState & ODS_CHECKED != 0 {
                 let mut mark = r;
-                mark.left += 9;
+                mark.left += 12;
                 SetTextColor(dc, rgb(PINK));
                 DrawTextW(dc, w!("●"), 1, &mut mark, format);
             }
-            r.left += 28;
+            r.left += 31;
             r.right -= 22;
-            SetTextColor(dc, rgb(if disabled { [178, 162, 200, 255] } else { PALE }));
+            let mut title = r;
+            if row.shortcut_width > 0 {
+                title.right -= row.shortcut_width + 14;
+            }
+            SetTextColor(
+                dc,
+                rgb(if disabled {
+                    [178, 162, 200, 255]
+                } else if row.danger {
+                    PINK
+                } else if selected {
+                    crate::draw::WHITE
+                } else {
+                    PALE
+                }),
+            );
             DrawTextW(
                 dc,
                 row.title.as_ptr(),
                 row.title.len() as i32,
-                &mut r,
-                format,
+                &mut title,
+                format | DT_END_ELLIPSIS,
             );
             if !row.shortcut.is_empty() {
                 SetTextColor(dc, rgb(LILAC));

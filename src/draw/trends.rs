@@ -1,6 +1,10 @@
 use super::*;
 
 pub(super) fn thermal(fonts: &Fonts, b: &mut Pixmap, sample: &crate::metrics::Snapshot) {
+    let head = sample.thermal.0[59];
+    if HEAD.get().0 != head {
+        HEAD.set((head, Some(std::time::Instant::now())))
+    }
     let s = b.width() as f32 / 412.;
     let t = Transform::from_scale(s, b.height() as f32 / 154.);
     let label = |b: &mut Pixmap, txt: &str, x: f32, y: f32, size: f32, c| {
@@ -141,6 +145,81 @@ pub(super) fn week(fonts: &Fonts, b: &mut Pixmap, f: &Forecast, offline: bool) {
                     line(b, &drop.finish().unwrap(), &solid(color), 1.6, t);
                 }
             }
+        }
+    }
+}
+
+thread_local! {static HEAD:std::cell::Cell<([u8;3],Option<std::time::Instant>)>=const{std::cell::Cell::new(([0;3],None))};}
+pub(super) fn thermal_head(b: &mut Pixmap) {
+    let (head, at) = HEAD.get();
+    let Some(at) = at else { return };
+    let k = at.elapsed().as_secs_f32() / 0.32;
+    if k >= 1. || !crate::ui::animations_enabled() {
+        return;
+    }
+    let t = Transform::from_scale(b.width() as f32 / 412., b.height() as f32 / 154.);
+    for (j, p) in head.into_iter().enumerate() {
+        if p == 0 {
+            continue;
+        }
+        let h = 2. + 0.19 * (i32::from(p) - 41).clamp(0, 100) as f32;
+        let y = 63.5 + 35. * j as f32 - h * (1. - (1. - k).powi(3));
+        let mut ink = [ICE, LILAC, PINK][j];
+        ink[3] = ((1. - k) * 220.) as u8;
+        circle(b, 303.7, y, 3.8, ink, t);
+    }
+}
+pub(super) fn rain(fonts: &Fonts, b: &mut Pixmap, f: &Forecast, offline: bool) {
+    let s = b.width() as f32 / 412.;
+    let t = Transform::from_scale(s, b.height() as f32 / 154.);
+    let label = |b: &mut Pixmap, txt: &str, x: f32, y: f32, size: f32, c| {
+        text(b, &fonts.semibold, txt, (x * s, y * s), size * s, 0., c)
+    };
+    label(b, "Осадки", 65., 26., 17., WHITE);
+    if offline {
+        label(
+            b,
+            &format!("кэш {}", f.at.format("%H:%M")),
+            206.,
+            26.,
+            12.,
+            PINK,
+        );
+    }
+    label(b, "По часам   ›", 327., 26., 14., LILAC);
+    if f.details.hours.is_empty() {
+        label(b, "Нет почасового прогноза", 206., 94., 16., PALE);
+        return;
+    }
+    for (i, (hour, _, percent)) in f.details.hours.iter().take(6).enumerate() {
+        let x = 51. + i as f32 * 62.;
+        label(b, &format!("{hour:02}:00"), x, 126., 13., PALE);
+        fill(
+            b,
+            &round(x - 16., 63., 32., 47., 6.),
+            &solid([132, 116, 188, 47]),
+            t,
+        );
+        if let Some(v) = percent.filter(|n| *n <= 100) {
+            if v > 0 {
+                let h = (47. * v as f32 / 100.).max(2.);
+                fill(
+                    b,
+                    &round(x - 16., 110. - h, 32., h, 6.),
+                    &gradient(0., 110., 0., -47., &[ICE, LILAC, PINK]),
+                    t,
+                );
+            }
+            label(
+                b,
+                &format!("{v}%"),
+                x,
+                50.,
+                15.,
+                if v >= 70 { PINK } else { ICE },
+            );
+        } else {
+            label(b, "—", x, 50., 15., LILAC);
         }
     }
 }

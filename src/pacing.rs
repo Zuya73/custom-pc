@@ -145,3 +145,34 @@ fn frame_timing() {
         stats(&format!("timer {fps}"), &mut times);
     }
 }
+
+// Refresh the primary display rate only on startup and WM_DISPLAYCHANGE.
+// Respect a lower frame budget even on high-refresh screens.
+pub fn desktop_hz() -> u32 {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    unsafe {
+        let mut mode: DEVMODEW = std::mem::zeroed();
+        mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) != 0
+            && (24..=1000).contains(&mode.dmDisplayFrequency)
+        {
+            mode.dmDisplayFrequency
+        } else {
+            165
+        }
+    }
+}
+pub fn frame_period(limit: u32, hz: u32, sync: bool) -> Duration {
+    if sync {
+        Duration::from_secs_f64(1. / limit.clamp(30, 165).min(hz.clamp(24, 1000)) as f64)
+    } else {
+        period(limit)
+    }
+}
+#[test]
+fn refresh_rate_budget() {
+    assert_eq!(frame_period(165, 60, true), period(60));
+    assert_eq!(frame_period(90, 144, true), period(90));
+    assert_eq!(frame_period(165, 60, false), period(165));
+    println!("Display {} Hz", desktop_hz());
+}

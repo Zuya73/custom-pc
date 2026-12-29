@@ -2,6 +2,8 @@
 // Never hide, resize or clip Explorer in custom mode.
 #[path = "dock_flyout.rs"]
 mod flyout;
+#[path = "dock_gallery.rs"]
+mod gallery;
 #[path = "dock_preview.rs"]
 pub(crate) mod preview;
 use crate::{
@@ -280,9 +282,11 @@ pub struct Dock {
     overflow: crate::overflow::Popup,
     expanded: bool,
     tip: Layer,
-    preview: preview::Preview,
+    preview: gallery::Gallery,
+    effects: bool,
     flyout: flyout::Flyout,
     grab: Option<(HWND, usize, bool)>,
+    original_slot: usize,
     apps: Apps,
     launcher: Launcher,
     geo: Geometry,
@@ -334,9 +338,11 @@ impl Dock {
             overflow: crate::overflow::Popup::new(),
             expanded: false,
             tip: Layer::new("Neon · Метка", false),
-            preview: preview::Preview::new(),
+            preview: Default::default(),
+            effects: true,
             flyout: flyout::Flyout::new(),
             grab: None,
+            original_slot: 0,
             apps: Apps::new(),
             launcher,
             geo: Geometry::default(),
@@ -365,6 +371,22 @@ impl Dock {
     }
     pub fn configure(&mut self, cfg: &crate::config::Settings) {
         self.geo = Geometry::from_cfg(cfg);
+        self.effects = cfg.dock_effects;
+    }
+    pub fn confirm_power(&mut self, action: usize, fonts: &Fonts) {
+        if !(28..=30).contains(&action) {
+            return;
+        }
+        if !self.enabled {
+            crate::ui::power_action(action);
+            return;
+        }
+        if !self.open {
+            self.toggle(false, fonts);
+        }
+        self.launcher.confirm_power(action);
+        self.menu_dirty = true;
+        self.paint_menu(fonts);
     }
     pub fn outputs(&mut self) {
         if self.enabled {
@@ -428,10 +450,11 @@ impl Dock {
             return;
         }
         self.open = false;
+        crate::feedback::play(crate::feedback::Cue::Close);
         self.opening = false;
         self.dirty = true;
         self.changed = Instant::now();
-        self.closing = crate::ui::animations_enabled();
+        self.closing = self.effects && crate::ui::animations_enabled();
         if !self.closing {
             self.glass.hide();
             self.menu.hide()
@@ -453,12 +476,15 @@ impl Dock {
         self.closing = false;
         self.menu_dirty = true;
         self.changed = Instant::now();
-        self.opening = crate::ui::animations_enabled();
+        self.opening = self.effects && crate::ui::animations_enabled();
         self.preview.hide();
         self.tip.hide();
         self.shown_tip = false;
         self.dirty = true;
         self.paint_menu(fonts);
+        if visible(self.menu.hwnd) {
+            crate::feedback::play(crate::feedback::Cue::Open);
+        }
         unsafe {
             self.initial_focus = GetForegroundWindow();
             SetForegroundWindow(self.menu.hwnd);
@@ -480,11 +506,7 @@ impl Dock {
                 self.preview.hide();
                 self.tip.hide();
             } else if matches!(key, 0x21 | 0x22) {
-                if let Some(Hit::Dock(i)) = self.hover {
-                    if let Some(app) = i.checked_sub(2).and_then(|i| self.apps.list().get(i)) {
-                        self.preview.cycle(app, key == 0x21);
-                    }
-                }
+                self.preview.cycle(key == 0x21);
             }
             return;
         }
@@ -537,12 +559,26 @@ impl Dock {
         }
     }
     pub fn down(&mut self, h: HWND, p: POINT) {
+        if self.preview.owns(h) {
+            self.preview.down(p);
+            return;
+        }
+        if self.is_menu(h) && self.open {
+            if let Some(r) = bounds(h) {
+                let (x, y) = menu_point(r, p);
+                self.launcher.press(x, y);
+            }
+        }
         self.flyout.down(h, p);
         if !self.enabled {
             return;
         }
         if let Some(i) = self.slot(h, p) {
+            self.original_slot = i;
             self.grab = Some((h, i, false));
+            if self.open {
+                self.launcher.drag_state(true);
+            }
             unsafe {
                 SetCapture(h);
             }
@@ -564,6 +600,9 @@ impl Dock {
         }
     }
     pub fn up(&mut self) {
+        self.launcher.release();
+        self.launcher.drag_state(false);
+        self.preview.up();
         self.flyout.up();
         if let Some((h, _, changed)) = self.grab.take() {
             if changed {
@@ -579,15 +618,12 @@ impl Dock {
     }
     pub fn click(&mut self, h: HWND, p: POINT, fonts: &Fonts) {
         if self.preview.owns(h) {
-            let source = self.preview.source();
-            let valid = self
-                .preview_app()
-                .and_then(|a| a.preview_target(source))
-                .is_some();
-            self.preview.hide();
-            self.tip.hide();
-            if valid {
-                dock_apps::focus(source);
+            if let Some(Hit::Dock(i)) = self.hover {
+                if let Some(app) = i.checked_sub(2).and_then(|i| self.apps.list().get(i)) {
+                    if self.preview.click(p, app) {
+                        self.notify("Windows не приняла запрос на закрытие окна");
+                    }
+                }
             }
             return;
         }
@@ -599,6 +635,33 @@ impl Dock {
             self.overflow.hide();
         }
         if let Some((owner, i, moved)) = self.grab {
+            if self.open && owner == h {
+                if let Some(group) = bounds(self.menu.hwnd).and_then(|r| {
+                    let (x, y) = menu_point(r, p);
+                    self.launcher.group_at(x, y)
+                }) {
+                    let saved = self
+                        .apps
+                        .list()
+                        .get(i)
+                        .is_some_and(|app| dock_apps::groups::assign(app, group));
+                    if moved {
+                        self.apps.reorder(i, self.original_slot);
+                        self.motion.icons_changed();
+                        self.dirty = true;
+                    }
+                    if saved {
+                        self.launcher
+                            .after_drop(group, self.original_slot, self.apps.list());
+                        crate::feedback::play(crate::feedback::Cue::Tap);
+                    } else {
+                        self.notify("Не удалось сохранить группу");
+                    }
+                    self.menu_dirty = true;
+                    self.up();
+                    return;
+                }
+            }
             if owner != h || moved || self.slot(h, p) != Some(i) {
                 return;
             }
@@ -659,7 +722,7 @@ impl Dock {
         if self.preview.owns(h) {
             let target = self
                 .preview_app()
-                .and_then(|a| a.preview_target(self.preview.source()));
+                .and_then(|a| a.preview_target(self.preview.target(cursor(), a)?));
             self.preview.hide();
             self.tip.hide();
             if let Some(a) = target {
@@ -675,6 +738,7 @@ impl Dock {
         }
         self.overflow.hide();
         if self.is_menu(h) && self.open {
+            self.menu_dirty = true;
             let p = cursor();
             if let Some(r) = bounds(h) {
                 let (x, y) = menu_point(r, p);
@@ -880,10 +944,9 @@ impl Dock {
                 }
                 self.dirty = true;
                 self.menu_dirty = true;
-                let keep = !self.preview.source().is_null()
-                    && self
-                        .preview_app()
-                        .is_some_and(|app| app.matches_preview(self.preview.source()));
+                let keep = self
+                    .preview_app()
+                    .is_some_and(|app| self.preview.matches(app));
                 if !keep {
                     self.shown_tip = false;
                     self.preview.hide();
@@ -913,6 +976,7 @@ impl Dock {
             self.slide = (!reset
                 && from.abs_diff(next.dock) <= 88
                 && from + next.logical_width - 2 * next.dock <= next.tray
+                && self.effects
                 && crate::ui::animations_enabled())
             .then_some((n, from, next.dock));
             self.layout = next;
@@ -992,7 +1056,10 @@ impl Dock {
             }
         }
         let k = (self.hov_time.elapsed().as_secs_f32() / 0.14).min(1.);
-        let animate = crate::ui::animations_enabled();
+        let animate = self.effects && crate::ui::animations_enabled();
+        self.motion.set_effects(animate);
+        let menu_animating = self.open && self.launcher.animate(self.menu_mouse, animate);
+        self.menu_dirty |= menu_animating;
         let tracking =
             self.motion
                 .activity(&self.apps.list()[..self.layout.count], self.open, animate);
@@ -1039,43 +1106,38 @@ impl Dock {
             && self.hov_time.elapsed().as_millis() > 440
         {
             if let Some(label) = h.and_then(|hit| self.label(hit)) {
-                let group_hint;
-                let label = if self.preview_app().is_some_and(|a| a.group_count() > 1) {
-                    group_hint = format!("{label}  ·  Колесо: окна");
-                    group_hint.as_str()
-                } else {
-                    label
-                };
-                let img = art::tip(fonts, label);
-                let w = self.layout.px(img.width() as i32);
-                let tip = Rect::new(
-                    (p.x - w / 2).clamp(r.x, r.right() - w),
-                    r.y - self.layout.px(42),
-                    w,
-                    self.layout.px(36),
-                );
+                let label = label.to_owned();
                 if let Some(Hit::Dock(i)) = h {
-                    if let Some(src) = i
-                        .checked_sub(2)
-                        .and_then(|i| self.apps.list().get(i))
-                        .and_then(|a| a.source())
-                    {
-                        self.preview.show(src, p.x, tip.y - self.layout.px(4), r.h);
+                    if let Some(app) = i.checked_sub(2).and_then(|i| self.apps.list().get(i)) {
+                        if self.preview.show(app, p.x, r, fonts, animate) {
+                            self.shown_tip = true;
+                        }
                     }
                 }
-                let fade = crate::ui::animations_enabled();
-                self.tip
-                    .upload(tip, &fit_image(img, tip), if fade { 24 } else { 255 });
-                if fade {
-                    self.tip.start_fade();
+                if !self.shown_tip {
+                    let img = art::tip(fonts, &label);
+                    let w = self.layout.px(img.width() as i32);
+                    let tip = Rect::new(
+                        (p.x - w / 2).clamp(r.x, r.right() - w),
+                        r.y - self.layout.px(42),
+                        w,
+                        self.layout.px(36),
+                    );
+                    let fade = animate;
+                    self.tip
+                        .upload(tip, &fit_image(img, tip), if fade { 24 } else { 255 });
+                    if fade {
+                        self.tip.start_fade();
+                    }
+                    self.tip.place(tip, HWND_TOPMOST);
+                    self.shown_tip = true;
                 }
-                self.tip.place(tip, HWND_TOPMOST);
-                self.shown_tip = true;
             }
         }
-        let preview_fade = self.preview.animate();
+        let preview_fade = self.preview.animate(fonts, p);
         let tip_fade = self.tip.fade();
-        preview_fade
+        menu_animating
+            || preview_fade
             || tip_fade
             || tray_fading
             || animating
@@ -1487,6 +1549,7 @@ impl Dock {
 }
 #[derive(Default)]
 pub struct Others {
+    effects: bool,
     geo: Geometry,
     bars: Vec<Dock>,
     check: Option<Instant>,
@@ -1494,6 +1557,7 @@ pub struct Others {
 impl Others {
     pub fn configure(&mut self, cfg: &crate::config::Settings) {
         self.geo = Geometry::from_cfg(cfg);
+        self.effects = cfg.dock_effects;
     }
     pub fn sync(&mut self, active: bool, acrylic: bool, weather: Option<&Forecast>) {
         if !active {
@@ -1535,6 +1599,7 @@ impl Others {
             });
         }
         for d in &mut self.bars {
+            d.effects = self.effects;
             d.geo = self.geo;
             d.acrylic = acrylic;
             d.tick_on(d.host, weather);

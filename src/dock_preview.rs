@@ -5,8 +5,7 @@ use windows_sys::Win32::Graphics::Dwm::*;
 pub struct Preview {
     host: HWND,
     source: HWND,
-    anchor: (i32, i32, i32),
-    rect: Rect,
+
     opened: Option<Instant>,
     thumbnail: isize,
 }
@@ -15,12 +14,12 @@ impl Preview {
         Self {
             host: null_mut(),
             source: null_mut(),
-            rect: Rect::default(),
-            anchor: (0, 0, 0),
+
             opened: None,
             thumbnail: 0,
         }
     }
+
     pub fn owns(&self, h: HWND) -> bool {
         !h.is_null() && self.host == h && self.thumbnail != 0
     }
@@ -45,19 +44,7 @@ impl Preview {
     pub fn source(&self) -> HWND {
         self.source
     }
-    pub fn tracks(&self, p: POINT, bar: Rect) -> bool {
-        if self.thumbnail == 0 {
-            return false;
-        }
-        let r = self.rect;
-        p.x >= r.x && p.x < r.right() && p.y >= r.y && p.y < bar.y
-    }
-    pub fn cycle(&mut self, app: &dock_apps::App, back: bool) {
-        if let Some(next) = app.preview_neighbor(self.source, back) {
-            let (x, y, h) = self.anchor;
-            self.show(next, x, y, h);
-        }
-    }
+
     pub fn animate(&mut self) -> bool {
         let Some(t) = self.opened else { return false };
         let u = (t.elapsed().as_secs_f32() / 0.15).min(1.);
@@ -88,6 +75,22 @@ impl Preview {
         }
     }
     pub fn show(&mut self, source: HWND, x: i32, bottom: i32, bar_height: i32) -> bool {
+        self.show_with_effects(
+            source,
+            x,
+            bottom,
+            bar_height,
+            crate::ui::animations_enabled(),
+        )
+    }
+    pub fn show_with_effects(
+        &mut self,
+        source: HWND,
+        x: i32,
+        bottom: i32,
+        bar_height: i32,
+        effects: bool,
+    ) -> bool {
         self.hide();
         unsafe {
             if self.host.is_null() {
@@ -134,11 +137,7 @@ impl Preview {
                     right: width,
                     bottom: height,
                 },
-                opacity: if crate::ui::animations_enabled() {
-                    40
-                } else {
-                    255
-                },
+                opacity: if effects { 40 } else { 255 },
                 fVisible: 1,
                 ..std::mem::zeroed()
             };
@@ -162,10 +161,10 @@ impl Preview {
                 self.hide();
                 return false;
             }
-            self.anchor = (x, bottom, bar_height);
+
             self.source = source;
-            self.rect = bounds(self.host).unwrap_or_default();
-            self.opened = crate::ui::animations_enabled().then(Instant::now);
+
+            self.opened = effects.then(Instant::now);
             true
         }
     }
@@ -186,11 +185,11 @@ impl Drop for Preview {
 fn thumbnail_lifecycle() {
     let _ = register(Some(DefWindowProcW));
     let mut source = Layer::new("Neon · Test", false);
-    let r = Rect::new(-900, -900, 108, 76);
+    let r = Rect::new(-20000, -20000, 108, 76);
     assert!(source.upload(r, &Pixmap::new(108, 76).unwrap(), 255));
     source.place(r, HWND_BOTTOM);
     let mut preview = Preview::new();
-    assert!(preview.show(source.hwnd, 240, -300, 48));
+    assert!(preview.show(source.hwnd, 240, -19000, 48));
     assert_ne!(preview.thumbnail, 0);
     preview.passive();
     assert_eq!(

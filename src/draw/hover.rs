@@ -8,16 +8,41 @@ use std::time::Instant;
 #[derive(Default)]
 pub(crate) struct PlayerHover {
     target: Option<usize>,
+    heart: Option<(String, bool)>,
+    burst: Option<Instant>,
+    progress: f32,
     strength: [f32; 6],
     transition: Option<(Instant, [f32; 6])>,
     scratch: Option<Pixmap>,
 }
 impl PlayerHover {
+    pub fn liked(&mut self, liked: bool, key: &str, now: Instant) {
+        if let Some((old, value)) = &mut self.heart {
+            if old == key {
+                if liked != *value {
+                    self.burst = (liked && crate::ui::animations_enabled()).then_some(now);
+                    *value = liked;
+                    self.progress = 0.;
+                }
+                return;
+            }
+        }
+        self.heart = Some((key.to_owned(), liked));
+        self.burst = None;
+        self.progress = 0.;
+    }
     pub fn hit(x: i32, y: i32, mask: u8) -> Option<usize> {
         button_at(x, y).filter(|&i| i < 4 || mask & (1 << i) != 0)
     }
     // A rapid change of direction starts at the last displayed intensities.
     pub fn update(&mut self, now: Instant, target: Option<usize>) -> bool {
+        let animating = self.burst.is_some();
+        if let Some(start) = self.burst {
+            self.progress = (now.saturating_duration_since(start).as_secs_f32() / 0.42).min(1.);
+            if self.progress >= 1. {
+                self.burst = None;
+            }
+        }
         if self.target != target {
             self.target = target;
             if !crate::ui::animations_enabled() {
@@ -28,7 +53,7 @@ impl PlayerHover {
             self.transition = Some((now, self.strength));
         }
         let Some((start, from)) = self.transition else {
-            return false;
+            return animating;
         };
         let elapsed = now.saturating_duration_since(start).as_secs_f32();
         let mut moving = false;
@@ -45,7 +70,7 @@ impl PlayerHover {
         true
     }
     pub fn moving(&self) -> bool {
-        self.transition.is_some()
+        self.transition.is_some() || self.burst.is_some()
     }
     pub fn paint(&self, b: &mut Pixmap, mask: u8, compact: bool) {
         let t = if compact {
@@ -53,6 +78,18 @@ impl PlayerHover {
         } else {
             Transform::from_scale(b.width() as f32 / 412., b.height() as f32 / 154.)
         };
+        if self.burst.is_some() && mask & 8 != 0 {
+            let x = if compact { 234. } else { 306. };
+            let y = if compact { 27. } else { 117. };
+            let k = self.progress;
+            for j in 0..10 {
+                let a = std::f32::consts::TAU * j as f32 / 10. + k * 0.36;
+                let r = 11. + (1. - (1. - k).powi(3)) * 13.;
+                let mut ink = if j % 2 == 0 { PINK } else { PALE };
+                ink[3] = ((1. - k) * 255.) as u8;
+                circle(b, x + r * a.cos(), y + r * a.sin(), 2.3 - k * 1.6, ink, t);
+            }
+        }
         for (i, &v) in self.strength.iter().enumerate() {
             let enabled = mask & (1 << i) != 0;
             if v < 0.003 || (i >= 4 && (!enabled || compact)) {
@@ -108,9 +145,9 @@ impl PlayerHover {
         }
     }
     // Keep the clean card intact. A hover never re-rasterizes text or cover art.
-    pub fn upload(&mut self, base: &Pixmap, layer: &mut Layer, r: BoxPx, mask: u8) {
-        if self.strength.iter().all(|&v| v == 0.) {
-            layer.upload(r, base, 255);
+    pub fn upload(&mut self, base: &Pixmap, layer: &mut Layer, r: BoxPx, mask: u8, alpha: u8) {
+        if self.burst.is_none() && self.strength.iter().all(|&v| v == 0.) {
+            layer.upload(r, base, alpha);
             return;
         }
         let mut buf = if let Some(mut buf) = self
@@ -124,7 +161,7 @@ impl PlayerHover {
             base.clone()
         };
         self.paint(&mut buf, mask, false);
-        layer.upload(r, &buf, 255);
+        layer.upload(r, &buf, alpha);
         self.scratch = Some(buf);
     }
 }
@@ -139,6 +176,20 @@ mod tests {
             assert_eq!(PlayerHover::hit(x, 85, 127), None);
             assert_eq!(PlayerHover::hit(x + 28, 117, 127), None);
         }
+    }
+    #[test]
+    fn burst_ends_without_pointer_motion() {
+        let mut h = PlayerHover::default();
+        let now = Instant::now();
+        h.liked(false, "a", now);
+        h.liked(true, "b", now);
+        assert!(!h.moving());
+        h.burst = Some(now);
+        assert!(h.update(now + std::time::Duration::from_millis(100), None));
+        assert!(h.moving());
+        assert!(h.update(now + std::time::Duration::from_millis(450), None));
+        assert!(!h.moving());
+        assert!(!h.update(now + std::time::Duration::from_millis(460), None));
     }
     #[test]
     fn hover_clears_after_rapid_switch() {

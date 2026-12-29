@@ -1,6 +1,6 @@
 use crate::{config::Settings, draw::Ink};
 use std::cell::Cell;
-pub const THEMES: [&str; 23] = [
+pub const THEMES: [&str; 30] = [
     "Neon",
     "Лёд",
     "Закат",
@@ -24,6 +24,13 @@ pub const THEMES: [&str; 23] = [
     "Obsidian",
     "Synthwave",
     "По времени",
+    "Neon Tokyo Pro",
+    "Cyber Ice",
+    "Blackout",
+    "Crimson",
+    "Aurora",
+    "Midnight Gold",
+    "Holographic",
 ];
 // Each set defines a cool highlight, the main accent and a contrasting hot stop.
 const STOPS: [[u32; 3]; THEMES.len()] = [
@@ -50,7 +57,42 @@ const STOPS: [[u32; 3]; THEMES.len()] = [
     [0xdbe6ff, 0x98a6bb, 0xbba7d8],
     [0x4af9ff, 0xc07dff, 0xff61b6],
     [0; 3],
+    [0xa073ff, 0xd18aff, 0xff38ae],
+    [0x44dcff, 0xa0eaff, 0xffffff],
+    [0x90979e, 0xbec5ce, 0xe1e6e9],
+    [0xffb4bd, 0xff7183, 0xff3559],
+    [0x40fada, 0x6ee5ef, 0xb685ff],
+    [0xffefbf, 0xffd364, 0xffac37],
+    [0x67fff1, 0xc0adff, 0xff92d8],
 ];
+// Iridescent stops are limited to accent gradients. Preserve the alpha
+// and layout of photos, dark backgrounds and fades.
+pub fn gradient_inks(inks: &[Ink]) -> &[Ink] {
+    use crate::draw::{ICE, LILAC, PINK, WHITE};
+    const FOIL: [Ink; 9] = [ICE, WHITE, LILAC, PINK, WHITE, ICE, LILAC, PINK, ICE];
+    if THEME.get().index == 29
+        && inks.len() >= 2
+        && inks.iter().all(|i| {
+            matches!(
+                *i,
+                ICE | LILAC | PINK | [134, 105, 203, 255] | [226, 104, 202, 255]
+            )
+        })
+    {
+        &FOIL
+    } else {
+        inks
+    }
+}
+#[test]
+fn foil_preserves_non_accent_gradients() {
+    use crate::draw::{ICE, LILAC, PINK};
+    let old = THEME.get();
+    THEME.set(Style { index: 29, ..old });
+    assert_eq!(gradient_inks(&[ICE, LILAC, PINK]).len(), 9);
+    assert_eq!(gradient_inks(&[ICE, [0, 0, 0, 0]]).len(), 2);
+    THEME.set(old);
+}
 fn rgb(v: u32) -> [u8; 3] {
     let [_, r, g, b] = v.to_be_bytes();
     [r, g, b]
@@ -181,7 +223,12 @@ pub fn map(mut c: Ink) -> Ink {
             let mut out = [0, 0, 0, a];
             for j in 0..3 {
                 let v = x[j] as f32 * (1. - k) + y[j] as f32 * k;
-                let value = if high < 130 {
+                let value = if high < 130 && matches!(theme.index, 25 | 28) {
+                    // Carbon and gold use a near-black base.
+                    (high as f32 * 0.33 + low as f32 * 0.05) * [0.95, 0.98, 1.][j]
+                } else if high < 130 && theme.index == 26 {
+                    low as f32 * 0.68 + (high - low) as f32 * [0.85, 0.09, 0.22][j]
+                } else if high < 130 {
                     low as f32 + (high - low) as f32 * (v / 255.).powf(2.) * 0.66
                 } else if low > 155 {
                     low as f32 + (high - low) as f32 * v / 255.

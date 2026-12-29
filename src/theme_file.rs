@@ -74,12 +74,14 @@ impl Theme {
 }
 pub(super) enum Reply {
     Bind(String),
+    Game(String, Option<crate::config::GameOptions>),
     Color([u8; 3]),
     Import(Theme),
     Status(&'static str),
 }
 pub(super) enum Request {
     Bind,
+    Game(Option<crate::config::GameOptions>),
     Color,
     Export,
     Import,
@@ -121,7 +123,7 @@ fn choose_path(owner: HWND, save: bool, app: bool) -> Result<PathBuf, &'static s
         nMaxFile: buf.len() as u32,
         lpstrDefExt: if app { w!("exe") } else { w!("json") },
         lpstrTitle: if app {
-            w!("Выберите приложение для автоматической сцены")
+            w!("Выберите приложение (.exe) без запуска")
         } else if save {
             w!("Экспорт темы Neon Tokyo")
         } else {
@@ -180,11 +182,14 @@ fn run(owner: HWND, request: Request, t: Theme) -> Reply {
         return choose_color(owner, t.custom_color);
     }
     let save = matches!(request, Request::Export);
-    let app = matches!(request, Request::Bind);
+    let app = matches!(request, Request::Bind | Request::Game(_));
     let path = match choose_path(owner, save, app) {
         Ok(v) => v,
         Err(e) => return Reply::Status(e),
     };
+    if let Request::Game(options) = request {
+        return Reply::Game(path.to_string_lossy().into_owned(), options);
+    }
     if app {
         return Reply::Bind(path.to_string_lossy().into_owned());
     }
@@ -249,10 +254,13 @@ mod tests {
     fn import_is_strict_and_keeps_nonvisual_state() {
         let mut cfg = Settings::new(crate::config::Rect::new(0, 0, 1920, 1080));
         cfg.auto_update = true;
+        cfg.set_game("C:/private/game.exe", Some(cfg.game_defaults()));
         cfg.custom_color = [32, 212, 116];
         let t = Theme::from_settings(&cfg);
         let mut json = serde_json::to_value(t).unwrap();
         assert!(json.get("auto_update").is_none());
+        assert!(json.get("game_profiles").is_none());
+        assert!(!json.to_string().contains("private"));
         let parse = |v: &serde_json::Value| Theme::parse(serde_json::to_vec(v).unwrap().as_slice());
         let read = parse(&json).unwrap();
         assert_eq!(t, read);
@@ -260,6 +268,7 @@ mod tests {
         cfg.radius = 2;
         read.apply(&mut cfg);
         assert_eq!(cfg.radius, t.radius);
+        assert_eq!(cfg.game_profiles.len(), 1);
         assert!(!cfg.auto_update);
         json["auto_update"] = true.into();
         assert!(parse(&json).is_none());

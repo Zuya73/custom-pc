@@ -4,7 +4,7 @@
 use crate::{
     audio::Levels,
     config::{Rect, Settings},
-    draw::{self, Ink},
+    draw::Ink,
 };
 use std::{
     ptr::null_mut,
@@ -42,8 +42,7 @@ impl Frame {
     fn new(levels: &Levels, c: &Settings, phase: f32, alpha: u8) -> Self {
         Self {
             levels: *levels,
-            palette: [draw::ICE, draw::LILAC, draw::PINK, draw::LILAC, draw::ICE]
-                .map(crate::palette::map),
+            palette: crate::visualizer::stops(c, phase, levels),
             gain: c.sensitivity.clamp(50, 200) as f32 / 100.,
             height: 0.46 * c.spectrum_height.clamp(30, 100) as f32,
             alpha: alpha as f32 / 255.,
@@ -66,6 +65,7 @@ impl Frame {
                 + self.levels[(i + 1).min(last)])
                 * 0.25
         };
+        let mut previous = 0.;
         for i in 0..count {
             let u = (i as f32 + 0.5) / count as f32;
             let pos = u * last as f32;
@@ -118,7 +118,45 @@ impl Frame {
                 .into_iter()
                 .take(if self.mode == 2 { 1 } else { 2 })
             {
-                if self.mode == 3 {
+                if matches!(self.mode, 1 | 4) {
+                    let left = if side < width / 2 { -1. } else { 1. };
+                    let px = (offset.x + side) as f32;
+                    let baseline = offset.y as f32 + 51.;
+                    let prior = if i == 0 { height } else { previous };
+                    let start = D2D_POINT_2F {
+                        x: px - left * if i == 0 { 3. } else { 6. },
+                        y: baseline - prior,
+                    };
+                    let end = D2D_POINT_2F {
+                        x: px,
+                        y: baseline - height,
+                    };
+                    if self.mode == 4 {
+                        let strand = 0.55 + 0.30 * (side as f32 * 0.055 + self.phase * 1.8).sin();
+                        draw(
+                            side,
+                            51. - height + 2.,
+                            (height - 4.).max(0.),
+                            2.9,
+                            strand * 0.32,
+                        );
+                        draw(
+                            side,
+                            51. - height * 0.65,
+                            (height * 0.65 - 2.).max(0.),
+                            2.2,
+                            strand * 0.6,
+                        );
+                    }
+                    for (size, opacity) in [(8., 0.09), (4., 0.28), (1.8, 0.98)] {
+                        brush.SetColor(&D2D1_COLOR_F {
+                            a: opacity * ink.a,
+                            ..ink
+                        });
+                        ctx.DrawLine(start, end, &brush, size, None);
+                    }
+                    draw(side, 51. - height, 0., 0.95, 0.97);
+                } else if self.mode == 3 {
                     for k in 0..3 {
                         let p = (self.phase * 0.55 + (i * 37 % 97) as f32 / 97. + k as f32 / 3.)
                             .fract();
@@ -129,6 +167,7 @@ impl Frame {
                     draw(side, 51. - height, height, 1.58, 0.94);
                 }
             }
+            previous = height;
         }
         Ok(())
     }
@@ -264,9 +303,7 @@ impl Spectrum {
         phase: f32,
         alpha: u8,
     ) -> bool {
-        if !matches!(cfg.spectrum_style, 0 | 2 | 3)
-            || self.retry.is_some_and(|t| t > Instant::now())
-        {
+        if cfg.spectrum_style > 4 || self.retry.is_some_and(|t| t > Instant::now()) {
             self.hide();
             return false;
         }
@@ -329,7 +366,7 @@ fn hardware_frames() {
         std::thread::sleep(Duration::from_millis(8));
     }
     println!("hardware composition ready in {:?}", t.elapsed());
-    for mode in [0, 2, 3] {
+    for mode in 0..5 {
         cfg.spectrum_style = mode;
         for i in 0..10 {
             assert!(renderer.render(r, &bands, &cfg, i as f32 / 60., 200));

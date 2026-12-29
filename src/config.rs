@@ -81,9 +81,78 @@ const fn default_height() -> i32 {
 const fn default_margin() -> i32 {
     6
 }
+const fn default_widget_alpha() -> [u8; 19] {
+    [100; 19]
+}
+const fn default_sound_volume() -> u8 {
+    30
+}
 pub const FRAME_RATES: [u32; 6] = [30, 60, 90, 120, 144, 165];
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GameOptions {
+    pub hud: bool,
+    pub economy: bool,
+}
+impl Settings {
+    pub fn game_defaults(&self) -> GameOptions {
+        GameOptions {
+            hud: self.game_hud,
+            economy: self.game_mode,
+        }
+    }
+    pub fn game_for(&self, path: &str) -> Option<GameOptions> {
+        self.game_profiles.get(&game_key(path)).copied()
+    }
+    pub fn set_game(&mut self, path: &str, options: Option<GameOptions>) -> bool {
+        let key = game_key(path);
+        if !key.ends_with(".exe") || !std::path::Path::new(&key).is_absolute() {
+            return false;
+        }
+        match options {
+            Some(value) => {
+                self.game_profiles.insert(key, value);
+                true
+            }
+            None => self.game_profiles.remove(&key).is_some(),
+        }
+    }
+}
+fn game_key(path: &str) -> String {
+    path.trim_matches('"').replace('/', "\\").to_lowercase()
+}
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Settings {
+    #[serde(default)]
+    pub game_profiles: std::collections::BTreeMap<String, GameOptions>,
+    #[serde(default = "enabled")]
+    pub dock_effects: bool,
+    #[serde(default = "enabled")]
+    pub focus_border: bool,
+    #[serde(default)]
+    pub sound_fx: bool,
+    #[serde(default = "default_sound_volume")]
+    pub sound_volume: u8,
+    #[serde(default = "enabled")]
+    pub file_shelf: bool,
+    #[serde(default = "enabled")]
+    pub music_pulse: bool,
+    #[serde(default = "enabled")]
+    pub sync_refresh: bool,
+    #[serde(default)]
+    pub explorer_style: bool,
+
+    #[serde(default)]
+    pub game_hud: bool,
+    #[serde(default)]
+    pub bass_cards: bool,
+    #[serde(default)]
+    pub stacks: [u8; 19],
+    #[serde(default)]
+    pub widget_font: [u8; 19],
+    #[serde(default)]
+    pub widget_glow: [u8; 19],
+    #[serde(default = "default_widget_alpha")]
+    pub widget_alpha: [u8; 19],
     #[serde(default = "enabled")]
     pub caps_osd: bool,
     #[serde(default = "enabled")]
@@ -125,9 +194,9 @@ pub struct Settings {
     #[serde(default = "enabled")]
     pub live_wallpaper: bool,
     #[serde(default)]
-    pub extra: [bool; 12],
+    pub extra: [bool; 15],
     #[serde(default)]
-    pub extra_pos: [Option<Rect>; 12],
+    pub extra_pos: [Option<Rect>; 15],
     #[serde(default)]
     pub grid: bool,
     #[serde(default = "default_grid")]
@@ -186,6 +255,21 @@ pub struct Settings {
 impl Settings {
     pub fn new(area: Rect) -> Self {
         let mut s = Settings {
+            dock_effects: true,
+            focus_border: true,
+            sound_fx: false,
+            sound_volume: default_sound_volume(),
+            file_shelf: true,
+            music_pulse: true,
+            sync_refresh: true,
+            explorer_style: false,
+            game_hud: false,
+            game_profiles: Default::default(),
+            bass_cards: false,
+            stacks: [0; 19],
+            widget_font: [0; 19],
+            widget_glow: [0; 19],
+            widget_alpha: default_widget_alpha(),
             caps_osd: true,
             language_osd: true,
             desktop_toggle: false,
@@ -206,8 +290,8 @@ impl Settings {
             system_cursors: false,
             switcher: false,
             live_wallpaper: true,
-            extra: [false; 12],
-            extra_pos: [None; 12],
+            extra: [false; 15],
+            extra_pos: [None; 15],
             grid: false,
             grid_step: default_grid(),
             snap: false,
@@ -279,9 +363,9 @@ impl Settings {
             if let Some(items) = value
                 .get_mut(field)
                 .and_then(serde_json::Value::as_array_mut)
-                .filter(|v| v.len() < 12)
+                .filter(|v| v.len() < 15)
             {
-                items.resize(12, default);
+                items.resize(15, default);
             }
         }
         let mut s = serde_json::from_value::<Self>(value).ok()?;
@@ -301,6 +385,13 @@ impl Settings {
         Some(s)
     }
     fn normalize(&mut self, area: Rect) {
+        self.sound_volume = self.sound_volume.min(100);
+        for i in 0..19 {
+            self.stacks[i] = self.stacks[i].min(4);
+            self.widget_font[i] = self.widget_font[i].min(2);
+            self.widget_glow[i] = self.widget_glow[i].min(100);
+            self.widget_alpha[i] = self.widget_alpha[i].clamp(40, 100);
+        }
         self.scene = self.scene.min(5);
         self.dock_width = self.dock_width.clamp(38, 58);
         self.dock_height = self.dock_height.clamp(40, 48);
@@ -372,6 +463,7 @@ impl Settings {
             let gap = (self.scale * 3 + 50) / 100;
             for (i, p) in main.chain(extra) {
                 if i == index
+                    || (self.stacks[i] != 0 && self.stacks.get(index) == Some(&self.stacks[i]))
                     || p.x >= work.right()
                     || p.y >= work.bottom()
                     || p.right() <= work.x
@@ -593,6 +685,40 @@ mod tests {
 mod desktop_tests {
     use super::*;
     #[test]
+    fn version_one_one_keeps_all_twelve_legacy_cards() {
+        let a = Rect::new(0, 0, 1920, 1080);
+        let mut old = serde_json::to_value(Settings::new(a)).unwrap();
+        for key in [
+            "widget_font",
+            "widget_glow",
+            "widget_alpha",
+            "stacks",
+            "focus_border",
+            "file_shelf",
+            "music_pulse",
+            "sync_refresh",
+            "game_hud",
+            "bass_cards",
+            "dock_effects",
+            "sound_volume",
+        ] {
+            old.as_object_mut().unwrap().remove(key);
+        }
+        old["extra"] = serde_json::to_value([true; 12]).unwrap();
+        old["extra_pos"] = serde_json::to_value([Some(Rect::new(75, 93, 412, 154)); 12]).unwrap();
+        let s = Settings::decode(&serde_json::to_vec(&old).unwrap(), a).unwrap();
+        assert_eq!(s.extra[..12], [true; 12]);
+        assert_eq!(s.extra[12..], [false; 3]);
+        assert_eq!(s.extra_pos[11].unwrap().x, 75);
+        assert!(s.extra_pos[12].is_none());
+        assert_eq!(s.widget_alpha, [100; 19]);
+        assert!(
+            s.focus_border && s.dock_effects && s.file_shelf && s.music_pulse && s.sync_refresh
+        );
+        assert!(!s.game_hud && !s.bass_cards);
+        assert_eq!(s.sound_volume, 30);
+    }
+    #[test]
     fn previous_extra_cards_and_switches_migrate() {
         let a = Rect::new(0, 0, 1920, 1080);
         let mut value = serde_json::to_value(Settings::new(a)).unwrap();
@@ -704,4 +830,29 @@ mod desktop_tests {
         assert_eq!(saved.spectrum_height, 100);
         assert!(saved.show_weather && saved.animations);
     }
+}
+
+#[test]
+fn separate_game_paths_survive_roundtrip() {
+    let area = Rect::new(0, 0, 1920, 1080);
+    let mut cfg = Settings::new(area);
+    let original = cfg.game_defaults();
+    let a = GameOptions {
+        hud: true,
+        economy: false,
+    };
+    let b = GameOptions {
+        hud: false,
+        economy: true,
+    };
+    assert!(cfg.set_game(r"C:\games\foo\game.exe", Some(a)));
+    assert!(cfg.set_game(r"D:\games\foo\game.exe", Some(b)));
+    let mut cfg = Settings::decode(&serde_json::to_vec(&cfg).unwrap(), area).unwrap();
+    assert_eq!(cfg.game_for("c:/GAMES/FOO/GAME.EXE"), Some(a));
+    assert_eq!(cfg.game_for("d:/games/foo/game.exe"), Some(b));
+    assert!(cfg.set_game("C:/games/foo/game.exe", None));
+    assert_eq!(cfg.game_for("C:/games/foo/game.exe"), None);
+    assert_eq!(cfg.game_defaults(), original);
+    assert_eq!(cfg.game_profiles.len(), 1);
+    assert!(!cfg.set_game("game.exe", Some(a)));
 }

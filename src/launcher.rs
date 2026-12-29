@@ -202,6 +202,7 @@ enum Hit {
     Search,
     Close,
     Clear,
+    Group(usize),
     Pin(usize),
     Item(usize),
     Pins(i32),
@@ -210,6 +211,7 @@ enum Hit {
     Center,
     Power,
     PowerAction(usize),
+    ConfirmPower(bool),
     Dismiss,
 }
 fn group(path: &Path) -> &str {
@@ -252,6 +254,10 @@ pub struct Launcher {
     query: String,
     selected: usize,
     pins: usize,
+    group: usize,
+    dragging: bool,
+    magnification: [f32; 6],
+    frame: Instant,
     hits: Vec<(Hit, [i32; 4])>,
     dirty: bool,
     loading: bool,
@@ -259,8 +265,11 @@ pub struct Launcher {
     failed: bool,
     recent: Vec<PathBuf>,
     power: Option<usize>,
+    confirm: Option<usize>,
+    approve: bool,
+    pressed_confirm: bool,
 }
-fn pick_dir() -> Option<PathBuf> {
+pub(crate) fn pick_dir() -> Option<PathBuf> {
     use windows::Win32::{
         System::Com::*,
         UI::Shell::{
@@ -363,6 +372,10 @@ impl Launcher {
             query: String::new(),
             selected: 0,
             pins: 0,
+            group: 0,
+            dragging: false,
+            magnification: [0.; 6],
+            frame: Instant::now(),
             hits: Vec::new(),
             dirty: true,
             loading: true,
@@ -370,6 +383,9 @@ impl Launcher {
             failed: false,
             recent: Vec::new(),
             power: None,
+            confirm: None,
+            approve: false,
+            pressed_confirm: false,
         }
     }
     pub fn bind(&mut self, owner: windows_sys::Win32::Foundation::HWND) {
@@ -401,9 +417,14 @@ impl Launcher {
         }
         self.hits.clear();
         self.power = None;
+        self.confirm = None;
+        self.pressed_confirm = false;
         self.query.clear();
         self.view = View::All;
         self.pins = 0;
+        self.group = 0;
+        self.magnification = [0.; 6];
+        self.dragging = false;
         self.focus = search;
         self.filter();
     }
@@ -531,6 +552,7 @@ impl Launcher {
         let path = &self.entries[j].path;
         self.failed = !open(path);
         if !self.failed {
+            crate::feedback::play(crate::feedback::Cue::Tap);
             self.recent.retain(|p| p != path);
             self.recent.insert(0, path.clone());
             self.recent.truncate(4);
@@ -539,6 +561,18 @@ impl Launcher {
         !self.failed
     }
     pub fn key(&mut self, vk: u32) -> bool {
+        if self.confirm.is_some() {
+            self.dirty = true;
+            match vk {
+                0x1b | 8 => self.confirm = None,
+                9 => self.approve = !self.approve,
+                0x25 => self.approve = false,
+                0x27 => self.approve = true,
+                0x0d => return self.resolve_power(self.approve),
+                _ => {}
+            }
+            return false;
+        }
         if self.favorites {
             self.dirty = true;
             match vk {
@@ -592,6 +626,7 @@ impl Launcher {
     }
     pub fn character(&mut self, ch: char) {
         if !self.favorites
+            && self.confirm.is_none()
             && self.power.is_none()
             && !ch.is_control()
             && self.query.chars().count() < 96
@@ -624,6 +659,54 @@ impl Launcher {
         }
         None
     }
+    pub fn drag_state(&mut self, active: bool) {
+        if self.dragging != active {
+            self.dirty = true;
+            self.dragging = active;
+        }
+    }
+    pub fn group_at(&self, x: i32, y: i32) -> Option<usize> {
+        if let Some(Hit::Group(idx)) = self.hit(x, y) {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+    pub fn after_drop(&mut self, group: usize, index: usize, apps: &[App]) {
+        self.select_group(group);
+        self.pins = apps
+            .iter()
+            .take(index)
+            .filter(|a| group == 0 || dock_apps::groups::group(a) == group)
+            .count()
+            / 6;
+        self.hits.clear();
+    }
+    pub fn animate(&mut self, mouse: Option<(i32, i32)>, enabled: bool) -> bool {
+        let now = Instant::now();
+        let k = 1. - (-24. * now.duration_since(self.frame).as_secs_f32().min(0.025)).exp();
+        self.frame = now;
+        let slot =
+            mouse.and_then(|(x, y)| self.pin(x, y).map(|_| ((x - 30).max(0) / 108) as usize));
+        let mut changed = false;
+        for (i, v) in self.magnification.iter_mut().enumerate() {
+            let goal = if enabled && slot == Some(i) { 1. } else { 0. };
+            if *v != goal {
+                *v = if !enabled || (*v - goal).abs() < 0.008 {
+                    goal
+                } else {
+                    *v + (goal - *v) * k
+                };
+                changed = true;
+            }
+        }
+        changed
+    }
+    pub fn select_group(&mut self, idx: usize) {
+        self.group = idx;
+        self.pins = 0;
+        self.dirty = true;
+    }
     pub fn pin(&self, x: i32, y: i32) -> Option<usize> {
         if let Some(Hit::Pin(i)) = self.hit(x, y) {
             Some(i)
@@ -632,21 +715,58 @@ impl Launcher {
         }
     }
     fn invoke_power(&mut self, i: usize) -> bool {
-        let valid = self.power.take().is_some() && i < 3;
+        if self.power.take().is_some() && i < 3 {
+            self.confirm_power(i + 28);
+        }
+        false
+    }
+    pub fn confirm_power(&mut self, action: usize) {
+        if !(28..=30).contains(&action) {
+            return;
+        }
+        self.power = None;
+        self.favorites = false;
+        self.confirm = Some(action);
+        self.approve = false;
+        self.pressed_confirm = false;
+        self.hits.clear();
+        self.dirty = true;
+    }
+    fn resolve_power(&mut self, approve: bool) -> bool {
+        self.dirty = true;
+        self.pressed_confirm = false;
+        let Some(action) = self.confirm.take() else {
+            return false;
+        };
+        let valid = approve && (28..=30).contains(&action);
         #[cfg(not(test))]
         if valid {
-            crate::ui::power_action(28 + i);
+            crate::ui::power_confirmed(action);
         }
         valid
+    }
+    pub fn press(&mut self, x: i32, y: i32) {
+        self.pressed_confirm =
+            self.confirm.is_some() && self.hit(x, y) == Some(Hit::ConfirmPower(true));
+    }
+    pub fn release(&mut self) {
+        self.pressed_confirm = false;
     }
     pub fn click(&mut self, x: i32, y: i32, apps: &[App]) -> bool {
         self.dirty = true;
         let hit = self.hit(x, y);
         self.failed = false;
         match hit {
+            Some(Hit::ConfirmPower(yes)) => {
+                if !yes || self.pressed_confirm {
+                    return self.resolve_power(yes);
+                }
+            }
             Some(Hit::Folders) => self.switch_folders(),
             Some(Hit::Dismiss) => {
                 self.power = None;
+                self.confirm = None;
+                self.pressed_confirm = false;
                 self.favorites = false;
             }
             Some(Hit::Favorite(i)) => return self.favorite_open(i),
@@ -680,6 +800,7 @@ impl Launcher {
                 self.query.clear();
                 self.filter()
             }
+            Some(Hit::Group(i)) => self.select_group(i),
             Some(Hit::Pin(i)) => {
                 if let Some(app) = apps.get(i) {
                     dock_apps::activate(app);
@@ -799,30 +920,120 @@ impl Launcher {
         let top = if self.query.is_empty() && !apps.is_empty() {
             label(&mut b, fonts, "На панели", (32, 106, 140), 16., WHITE);
 
-            self.pins = self.pins.min(apps.len().saturating_sub(1) / 6);
-            let pages = apps.len().div_ceil(6);
+            let members: Vec<_> = apps
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| self.group == 0 || dock_apps::groups::group(a) == self.group)
+                .collect();
+            self.pins = self.pins.min(members.len().saturating_sub(1) / 6);
+            let pages = members.len().div_ceil(6);
+            for (i, name) in dock_apps::groups::NAMES.iter().enumerate() {
+                let x = 30 + i as i32 * 130;
+                let r = [x, 215, 124, 32];
+                let over = hit(Hit::Group(i), r);
+                let active = self.group == i;
+                let path = round(x as f32, 215., 124., 32., 12.);
+                fill(
+                    &mut b,
+                    &path,
+                    &solid([
+                        169,
+                        123,
+                        238,
+                        if over {
+                            95
+                        } else if active {
+                            58
+                        } else {
+                            22
+                        },
+                    ]),
+                    T,
+                );
+                if self.dragging || active {
+                    line(
+                        &mut b,
+                        &path,
+                        &solid(if over && self.dragging {
+                            PINK
+                        } else if active {
+                            LILAC
+                        } else {
+                            [170, 135, 222, 115]
+                        }),
+                        1.,
+                        T,
+                    );
+                }
+                let caption = if self.dragging && i == 0 {
+                    "Без группы"
+                } else {
+                    name
+                };
+                text(
+                    &mut b,
+                    &fonts.semibold,
+                    caption,
+                    ((x + 62) as f32, 231.),
+                    14.,
+                    0.,
+                    if active || over { WHITE } else { PALE },
+                );
+            }
+            if members.is_empty() {
+                text(
+                    &mut b,
+                    &fonts.semibold,
+                    "Перетащите значок из «Все» на вкладку этой группы",
+                    (352., 171.),
+                    15.,
+                    0.,
+                    PALE,
+                );
+            }
             if pages > 1 {
                 pager(&mut b, fonts, 106, self.pins, pages, |d, r| {
                     hit(Hit::Pins(d), r)
                 })
             }
-            for (j, a) in apps.iter().enumerate().skip(self.pins * 6).take(6) {
-                let x = 30 + (j % 6) as i32 * 108;
-                let hot = hit(Hit::Pin(j), [x, 128, 104, 87]);
-                tile(&mut b, [x, 128, 104, 87], hot, false);
-                icon(&mut b, fonts, a.icon.as_ref(), &a.name, x + 52, 157);
+            for (slot, (j, a)) in members.into_iter().skip(self.pins * 6).take(6).enumerate() {
+                let x = 30 + slot as i32 * 108;
+                let hot = hit(Hit::Pin(j), [x, 128, 104, 81]);
+                tile(&mut b, [x, 128, 104, 81], hot, false);
+                let zoom = self.magnification[slot];
+                if let Some(img) = a.icon.as_ref().filter(|_| zoom > 0.) {
+                    let size = 32. + zoom * 7.;
+                    let transform = Transform::from_scale(
+                        size / img.width() as f32,
+                        size / img.height() as f32,
+                    )
+                    .post_translate((x + 52) as f32 - size / 2., 157. - size / 2. - zoom * 2.);
+                    b.draw_pixmap(
+                        0,
+                        0,
+                        img.as_ref(),
+                        &PixmapPaint {
+                            quality: tiny_skia::FilterQuality::Bicubic,
+                            ..Default::default()
+                        },
+                        transform,
+                        None,
+                    );
+                } else {
+                    icon(&mut b, fonts, a.icon.as_ref(), &a.name, x + 52, 157);
+                }
                 let name = short(fonts, &a.name, 94., 13.);
                 text(
                     &mut b,
                     &fonts.semibold,
                     &name,
-                    ((x + 52) as f32, 193.),
+                    ((x + 52) as f32, 190.),
                     13.,
                     0.,
                     if hot { WHITE } else { PALE },
                 );
             }
-            268
+            292
         } else if self.query.is_empty() {
             157
         } else {
@@ -1101,6 +1312,73 @@ impl Launcher {
                 );
             }
         }
+        if let Some(action) = self.confirm {
+            hit(Hit::Dismiss, [0, 0, W, H]);
+            fill(&mut b, &body, &solid([8, 5, 18, 184]), T);
+            let plate = round(100., 214., 504., 260., 24.);
+            fill(
+                &mut b,
+                &plate,
+                &gradient(
+                    100.,
+                    214.,
+                    504.,
+                    260.,
+                    &[[53, 32, 77, 255], [21, 13, 35, 255]],
+                ),
+                T,
+            );
+            line(&mut b, &plate, &edge(504., 260.), 1.6, T);
+            let (title, details, verb) = match action {
+                28 => (
+                    "Заблокировать компьютер?",
+                    "Приложения останутся открыты.",
+                    "Заблокировать",
+                ),
+                29 => (
+                    "Перезагрузить компьютер?",
+                    "Сохраните изменения в открытых документах.",
+                    "Перезагрузить",
+                ),
+                _ => (
+                    "Завершить работу?",
+                    "Сохраните изменения в открытых документах.",
+                    "Выключить",
+                ),
+            };
+            circle(&mut b, 352., 257., 25., [193, 115, 242, 40], T);
+            power_icon(&mut b, 352., 257., if action == 28 { ICE } else { PINK });
+            text(&mut b, &fonts.semibold, title, (352., 310.), 22., 0., WHITE);
+            text(
+                &mut b,
+                &fonts.semibold,
+                details,
+                (352., 344.),
+                15.,
+                0.,
+                PALE,
+            );
+            for (x, yes, s) in [(128, false, "Отмена"), (358, true, verb)] {
+                let r = [x, 382, 218, 58];
+                let over = hit(Hit::ConfirmPower(yes), r);
+                let path = round(x as f32, 382., 218., 58., 15.);
+                let mut color = if yes { PINK } else { LILAC };
+                color[3] = if over { 96 } else { 34 };
+                fill(&mut b, &path, &solid(color), T);
+                if self.approve == yes || over {
+                    line(&mut b, &path, &solid(if yes { PINK } else { ICE }), 1.4, T);
+                }
+                text(
+                    &mut b,
+                    &fonts.semibold,
+                    s,
+                    ((x + 109) as f32, 411.),
+                    16.,
+                    0.,
+                    WHITE,
+                );
+            }
+        }
         if self.favorites {
             hit(Hit::Dismiss, [0, 0, W, H]);
             fill(&mut b, &body, &solid([9, 5, 21, 153]), T);
@@ -1328,16 +1606,30 @@ mod tests {
         });
         menu.recent.push("neon.lnk".into());
         menu.filter();
-        let recent = menu.draw(&f, &[], None);
+        let apps: Vec<_> = (0..8).map(dock_apps::test_pin).collect();
+        menu.after_drop(0, 7, &apps);
+        assert_eq!(menu.pins, 1);
+        menu.after_drop(0, 2, &apps);
+        let recent = menu.draw(&f, &apps, None);
+        assert_eq!(menu.group_at(194, 229), Some(1));
+        assert_eq!(menu.pin(82, 162), Some(0));
         assert!(!menu.click(650, 646, &[]));
-        let popup = menu.draw(&f, &[], None);
+        let popup = menu.draw(&f, &apps, None);
         for i in 0..3 {
             assert!(menu.hit(490, 483 + 48 * i) == Some(Hit::PowerAction(i as usize)));
         }
         assert!(menu.entry(75, 168).is_none());
         assert!(!menu.key(27));
         assert!(menu.power.is_none());
+        menu.confirm_power(29);
+        let confirm = menu.draw(&f, &apps, None);
+        assert_eq!(menu.pin(82, 162), None);
+        assert_eq!(menu.group_at(194, 229), None);
+        assert!(!menu.key(0x0d));
         if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
+            confirm
+                .save_png(PathBuf::from(&dir).join("confirm.png"))
+                .unwrap();
             recent
                 .save_png(PathBuf::from(&dir).join("recent.png"))
                 .unwrap();
@@ -1389,6 +1681,39 @@ mod tests {
         assert!(!menu.hover_changed(Some((4, 4)), Some((45, 80))));
         assert!(menu.hover_changed(Some((4, 4)), Some((55, 80))));
         assert!(menu.hover_changed(Some((55, 80)), None));
+    }
+    #[test]
+    fn power_cancel_is_default_and_requires_matching_press() {
+        let mut menu = Launcher::new();
+        for action in 28..=30 {
+            menu.confirm_power(action);
+            assert!(!menu.key(13));
+            assert!(menu.confirm.is_none());
+            menu.confirm_power(action);
+            assert!(!menu.key(27));
+            assert!(menu.confirm.is_none());
+            menu.confirm_power(action);
+            menu.hits
+                .push((Hit::ConfirmPower(true), [358, 382, 218, 58]));
+            assert!(!menu.click(400, 409, &[]));
+            menu.press(400, 409);
+            menu.release();
+            assert!(!menu.click(400, 409, &[]));
+            menu.press(400, 409);
+            assert!(menu.click(400, 409, &[]));
+            assert!(menu.confirm.is_none());
+        }
+    }
+    #[test]
+    fn group_selection_follows_the_moved_icon() {
+        let mut menu = Launcher::new();
+        let apps: Vec<_> = (0..14).map(dock_apps::test_pin).collect();
+        for n in 0..14 {
+            menu.after_drop(0, n, &apps);
+            assert_eq!(menu.pins, n / 6);
+            assert!(menu.hits.is_empty());
+            assert!(!menu.click(82, 160, &apps));
+        }
     }
     #[test]
     fn search_order() {

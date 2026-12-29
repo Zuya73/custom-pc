@@ -64,6 +64,8 @@ pub(super) fn network(b: &mut Pixmap, t: Transform, stats: &Snapshot) {
 
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) memory_sort: bool,
+    pub(super) session: game::Summary,
     pub(super) timer: Timer,
     tracks: VecDeque<(String, String)>,
     page: usize,
@@ -199,6 +201,10 @@ impl Extras {
                 self.dirty[i] = true;
             }
             11 => target = Some("shell:RecycleBinFolder".into()),
+            12 => {
+                self.state.memory_sort = !self.state.memory_sort;
+                self.dirty[i] = true;
+            }
             _ => {}
         }
         if target.is_some_and(|s| !open(&s)) {

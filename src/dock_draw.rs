@@ -151,6 +151,7 @@ struct Transition {
     leaving: Vec<(usize, Pixmap)>,
 }
 pub struct Motion {
+    effects: bool,
     transition: Option<Transition>,
     colors: Vec<[u8; 3]>,
     cursor: Option<f32>,
@@ -173,11 +174,15 @@ impl Motion {
             pitch: 44.,
             height: 48.,
             plate: None,
+            effects: true,
             target: None,
             levels: Vec::new(),
             last: std::time::Instant::now(),
             pulse: None,
         }
+    }
+    pub fn set_effects(&mut self, value: bool) {
+        self.effects = value;
     }
     pub fn invalidate(&mut self) {
         self.plate = None;
@@ -187,7 +192,7 @@ impl Motion {
         self.colors.clear();
     }
     pub fn replace(&mut self, old: &[App], new: &[App]) {
-        if !crate::ui::animations_enabled() {
+        if !self.effects || !crate::ui::animations_enabled() {
             self.transition = None;
             return;
         }
@@ -258,7 +263,7 @@ impl Motion {
         moving
     }
     pub fn launch(&mut self, slot: usize) {
-        if crate::ui::animations_enabled() {
+        if self.effects && crate::ui::animations_enabled() {
             self.pulse = Some((slot, std::time::Instant::now()));
         }
     }
@@ -307,8 +312,21 @@ impl Motion {
             return 0.;
         }
         let u = (t.elapsed().as_secs_f32() / 0.44).min(1.);
-        (u * std::f32::consts::TAU).sin().abs() * (1. - u)
+        (u * std::f32::consts::TAU).sin().powi(2) * (1. - u)
     }
+}
+#[test]
+fn launch_emphasis_stays_on_the_clicked_slot() {
+    let mut m = Motion::new();
+    m.pulse = Some((
+        3,
+        std::time::Instant::now() - std::time::Duration::from_millis(110),
+    ));
+    assert!(m.bounce(3) > 0.5);
+    assert_eq!(m.bounce(2), 0.);
+    m.set_effects(false);
+    assert!(!m.advance(None, 3, false));
+    assert_eq!(m.bounce(3), 0.);
 }
 #[test]
 fn active_mark_fades_and_color_comes_from_icon() {
@@ -349,7 +367,8 @@ pub fn dock(fonts: &Fonts, apps: &[App], motion: &mut Motion, open: bool) -> Pix
     let t = Transform::identity();
     let k = motion.level(0);
     highlight(&mut b, 32., 38., if open { 1. } else { k });
-    let win = Transform::from_translate(0., -2. * k);
+    let zoom = if motion.effects { 0.12 * k } else { 0. };
+    let win = Transform::from_scale(1. + zoom, 1. + zoom).post_translate(-32. * zoom, -38. * zoom);
     let paint = gradient(
         20.,
         12.,
@@ -365,7 +384,8 @@ pub fn dock(fonts: &Fonts, apps: &[App], motion: &mut Motion, open: bool) -> Pix
 
     let k = motion.level(1);
     highlight(&mut b, 76., 38., k);
-    let lift = Transform::from_translate(0., -2. * k);
+    let zoom = if motion.effects { 0.12 * k } else { 0. };
+    let lift = Transform::from_scale(1. + zoom, 1. + zoom).post_translate(-76. * zoom, -38. * zoom);
     let ink = solid(PALE);
     line(
         &mut b,
@@ -413,13 +433,16 @@ pub fn dock(fonts: &Fonts, apps: &[App], motion: &mut Motion, open: bool) -> Pix
         let k = motion.level(i + 2);
         let pulse = motion.bounce(i + 2);
         highlight(&mut b, x, 38., if app.active { 0.63 + 0.37 * k } else { k });
-        let y = 23. - 2. * k - 2.6 * pulse;
+        let zoom = if motion.effects { k } else { 0. };
+        let y = 23. - 1.8 * zoom - 1.6 * pulse;
         let intensity = if app.active { 0.58 + 0.42 * k } else { k };
         if intensity > 0.01 {
             glow(&mut b, x, y, motion.colors[i], intensity);
         }
         if let Some(icon) = &app.icon {
-            let size = 32. + k * 4. - pulse * 3. - inset - 8. * (1. - opacity);
+            let size = (32. + zoom * 4. + pulse * 3.5).min(motion.pitch - 1.)
+                - inset
+                - 8. * (1. - opacity);
             let scale = Transform::from_scale(size / 32., size / 32.)
                 .post_translate(x - size / 2., y - size / 2.);
             b.draw_pixmap(

@@ -1,6 +1,8 @@
 //! Enumerate windows and resolve taskbar links off the compositor thread.
 #[path = "dock_badges.rs"]
 mod badges;
+#[path = "dock_groups.rs"]
+pub mod groups;
 use crate::layer::{cursor, wide};
 pub(crate) use badges::notification_counts;
 pub use badges::notifications_enabled;
@@ -285,19 +287,15 @@ impl App {
     pub fn group_count(&self) -> usize {
         self.siblings.len()
     }
-    pub fn preview_neighbor(&self, current: HWND, back: bool) -> Option<HWND> {
-        let count = self.siblings.len();
-        if count < 2 {
-            return None;
+    pub fn preview_sources(&self) -> Vec<HWND> {
+        if self.siblings.len() < 2 {
+            return self.source().into_iter().collect();
         }
-        let start = self
-            .siblings
+        self.siblings
             .iter()
-            .position(|&id| id == current as usize)?;
-        (1..count)
-            .map(|d| self.siblings[(start + if back { count - d } else { d }) % count])
-            .find(|&id| belongs_to(id, self.pid))
-            .map(|id| id as HWND)
+            .filter(|&&id| belongs_to(id, self.pid))
+            .map(|&id| id as HWND)
+            .collect()
     }
     pub fn matches_preview(&self, h: HWND) -> bool {
         let id = h as usize;
@@ -611,7 +609,7 @@ fn belongs_to(window: usize, owner: u32) -> bool {
 fn open(app: &App) {
     if let Some(path) = &app.link {
         unsafe {
-            ShellExecuteW(
+            let status = ShellExecuteW(
                 null_mut(),
                 wide("open").as_ptr(),
                 wide_path(path).as_ptr(),
@@ -619,6 +617,9 @@ fn open(app: &App) {
                 null(),
                 SW_SHOWNORMAL,
             );
+            if status as usize > 32 {
+                crate::feedback::play(crate::feedback::Cue::Tap);
+            }
         }
     }
 }
@@ -715,6 +716,7 @@ pub fn context(app: &App, owner: HWND) -> Option<(PathBuf, bool)> {
         }
         if app.key().is_some() {
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            groups::submenu(menu, app);
             AppendMenuW(
                 menu,
                 MF_STRING,
@@ -734,6 +736,9 @@ pub fn context(app: &App, owner: HWND) -> Option<(PathBuf, bool)> {
             }
             3 => open(app),
             4 => return Some((app.key()?.clone(), app.link.is_some())),
+            10..=14 => {
+                groups::assign(app, (cmd - 10) as usize);
+            }
             100.. => {
                 if let Some(&id) = app.siblings.get((cmd - 100) as usize) {
                     if belongs_to(id, app.pid) {
@@ -747,6 +752,41 @@ pub fn context(app: &App, owner: HWND) -> Option<(PathBuf, bool)> {
     }
 }
 
+#[cfg(test)]
+pub fn test_windows(handles: &[usize]) -> App {
+    let mut a = test_pin(0);
+    a.window = handles[0];
+    a.pid = std::process::id();
+    a.siblings = handles.to_vec();
+    a.running = true;
+    a
+}
+#[cfg(test)]
+pub fn test_pin(n: usize) -> App {
+    let name = [
+        "Обзор",
+        "Почта",
+        "Музыка",
+        "Фото",
+        "Код",
+        "Календарь",
+        "Чат",
+        "Видео",
+    ][n % 8];
+    App {
+        name: name.into(),
+        icon: None,
+        link: Some(PathBuf::from(format!("sample-{n}.lnk"))),
+        target: None,
+        window: 0,
+        pid: 0,
+        active: false,
+        running: false,
+        notifications: 0,
+        progress: None,
+        siblings: Vec::new(),
+    }
+}
 #[test]
 fn same_process_windows_keep_stable_order() {
     let groups = sibling_windows(&[(1, 12), (2, 0), (3, 12), (4, 7), (0, 12), (5, 0)]);

@@ -1,5 +1,4 @@
-//! Session-scoped replacements. Never persist a cursor scheme or replace the
-//! precision, text, resize, busy, or accessibility-specific cursor roles.
+//! Session-scoped replacements. Never persist changes to the user scheme.
 use super::{pointer_image, Pointer, PointerKey, STEPS};
 use crate::draw::{circle, fill, gradient, line, solid, ICE, LILAC, PINK};
 use tiny_skia::{PathBuilder, Pixmap, Transform};
@@ -69,12 +68,148 @@ fn help(size: i32) -> Option<Pixmap> {
     Some(image)
 }
 
-fn prepare(key: PointerKey) -> Option<[(SYSTEM_CURSOR_ID, Pointer); 3]> {
-    Some([
-        (OCR_NORMAL, Pointer::new(key)?),
-        (OCR_HAND, Pointer::from_image(key, &hand(key.size)?, 12, 3)?),
-        (OCR_HELP, Pointer::from_image(key, &help(key.size)?, 2, 2)?),
-    ])
+const ROLES: [SYSTEM_CURSOR_ID; 14] = [
+    OCR_NORMAL,
+    OCR_HAND,
+    OCR_HELP,
+    OCR_WAIT,
+    OCR_APPSTARTING,
+    OCR_NO,
+    OCR_CROSS,
+    OCR_IBEAM,
+    OCR_UP,
+    OCR_SIZEWE,
+    OCR_SIZENS,
+    OCR_SIZENESW,
+    OCR_SIZENWSE,
+    OCR_SIZEALL,
+];
+
+fn hotspot(id: SYSTEM_CURSOR_ID) -> (i32, i32) {
+    match id {
+        OCR_HAND => (12, 3),
+        OCR_NORMAL | OCR_HELP | OCR_APPSTARTING => (2, 2),
+        OCR_UP => (16, 3),
+        _ => (16, 16),
+    }
+}
+fn strokes(id: SYSTEM_CURSOR_ID, size: i32) -> Option<Pixmap> {
+    let mut image = if id == OCR_APPSTARTING {
+        pointer_image(size)?
+    } else {
+        Pixmap::new(size as u32, size as u32)?
+    };
+    let t = Transform::from_scale(size as f32 / 32., size as f32 / 32.);
+    let mut p = PathBuilder::new();
+    let mut segment = |x, y, u, v| {
+        p.move_to(x, y);
+        p.line_to(u, v);
+    };
+    let width = match id {
+        OCR_CROSS => {
+            segment(16., 2., 16., 12.5);
+            segment(16., 19.5, 16., 30.);
+            segment(2., 16., 12.5, 16.);
+            segment(19.5, 16., 30., 16.);
+            1.4
+        }
+        OCR_IBEAM => {
+            segment(16., 5., 16., 27.);
+            for (cap, join) in [(4., 6.), (28., 26.)] {
+                segment(11., cap, 16., join);
+                segment(16., join, 21., cap);
+            }
+            1.6
+        }
+        OCR_UP => {
+            segment(16., 3., 16., 29.);
+            segment(16., 3., 7., 13.);
+            segment(16., 3., 25., 13.);
+            2.8
+        }
+        OCR_NO => {
+            p.push_circle(16., 16., 11.);
+            p.move_to(8., 8.);
+            p.line_to(24., 24.);
+            3.2
+        }
+        OCR_WAIT | OCR_APPSTARTING => {
+            // A broken ring leaves the target visible. Use a smaller badge
+            // beside the pointer when the application is still interactive.
+            let (x, y, r) = if id == OCR_WAIT {
+                (16., 16., 11.)
+            } else {
+                (24., 8., 5.2)
+            };
+            for i in 0..=32 {
+                let angle = i as f32 * 0.17;
+                let (s, c) = angle.sin_cos();
+                if i == 0 {
+                    p.move_to(x + r * c, y + r * s);
+                } else {
+                    p.line_to(x + r * c, y + r * s);
+                }
+            }
+            if id == OCR_WAIT {
+                3.4
+            } else {
+                2.
+            }
+        }
+        OCR_SIZEALL | OCR_SIZEWE | OCR_SIZENS | OCR_SIZENESW | OCR_SIZENWSE => {
+            // Each pair shares a centered hotspot, including both diagonals.
+            let mut axis = |dx: f32, dy: f32| {
+                segment(16. - dx, 16. - dy, 16. + dx, 16. + dy);
+                for sign in [-1., 1.] {
+                    let (u, v) = (16. + sign * dx, 16. + sign * dy);
+                    for side in [-1., 1.] {
+                        segment(
+                            u,
+                            v,
+                            u - 0.4 * sign * dx + 0.38 * side * dy,
+                            v - 0.4 * sign * dy - 0.38 * side * dx,
+                        );
+                    }
+                }
+            };
+            match id {
+                OCR_SIZENWSE => axis(9., 9.),
+                OCR_SIZENESW => axis(9., -9.),
+                OCR_SIZEWE => axis(12., 0.),
+                OCR_SIZENS => axis(0., 12.),
+                _ => {
+                    axis(12., 0.);
+                    axis(0., 12.);
+                }
+            }
+            2.2
+        }
+        _ => return None,
+    };
+    let path = p.finish()?;
+    line(&mut image, &path, &solid([10, 5, 21, 255]), width + 2.3, t);
+    let paint = if id == OCR_APPSTARTING {
+        gradient(18., 2., 11., 11., &[ICE, LILAC, PINK])
+    } else {
+        gradient(4., 4., 24., 24., &[ICE, LILAC, PINK])
+    };
+    line(&mut image, &path, &paint, width, t);
+    Some(image)
+}
+fn prepare(key: PointerKey) -> Option<Vec<(SYSTEM_CURSOR_ID, Pointer)>> {
+    ROLES
+        .into_iter()
+        .map(|role| {
+            let image = match role {
+                OCR_NORMAL => pointer_image(key.size)?,
+                OCR_HAND => hand(key.size)?,
+                OCR_HELP => help(key.size)?,
+                _ => strokes(role, key.size)?,
+            };
+            let (x, y) = hotspot(role);
+            Some((role, Pointer::from_image(key, &image, x, y)?))
+        })
+        .collect()
 }
 
 fn install(key: PointerKey) -> bool {
@@ -153,13 +288,23 @@ mod tests {
         use windows_sys::Win32::Graphics::Gdi::DeleteObject;
         for size in [24, 32, 40, 48, 64, 96, 128] {
             let roles = prepare(PointerKey::current(size)).unwrap();
+            assert_eq!(roles.len(), 14);
             assert_eq!(
-                roles.each_ref().map(|r| r.0),
-                [OCR_NORMAL, OCR_HAND, OCR_HELP]
+                roles
+                    .iter()
+                    .map(|r| r.0)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                14
             );
             assert_ne!(roles[0].1.handle, roles[1].1.handle);
             for (id, p) in roles {
-                let (x, y) = if id == OCR_HAND { (12, 3) } else { (2, 2) };
+                let (x, y) = match id {
+                    OCR_NORMAL | OCR_HELP | OCR_APPSTARTING => (2, 2),
+                    OCR_HAND => (12, 3),
+                    OCR_UP => (16, 3),
+                    _ => (16, 16),
+                };
                 unsafe {
                     let mut info: ICONINFO = std::mem::zeroed();
                     assert_ne!(GetIconInfo(p.handle, &mut info), 0);

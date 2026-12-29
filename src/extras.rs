@@ -14,6 +14,7 @@ use windows_sys::Win32::{
 
 #[derive(Default, Clone)]
 struct Sample {
+    processes: monitor::Processes,
     ping: Probe,
     games: Vec<sources::Game>,
     discord: [Option<bool>; 2],
@@ -25,10 +26,16 @@ struct Sample {
 
 #[path = "extras_actions.rs"]
 mod actions;
+#[path = "extras_game.rs"]
+mod game;
+#[path = "extras_monitor.rs"]
+mod monitor;
 #[path = "extras_sources.rs"]
 mod sources;
+#[path = "extras_stack.rs"]
+mod stack;
 use actions::{Probe, State};
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 15] = [
     "Сеть",
     "Диски",
     "Батареи",
@@ -41,20 +48,25 @@ const NAMES: [&str; 12] = [
     "Быстрые действия",
     "История музыки",
     "Корзина",
+    "Процессы",
+    "Охлаждение",
+    "Игровая сессия",
 ];
 pub struct Extras {
+    stacks: stack::Stacks,
+    gaming: game::Gaming,
     press: Option<(usize, POINT, i32, i32)>,
     state: State,
     fast: Instant,
     placement: Instant,
     front: bool,
-    cards: [Option<Layer>; 12],
-    dirty: [bool; 12],
+    cards: [Option<Layer>; 15],
+    dirty: [bool; 15],
     sample: Sample,
     pending: Option<Receiver<Sample>>,
     next: Instant,
     local_next: Instant,
-    enabled: [bool; 12],
+    enabled: [bool; 15],
     area: Rect,
     low: std::collections::BTreeSet<String>,
     messages: Vec<String>,
@@ -62,18 +74,20 @@ pub struct Extras {
 impl Extras {
     pub fn new() -> Self {
         Self {
+            stacks: Default::default(),
+            gaming: Default::default(),
             press: None,
             state: State::default(),
             fast: Instant::now(),
             placement: Instant::now(),
             front: false,
             cards: std::array::from_fn(|_| None),
-            dirty: [true; 12],
+            dirty: [true; 15],
             sample: Sample::default(),
             pending: None,
             next: Instant::now(),
             local_next: Instant::now(),
-            enabled: [false; 12],
+            enabled: [false; 15],
             area: Rect::default(),
             low: Default::default(),
             messages: Vec::new(),
@@ -83,12 +97,14 @@ impl Extras {
         std::mem::take(&mut self.messages)
     }
     pub fn repaint(&mut self) {
-        self.dirty = [true; 12];
+        self.dirty = [true; 15];
     }
     pub fn metrics(&mut self) {
         self.dirty[0] = true;
         self.dirty[1] = true;
         self.dirty[4] = true;
+        self.dirty[13] = true;
+        self.gaming.sampled = true;
     }
     pub fn down(&mut self, h: HWND, p: POINT, cfg: &Settings) -> Option<(usize, i32, i32)> {
         self.press = None;
@@ -116,6 +132,7 @@ impl Extras {
             let r = cfg.snap_widget(i + 4, proposed, work_for(proposed));
             if r != old {
                 cfg.extra_pos[i] = Some(r);
+                self.moved(cfg, i + 4);
                 if let Some(card) = self.cards[i].as_mut() {
                     card.place(r, HWND_TOP)
                 }
@@ -127,6 +144,7 @@ impl Extras {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(data) => {
+                    self.dirty[12] |= self.sample.processes.rows != data.processes.rows;
                     self.dirty[0] |= self.sample.ping != data.ping;
                     self.dirty[6] |= self.sample.games != data.games;
                     self.dirty[7] |= self.sample.discord != data.discord;
@@ -144,9 +162,10 @@ impl Extras {
                 Err(mpsc::TryRecvError::Empty) => return,
             }
         }
-        let [network, _, battery, downloads, _, notes, steam, discord, _, _, _, bin] = self.enabled;
+        let [network, _, battery, downloads, _, notes, steam, discord, _, _, _, bin, processes, _, _] =
+            self.enabled;
         let now = Instant::now();
-        let fast = (network || discord) && now >= self.fast;
+        let fast = (network || discord || processes) && now >= self.fast;
         let local = (downloads || notes || bin) && now >= self.local_next;
         let remote = (steam || battery) && now >= self.next;
         if !local && !remote && !fast {
@@ -174,6 +193,9 @@ impl Extras {
                 }
             }
             if fast {
+                if processes {
+                    sample.processes.update();
+                }
                 if network {
                     sample.ping.record(crate::connections::probe());
                 }
@@ -204,9 +226,10 @@ impl Extras {
         front: bool,
         drag: Option<usize>,
     ) {
-        let updated = self.enabled != cfg.extra || self.area != area;
+        let shown = std::array::from_fn(|i| !self.hidden(cfg, i + 4));
+        let updated = self.enabled != shown || self.area != area;
         if updated {
-            self.enabled = cfg.extra;
+            self.enabled = shown;
             self.area = area;
             self.repaint();
             self.next = Instant::now();
@@ -214,7 +237,7 @@ impl Extras {
             self.fast = Instant::now();
         }
         self.dirty[8] |= self.state.timer.tick(Instant::now(), &mut self.messages);
-        if self.enabled == [false; 12] {
+        if self.enabled == [false; 15] {
             if updated {
                 for card in &mut self.cards {
                     *card = None;
@@ -256,8 +279,10 @@ impl Extras {
                     _ => free_slot(cfg, area, i),
                 };
                 cfg.extra_pos[i] = Some(r);
-                let image = render(fonts, r, i, &stats, &self.sample, &self.state);
-                self.dirty[i] = !card.upload(r, &image, 255);
+                let image = stack::decorated(cfg, i + 4, fonts, |fonts| {
+                    render(fonts, r, i, &stats, &self.sample, &self.state)
+                });
+                self.dirty[i] = !card.upload(r, &image, crate::draw::alpha(cfg, i + 4));
             }
             if let Some(r) = cfg.extra_pos[i] {
                 card.place(r, if front { HWND_TOP } else { HWND_BOTTOM });
@@ -266,10 +291,10 @@ impl Extras {
     }
 }
 
-pub(crate) fn layout(cfg: &Settings, area: Rect) -> [Rect; 12] {
+pub(crate) fn layout(cfg: &Settings, area: Rect) -> [Rect; 15] {
     let mut copy = cfg.clone();
     for enabled in [true, false] {
-        for i in 0..12 {
+        for i in 0..15 {
             if cfg.extra[i] != enabled {
                 continue;
             }
@@ -349,6 +374,9 @@ fn render(
             "ДЕЙСТВИЯ",
             "МУЗЫКА",
             "КОРЗИНА",
+            "ПРОЦЕССЫ",
+            "ДАТЧИКИ",
+            "СЕССИЯ",
         ][index],
         77.,
         29.,
@@ -363,6 +391,15 @@ fn render(
         9 => "Быстрый доступ".into(),
         10 => state.title(),
         11 => "Открыть  ›".into(),
+        12 => {
+            if state.memory_sort {
+                "Память  ↓  /  CPU".into()
+            } else {
+                "Память  /  CPU  ↓".into()
+            }
+        }
+        13 => "AIDA64  ·  об/мин".into(),
+        14 => state.session.title(fonts, s),
         1 => "Свободно   /   Всего".into(),
         2 => "Bluetooth".into(),
         3 => "Последние файлы".into(),
@@ -379,6 +416,9 @@ fn render(
         t,
     );
     match index {
+        12 => sample.processes.draw(&mut b, fonts, state.memory_sort),
+        13 => monitor::cooling(&mut b, fonts, stats),
+        14 => state.session.draw(&mut b, fonts),
         6..=11 => state.draw(&mut b, fonts, index, sample),
         0 => {
             for (i, x) in [114., 298.].into_iter().enumerate() {
@@ -586,7 +626,7 @@ fn render(
 fn free_slot_avoids_existing_cards() {
     let area = Rect::new(0, 0, 2560, 1392);
     let mut cfg = Settings::new(area);
-    cfg.extra = [true; 12];
+    cfg.extra = [true; 15];
     let positions = layout(&cfg, area);
     for (i, p) in positions.into_iter().enumerate() {
         let r = free_slot(&cfg, area, i);
@@ -604,7 +644,7 @@ fn preview_extra_cards() {
         return;
     };
     let fonts = Fonts::load().unwrap();
-    let mut image = Pixmap::new(1648, 462).unwrap();
+    let mut image = Pixmap::new(2060, 462).unwrap();
     let mut stats = crate::metrics::Metrics::new().sample();
     stats.traffic = std::array::from_fn(|i| {
         Some([
@@ -621,7 +661,7 @@ fn preview_extra_cards() {
         ..Default::default()
     };
     sample.ping.record(Some((1, Some(12))));
-    for i in 0..12 {
+    for i in 0..15 {
         for scale in [65, 100, 150] {
             let r = Rect::new(0, 0, (412 * scale + 50) / 100, (154 * scale + 50) / 100);
             let card = render(&fonts, r, i, &stats, &sample, &State::default());

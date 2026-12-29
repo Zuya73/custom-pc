@@ -9,6 +9,9 @@ mod dock_apps;
 mod dock_draw;
 mod draw;
 mod extras;
+mod feedback;
+mod file_bar;
+mod folder_theme;
 mod glass;
 mod gpu;
 mod guides;
@@ -16,12 +19,14 @@ mod indicators;
 mod launcher;
 mod layer;
 mod link;
+mod lock_art;
 mod metrics;
 mod music;
 mod osd;
 mod pacing;
 mod switcher;
 mod updates;
+mod workspace;
 
 mod notice;
 mod overflow;
@@ -160,12 +165,8 @@ fn main() {
             message("Neon Tokyo уже запущена. Закройте её через значок в трее перед запуском другой версии.");
             return;
         }
-        if let Some(fonts) = draw::Fonts::load() {
-            if !ui::run(fonts, arg == "--smoke") {
-                message("Ошибка создания окон виджетов.");
-            }
-        } else {
-            message("Не удалось загрузить системный шрифт Segoe UI.")
+        if !ui::run(arg == "--smoke") {
+            message("Не удалось загрузить шрифты Segoe UI или создать окна Neon.");
         }
         CloseHandle(lock);
     }

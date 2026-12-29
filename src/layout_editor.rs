@@ -4,7 +4,7 @@ use windows_sys::Win32::{
     Graphics::Gdi::*,
     System::{ProcessStatus::*, Threading::*},
 };
-const LABELS: [&str; 16] = [
+pub(super) const LABELS: [&str; 19] = [
     "Часы",
     "Система",
     "Погода",
@@ -21,6 +21,9 @@ const LABELS: [&str; 16] = [
     "Действия",
     "История",
     "Корзина",
+    "Процессы",
+    "Охлаждение",
+    "Отчёт",
 ];
 fn visible(s: &Settings, i: usize) -> bool {
     if i < 4 {
@@ -98,7 +101,7 @@ fn inside(r: Rect, x: i32, y: i32) -> bool {
 pub(super) fn contains(x: i32, y: i32) -> bool {
     inside(Rect::new(225, 148, 505, 282), x, y)
 }
-fn positions(s: &Settings) -> [Rect; 16] {
+fn positions(s: &Settings) -> [Rect; 19] {
     let extra = crate::extras::layout(s, area());
     std::array::from_fn(|i| if i < 4 { s.panels[i] } else { extra[i - 4] })
 }
@@ -113,7 +116,7 @@ impl Editor {
         if visible(s, self.current) {
             Some(self.current)
         } else {
-            (0..16).find(|&i| visible(s, i))
+            (0..19).find(|&i| visible(s, i))
         }
     }
     pub(super) fn name(&self, s: &Settings) -> &'static str {
@@ -122,8 +125,8 @@ impl Editor {
     pub(super) fn cycle(&mut self, s: &Settings, dir: i32) {
         self.cancel();
         let from = self.selected(s).unwrap_or_default();
-        for j in 1..=16 {
-            let i = (from as i32 + dir * j).rem_euclid(16) as usize;
+        for j in 1..=19 {
+            let i = (from as i32 + dir * j).rem_euclid(19) as usize;
             if visible(s, i) {
                 self.current = i;
                 break;
@@ -137,8 +140,8 @@ impl Editor {
     pub(super) fn dragging(&self) -> bool {
         self.drag.is_some()
     }
-    fn pick(&mut self, s: &Settings, x: i32, y: i32, map: Map, rects: &[Rect; 16]) -> bool {
-        for i in (0..16).rev() {
+    fn pick(&mut self, s: &Settings, x: i32, y: i32, map: Map, rects: &[Rect; 19]) -> bool {
+        for i in (0..19).rev() {
             if visible(s, i) && inside(map.project(rects[i]), x, y) {
                 self.current = i;
                 return true;
@@ -180,11 +183,21 @@ impl Editor {
         if !visible(s, self.current) || s.locked.get(self.current).copied().unwrap_or(false) {
             return false;
         }
-        if self.current < 4 {
-            std::mem::replace(&mut s.panels[self.current], r) != r
-        } else {
-            s.extra_pos[self.current - 4].replace(r) != Some(r)
+        let group = s.stacks[self.current];
+        if group != 0 && (0..4).any(|i| s.stacks[i] == group && s.locked[i]) {
+            return false;
         }
+        let mut changed = false;
+        for i in 0..19 {
+            if i == self.current || (group != 0 && s.stacks[i] == group) {
+                changed |= if i < 4 {
+                    std::mem::replace(&mut s.panels[i], r) != r
+                } else {
+                    s.extra_pos[i - 4].replace(r) != Some(r)
+                };
+            }
+        }
+        changed
     }
     pub(super) fn finish(&mut self, s: &mut Settings, x: i32, y: i32) -> bool {
         if !contains(x, y) {
@@ -255,7 +268,7 @@ impl Editor {
                 }
             }
         }
-        for i in (0..16).filter(|i| Some(*i) != selected).chain(selected) {
+        for i in (0..19).filter(|i| Some(*i) != selected).chain(selected) {
             if !visible(s, i) {
                 continue;
             }
@@ -472,4 +485,163 @@ mod tests {
         assert!(u.caption.contains("RAM"));
         assert!(!u.update());
     }
+}
+
+#[derive(Default)]
+pub(super) struct Frames {
+    values: std::collections::VecDeque<f32>,
+}
+impl Frames {
+    pub(super) fn sample(&mut self, ms: f32) {
+        if !ms.is_finite() || ms <= 0. {
+            return;
+        }
+        if self.values.len() == 120 {
+            self.values.pop_front();
+        }
+        self.values.push_back(ms);
+    }
+    fn stats(&self) -> Option<(f32, f32)> {
+        if self.values.is_empty() {
+            return None;
+        }
+        let mut sorted = self.values.iter().copied().collect::<Vec<_>>();
+        sorted.sort_unstable_by(f32::total_cmp);
+        let avg = sorted.iter().sum::<f32>() / sorted.len() as f32;
+        Some((avg, sorted[(sorted.len() * 95).div_ceil(100) - 1]))
+    }
+    pub(super) fn draw(&self, b: &mut Pixmap, f: &Fonts, fps: u32) {
+        tile(b, 225, 465, 505, 62, [29, 20, 45, 220]);
+        let Some((avg, p95)) = self.stats() else {
+            label(b, f, "Время кадра · ожидание анимации", 240, 495, 14., PALE);
+            return;
+        };
+        label(b, f, &format!("Кадр   {avg:.1} мс"), 239, 483, 14., WHITE);
+        label(b, f, &format!("P95    {p95:.1} мс"), 239, 506, 13., MUTED);
+        let budget = 1000. / fps.max(1) as f32;
+        let ceiling = (budget * 2.).max(p95);
+        for (i, &sample) in self.values.iter().rev().enumerate() {
+            let h = (sample / ceiling * 40.).clamp(2., 40.);
+            let shape = round(714. - 3. * i as f32, 517. - h, 2., h, 1.);
+            fill(
+                b,
+                &shape,
+                &solid(if sample > budget * 1.25 { PINK } else { ICE }),
+                Transform::identity(),
+            );
+        }
+    }
+}
+
+pub(super) fn preview(b: &mut Pixmap, f: &Fonts, cfg: &Settings, i: usize) {
+    let t = Transform::identity();
+    let x = 239.;
+    let y = 426.;
+    let alpha = cfg.widget_alpha[i] as f32 / 100.;
+    for q in 0..5 {
+        for j in 0..11 {
+            tile(
+                b,
+                226 + 25 * j,
+                414 + 23 * q,
+                24,
+                22,
+                if (j + q) % 2 == 0 {
+                    [68, 54, 93, 155]
+                } else {
+                    [105, 82, 130, 130]
+                },
+            );
+        }
+    }
+    let shape = round(x, y, 250., 89., 16.);
+    for n in (1..=7).rev() {
+        let opacity = (cfg.widget_glow[i] as f32 * (8 - n) as f32 * 0.05) as u8;
+        if opacity != 0 {
+            let mut ink = LILAC;
+            ink[3] = opacity;
+            line(b, &shape, &solid(ink), n as f32 * 3., t);
+        }
+    }
+    fill(
+        b,
+        &shape,
+        &gradient(
+            x,
+            y,
+            250.,
+            89.,
+            &[
+                [40, 22, 57, (236. * alpha) as u8],
+                [16, 11, 30, (242. * alpha) as u8],
+            ],
+        ),
+        t,
+    );
+    line(b, &shape, &edge(250., 89.), 1.4, t);
+    let font = if cfg.widget_font[i] == 2 || (cfg.widget_font[i] == 0 && i == 0) {
+        &f.light
+    } else {
+        &f.semibold
+    };
+    text(b, font, LABELS[i], (364., 456.), 24., 0., WHITE);
+    text(b, font, "12 : 48", (364., 489.), 16., 1., ICE);
+    label(b, f, "Предпросмотр", 518, 433, 15., LILAC);
+    let stack = cfg.stacks[i];
+    let detail = if stack == 0 {
+        "Без стопки".into()
+    } else {
+        format!(
+            "В стопке  ·  {}",
+            cfg.stacks.iter().filter(|&&id| id == stack).count()
+        )
+    };
+    label(b, f, &detail, 518, 463, 14., WHITE);
+    label(
+        b,
+        f,
+        if visible(cfg, i) {
+            "Карточка включена"
+        } else {
+            "Карточка выключена"
+        },
+        518,
+        493,
+        13.,
+        MUTED,
+    );
+}
+#[test]
+fn frame_history_is_bounded_and_ignores_invalid_samples() {
+    let mut frames = Frames::default();
+    for x in [0., -1., f32::NAN, f32::INFINITY] {
+        frames.sample(x)
+    }
+    assert_eq!(frames.stats(), None);
+    for _ in 0..200 {
+        frames.sample(10.);
+    }
+    for _ in 0..12 {
+        frames.sample(20.);
+    }
+    assert_eq!(frames.values.len(), 120);
+    assert_eq!(frames.stats(), Some((11., 20.)));
+}
+#[test]
+fn stack_moves_all_members_and_respects_locked_anchors() {
+    let mut s = Settings::new(Rect::new(0, 0, 1920, 1080));
+    s.stacks[0] = 1;
+    s.stacks[17] = 1;
+    let card = Rect::new(50, 50, 412, 154);
+    let editor = Editor::default();
+    assert!(editor.commit(&mut s, card));
+    assert_eq!(s.extra_pos[13], Some(card));
+    s.locked[0] = true;
+    s.extra[13] = true;
+    let editor = Editor {
+        current: 17,
+        ..Default::default()
+    };
+    assert!(!editor.commit(&mut s, Rect::new(120, 50, 412, 154)));
+    assert_eq!(s.panels[0], card);
 }

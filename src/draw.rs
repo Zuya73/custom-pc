@@ -24,6 +24,7 @@ pub(crate) fn solid(c: Ink) -> Paint<'static> {
     }
 }
 pub(crate) fn gradient(x: f32, y: f32, w: f32, h: f32, inks: &[Ink]) -> Paint<'static> {
+    let inks = crate::palette::gradient_inks(inks);
     let stops = inks
         .iter()
         .enumerate()
@@ -101,9 +102,11 @@ pub fn local() -> NaiveDateTime {
         .and_hms_opt(t.wHour as u32, t.wMinute as u32, 0)
         .unwrap()
 }
+mod feedback;
+pub(crate) use feedback::{alpha, bass};
 pub struct Fonts {
-    pub(crate) light: Font,
-    pub(crate) semibold: Font,
+    pub(crate) light: std::sync::Arc<Font>,
+    pub(crate) semibold: std::sync::Arc<Font>,
 }
 impl Fonts {
     pub fn load() -> Option<Self> {
@@ -121,8 +124,8 @@ impl Fonts {
             let light = s.spawn(|| get("segoeuil.ttf"));
             let semibold = get("seguisb.ttf")?;
             Some(Self {
-                light: light.join().ok()??,
-                semibold,
+                light: light.join().ok()??.into(),
+                semibold: semibold.into(),
             })
         })
     }
@@ -400,6 +403,10 @@ fn temp(n: i32) -> String {
 }
 
 pub(crate) fn meters(b: &mut Pixmap, values: [f32; 3]) {
+    if card_page(1) == 4 {
+        trends::thermal_head(b);
+        return;
+    }
     if card_page(1) != 0 {
         return;
     }
@@ -1060,6 +1067,9 @@ impl Fonts {
                     label(b, "Нет данных о погоде", 206., 76., 16., PALE);
                     return;
                 };
+                if page == 6 {
+                    return trends::rain(self, b, f, offline);
+                }
                 if page == 5 {
                     return trends::week(self, b, f, offline);
                 }
@@ -1312,7 +1322,7 @@ fn check_widget_pages(forecast: Forecast, offline: bool) {
         card
     };
     let _overview = render(2);
-    for page in [1, 5, 0] {
+    for page in [1, 6, 5, 0] {
         weather_click(100, 30, Some(&forecast));
         assert_eq!(card_page(2), page);
         let _card = render(2);
@@ -1396,6 +1406,8 @@ pub(crate) fn weather_click(x: i32, y: i32, forecast: Option<&Forecast>) {
     let Some(f) = forecast else { return };
     let mut pages = CARD_PAGES.get();
     pages[2] = if pages[2] == 1 {
+        6
+    } else if pages[2] == 6 {
         5
     } else if pages[2] != 0 {
         0

@@ -29,9 +29,47 @@ impl Toast {
         self.base = None;
     }
     pub fn show(&mut self, fonts: &Fonts, msg: &str) {
+        self.open(paint(fonts, msg));
+    }
+    pub fn track(&mut self, fonts: &Fonts, track: &crate::music::Track) {
+        let Some(cover) = &track.cover else {
+            self.show(fonts, &track.title);
+            return;
+        };
+        let mut b = background();
+        b.draw_pixmap(
+            0,
+            0,
+            cover.as_ref().as_ref(),
+            &tiny_skia::PixmapPaint {
+                quality: tiny_skia::FilterQuality::Bicubic,
+                ..Default::default()
+            },
+            tiny_skia::Transform::from_scale(
+                46. / cover.width() as f32,
+                46. / cover.height() as f32,
+            )
+            .post_translate(17., 14.),
+            None,
+        );
+        crate::launcher::label(&mut b, fonts, &track.title, (78, 26, 268), 16., draw::WHITE);
+        crate::launcher::label(
+            &mut b,
+            fonts,
+            if track.artist.is_empty() {
+                "Яндекс Музыка"
+            } else {
+                &track.artist
+            },
+            (78, 49, 268),
+            14.,
+            draw::LILAC,
+        );
+        self.open(b);
+    }
+    fn open(&mut self, img: tiny_skia::Pixmap) {
         let a = area();
         let pos = Rect::new(a.right() - 384, a.bottom() - 106, 370, 78).fit(a);
-        let img = paint(fonts, msg);
         if self.layer.upload(pos, &img, 1) {
             self.layer.place(pos, HWND_TOPMOST);
             self.alpha = 1;
@@ -83,7 +121,7 @@ impl Toast {
         progress < 1.
     }
 }
-fn paint(f: &Fonts, msg: &str) -> tiny_skia::Pixmap {
+fn background() -> tiny_skia::Pixmap {
     let mut b = tiny_skia::Pixmap::new(370, 78).unwrap();
     let t = tiny_skia::Transform::identity();
     let p = draw::round(2., 2., 366., 74., 18.);
@@ -94,6 +132,10 @@ fn paint(f: &Fonts, msg: &str) -> tiny_skia::Pixmap {
         t,
     );
     draw::line(&mut b, &p, &draw::edge(368., 76.), 1.4, t);
+    b
+}
+fn paint(f: &Fonts, msg: &str) -> tiny_skia::Pixmap {
+    let mut b = background();
     draw::text(
         &mut b,
         &f.semibold,
