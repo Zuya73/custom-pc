@@ -6,6 +6,9 @@ use crate::{
 };
 use tiny_skia::{PathBuilder, Pixmap, PixmapPaint, Transform};
 
+#[path = "dock_style.rs"]
+mod style;
+pub(crate) use style::styled;
 fn plate(width: u32, height: f32) -> Pixmap {
     let mut b = Pixmap::new(width, 48).unwrap();
     let w = width as f32;
@@ -153,6 +156,16 @@ struct Transition {
 pub struct Motion {
     effects: bool,
     pub zoom: bool,
+    pub dividers: bool,
+    pub icon_style: u8,
+    pub progress: bool,
+    pub halo: u8,
+    pub subdued: f32,
+    halo_x: f32,
+    halo_strength: f32,
+    shift: style::Slide,
+    styled_icons: Vec<Option<Pixmap>>,
+    borders: Vec<bool>,
     pressed: Option<usize>,
     compression: Vec<f32>,
     transition: Option<Transition>,
@@ -179,6 +192,16 @@ impl Motion {
             plate: None,
             effects: true,
             zoom: true,
+            dividers: true,
+            icon_style: 0,
+            progress: true,
+            halo: 50,
+            subdued: 0.,
+            halo_x: 0.,
+            halo_strength: 0.,
+            shift: Default::default(),
+            styled_icons: vec![],
+            borders: vec![],
             pressed: None,
             compression: Vec::new(),
             target: None,
@@ -189,6 +212,43 @@ impl Motion {
     }
     pub fn set_effects(&mut self, value: bool) {
         self.effects = value;
+    }
+    pub fn reorder(&mut self, from: usize, to: usize, count: usize) {
+        if self.effects {
+            self.shift.shift(from, to, count);
+        }
+        self.icons_changed()
+    }
+    pub fn lighting(&mut self, x: Option<f32>, quiet: bool, animate: bool) -> bool {
+        let dt = self.last.elapsed().as_secs_f32().min(0.035);
+        let t = if animate { 1. - (-dt * 20.).exp() } else { 1. };
+        let settle = |v: &mut f32, goal: f32, tol: f32| {
+            if *v == goal {
+                return false;
+            }
+            *v += t * (goal - *v);
+            if (*v - goal).abs() < tol {
+                *v = goal
+            }
+            true
+        };
+        let mut changed = settle(&mut self.subdued, if quiet { 1. } else { 0. }, 0.01);
+        if let Some(pos) = x.filter(|_| self.halo > 0) {
+            if self.halo_strength < 0.01 {
+                self.halo_x = pos;
+            }
+            changed |= settle(&mut self.halo_x, pos, 0.5)
+        }
+        changed |= settle(
+            &mut self.halo_strength,
+            if x.is_some() {
+                self.halo as f32 / 100.
+            } else {
+                0.
+            },
+            0.01,
+        );
+        changed
     }
     pub fn invalidate(&mut self) {
         self.plate = None;
@@ -221,14 +281,15 @@ impl Motion {
         }
     }
     fn transition_progress(&self) -> f32 {
-        self.transition
-            .as_ref()
-            .map_or(1., |tr| (tr.start.elapsed().as_secs_f32() / 0.18).min(1.))
+        self.transition.as_ref().map_or(1., |tr| {
+            crate::motion::fraction(tr.start.elapsed().as_secs_f32() / 0.18)
+        })
     }
     fn center(&self, i: usize) -> f32 {
         98. + self.pitch * (i as f32 + 0.5)
     }
     pub fn configure(&mut self, pitch: i32, height: i32) {
+        self.shift = Default::default();
         self.pitch = pitch as f32;
         self.height = height as f32;
         self.cursor = None;
@@ -239,7 +300,7 @@ impl Motion {
             Some(32.)
         } else {
             apps.iter()
-                .position(|a| a.active && a.progress.is_none())
+                .position(|a| a.active && (!self.progress || a.progress.is_none()))
                 .map(|i| self.center(i))
         };
         let t = if animate {
@@ -336,7 +397,10 @@ impl Motion {
         if !animate || self.transition_progress() >= 1. {
             self.transition = None;
         }
-        moving || self.pulse.is_some() || self.transition.is_some()
+        self.shift.advance(count, animate)
+            || moving
+            || self.pulse.is_some()
+            || self.transition.is_some()
     }
     fn level(&self, i: usize) -> f32 {
         self.levels.get(i).copied().unwrap_or_default()
@@ -405,6 +469,23 @@ fn paint_dock(
     let width = 108 + motion.pitch as u32 * apps.len() as u32;
     if motion.colors.len() != apps.len() {
         motion.colors = apps.iter().map(|a| accent(a.icon.as_ref())).collect();
+        motion.styled_icons = apps
+            .iter()
+            .map(|a| styled(a.icon.as_ref()?, motion.icon_style))
+            .collect();
+        motion.borders.clear();
+        if motion.dividers {
+            let mut last = None;
+            for a in apps {
+                let key = if a.pinned() {
+                    crate::dock_apps::groups::group(a)
+                } else {
+                    usize::MAX
+                };
+                motion.borders.push(last.is_some_and(|prev| prev != key));
+                last = Some(key);
+            }
+        }
     }
     let inset = (48. - motion.height) / 2.;
     if motion.plate.as_ref().is_some_and(|p| p.width() != width) {
@@ -415,6 +496,46 @@ fn paint_dock(
         .get_or_insert_with(|| plate(width, motion.height))
         .clone();
     let t = Transform::identity();
+    if motion.halo_strength > 0.01 {
+        let center = tiny_skia::Point::from_xy(motion.halo_x, 24.);
+        let stop = |offset, alpha: f32| {
+            let mut ink = LILAC;
+            ink[3] = (motion.halo_strength * alpha).round() as u8;
+            tiny_skia::GradientStop::new(offset, crate::draw::color(ink))
+        };
+        if let Some(shader) = tiny_skia::RadialGradient::new(
+            center,
+            center,
+            53.,
+            vec![stop(0., 87.), stop(0.52, 28.), stop(1., 0.)],
+            tiny_skia::SpreadMode::Pad,
+            t,
+        ) {
+            let paint = tiny_skia::Paint {
+                shader,
+                ..Default::default()
+            };
+            fill(
+                &mut b,
+                &round(3., 3. + inset, width as f32 - 6., motion.height - 6., 15.),
+                &paint,
+                t,
+            )
+        }
+    }
+    if motion.dividers {
+        for j in 0..apps.len() {
+            if j == 0 || motion.borders.get(j) == Some(&true) {
+                let x = 98. + motion.pitch * j as f32;
+                fill(
+                    &mut b,
+                    &round(x - 0.7, 13., 1.4, 22., 0.7),
+                    &solid([196, 168, 250, 109]),
+                    t,
+                );
+            }
+        }
+    }
     let k = motion.level(0);
     highlight(&mut b, 32., 38., if open { 1. } else { k });
     let zoom = 0.14 * motion.zoom_level(0) - 0.16 * motion.pressure(0);
@@ -448,7 +569,7 @@ fn paint_dock(
     handle.move_to(79., 27.);
     handle.line_to(85., 33.);
     line(&mut b, &handle.finish().unwrap(), &ink, 2.4, lift);
-    let t_in = 1. - (1. - motion.transition_progress()).powi(3);
+    let t_in = motion.transition_progress();
     if let Some(tr) = &motion.transition {
         for (i, icon) in &tr.leaving {
             let x = motion.center(*i).min(width as f32 - 29.);
@@ -479,7 +600,7 @@ fn paint_dock(
         } else {
             1.
         };
-        let x = motion.center(i);
+        let x = motion.center(i) + motion.shift.get(i) * motion.pitch;
         let k = motion.level(i + 2);
         let pulse = motion.bounce(i + 2);
         highlight(&mut b, x, 38., if app.active { 0.63 + 0.37 * k } else { k });
@@ -490,7 +611,7 @@ fn paint_dock(
         if intensity > 0.01 {
             glow(&mut b, x, y, motion.colors[i], intensity);
         }
-        if let Some(icon) = &app.icon {
+        if let Some(icon) = motion.styled_icons[i].as_ref().or(app.icon.as_ref()) {
             let size = (32. + zoom * 5. + pulse * 3.5 - press * 5.)
                 .min(motion.pitch - 1.)
                 .min(38.)
@@ -534,7 +655,7 @@ fn paint_dock(
                 .collect::<String>();
             text(&mut b, &fonts.semibold, &initial, (x, y), 14., 0., WHITE)
         }
-        if let Some(v) = app.progress {
+        if let Some(v) = app.progress.filter(|_| motion.progress) {
             fill(
                 &mut b,
                 &round(x - 16., 41. - inset, 32., 3., 1.5),
@@ -559,7 +680,8 @@ fn paint_dock(
         } else {
             app.group_count()
         };
-        if alert || count > 1 {
+        if motion.subdued < 1. && (alert || count > 1) {
+            let alpha = (255. * (1. - motion.subdued) * opacity) as u8;
             let value = if count > 9 {
                 "9+".to_string()
             } else {
@@ -568,8 +690,10 @@ fn paint_dock(
             let cx = x + 11.;
             let cy = 11.;
             let bubble = round(cx - 8., cy - 7., 16., 14., 7.);
-            line(&mut b, &bubble, &solid([26, 16, 40, 255]), 3., t);
-            fill(&mut b, &bubble, &solid(if alert { PINK } else { PALE }), t);
+            let mut tint = if alert { PINK } else { PALE };
+            tint[3] = alpha;
+            line(&mut b, &bubble, &solid([26, 16, 40, alpha]), 3., t);
+            fill(&mut b, &bubble, &solid(tint), t);
             text(
                 &mut b,
                 &fonts.semibold,
@@ -577,7 +701,7 @@ fn paint_dock(
                 (cx, cy),
                 10.,
                 0.,
-                [35, 19, 55, 255],
+                [35, 19, 55, alpha],
             );
         }
     }

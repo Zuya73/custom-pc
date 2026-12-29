@@ -88,11 +88,11 @@ impl Toast {
             return false;
         }
         let progress = if crate::ui::animations_enabled() {
-            (elapsed.min(4.5 - elapsed) / 0.19).clamp(0., 1.)
+            crate::motion::fraction(elapsed.min(4.5 - elapsed) / 0.19)
         } else {
             1.
         };
-        let ease = 1. - (1. - progress).powi(3);
+        let ease = progress;
         let pos = Rect {
             y: r.y + ((1. - ease) * 10.) as i32,
             ..r

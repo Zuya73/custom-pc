@@ -1,5 +1,5 @@
 use super::{edge, fill, round, solid, text, Fonts, ICE, LILAC, PALE, PINK, WHITE};
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 use std::{
     cell::RefCell,
     collections::BTreeSet,
@@ -53,7 +53,60 @@ fn read(file: &std::path::Path) -> Option<Vec<Item>> {
     parse(&raw)
 }
 pub(crate) fn edit() {
-    editor::open();
+    editor::open(None);
+}
+
+thread_local! { static MONTH:std::cell::Cell<i32>=const{std::cell::Cell::new(0)}; }
+pub(super) fn month(today: NaiveDateTime) -> NaiveDateTime {
+    let delta = MONTH.get();
+    let offset = chrono::Months::new(delta.unsigned_abs());
+    let base = today.with_day(1).unwrap();
+    if delta < 0 {
+        base - offset
+    } else {
+        base + offset
+    }
+}
+fn hit(base: NaiveDate, x: i32, y: i32) -> Option<NaiveDate> {
+    if !(147..399).contains(&x) || !(33..141).contains(&y) {
+        return None;
+    }
+    let slot = (y - 33) / 18 * 7 + (x - 147) / 36;
+    let offset = base.weekday().num_days_from_monday() as i32;
+    base.with_day((slot + 1 - offset).try_into().ok()?)
+}
+pub(super) fn month_click(x: i32, y: i32) -> bool {
+    if (20..141).contains(&x) && (9..35).contains(&y) {
+        MONTH.set(match x {
+            ..=60 => (MONTH.get() - 1).max(-120),
+            100.. => (MONTH.get() + 1).min(120),
+            _ => 0,
+        });
+        return true;
+    }
+    if let Some(date) = hit(month(super::local()).date(), x, y) {
+        editor::open(Some(date));
+        return true;
+    }
+    MONTH.set(0);
+    false
+}
+#[test]
+fn month_navigation_and_hit_testing() {
+    let now = NaiveDate::from_ymd_opt(2024, 1, 31)
+        .unwrap()
+        .and_hms_opt(9, 0, 0)
+        .unwrap();
+    assert!(month_click(116, 22));
+    let feb = month(now).date();
+    assert_eq!(hit(feb, 165, 42), None);
+    assert_eq!(hit(feb, 273, 114), feb.with_day(29));
+    assert_eq!(hit(feb, 309, 114), None);
+    assert!(month_click(80, 22));
+    assert_eq!(month(now).date(), now.date().with_day(1).unwrap());
+    assert!(month_click(42, 22));
+    assert_eq!(month(now).year(), 2023);
+    assert!(month_click(80, 22));
 }
 
 fn persist(file: &std::path::Path, original: &[Item], items: &[Item]) -> Result<(), &'static str> {
@@ -333,7 +386,7 @@ mod editor {
             _ => DefWindowProcW(h, msg, wp, lp),
         }
     }
-    pub(super) fn open() {
+    pub(super) fn open(date: Option<NaiveDate>) {
         if OPEN.swap(true, SeqCst) {
             let h = WINDOW.load(SeqCst);
             if !h.is_null() {
@@ -346,9 +399,9 @@ mod editor {
         }
         if std::thread::Builder::new()
             .name("neon-calendar".into())
-            .spawn(|| {
+            .spawn(move || {
                 unsafe {
-                    run();
+                    run(date);
                 }
                 OPEN.store(false, SeqCst);
             })
@@ -357,7 +410,7 @@ mod editor {
             OPEN.store(false, SeqCst);
         }
     }
-    unsafe fn run() {
+    unsafe fn run(date: Option<NaiveDate>) {
         let module = GetModuleHandleW(null());
         let font = CreateFontW(
             -17,
@@ -503,6 +556,22 @@ mod editor {
         );
         child(w!("STATIC"), STATUS, "", 0, 24, 397, 544, 26);
         refresh(h);
+        if let Some(day) = date {
+            let selected = FORM.with_borrow(|f| {
+                f.as_ref()?
+                    .items
+                    .iter()
+                    .position(|(dt, _)| dt.date() == day)
+            });
+            if let Some(index) = selected {
+                list(h, Some(index))
+            } else {
+                set(h, DATE, &day.format("%d.%m.%Y").to_string());
+                if day != super::super::local().date() {
+                    set(h, TIME, "09:00");
+                }
+            }
+        }
         ShowWindow(h, SW_SHOWNORMAL);
         SetForegroundWindow(h);
         SetFocus(GetDlgItem(h, TITLE));

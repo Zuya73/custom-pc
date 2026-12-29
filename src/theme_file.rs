@@ -1,5 +1,6 @@
 //! Portable themes contain only appearance fields.
-use crate::config::Settings;
+use super::composition::Layout;
+use crate::config::{Rect, Settings};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
@@ -137,9 +138,12 @@ pub(super) enum Reply {
     Game(String, Option<crate::config::GameOptions>),
     Color([u8; 3]),
     Import(Theme),
+    Layout(Box<Layout>),
     Status(&'static str),
 }
 pub(super) enum Request {
+    SaveLayout(Rect),
+    OpenLayout,
     Bind,
     Game(Option<crate::config::GameOptions>),
     Color,
@@ -163,15 +167,19 @@ pub(super) fn choose_color(owner: HWND, [r, g, b]: [u8; 3]) -> Reply {
     let [r, g, b, _] = dialog.rgbResult.to_le_bytes();
     Reply::Color([r, g, b])
 }
-fn choose_path(owner: HWND, save: bool, app: bool) -> Result<PathBuf, &'static str> {
+fn choose_path(owner: HWND, save: bool, app: bool, layout: bool) -> Result<PathBuf, &'static str> {
     let mut buf = vec![0u16; 32768];
     let filter = crate::layer::wide(if app {
         "Приложения (*.exe)\0*.exe\0"
     } else {
-        "Тема Neon Tokyo (*.json)\0*.json\0"
+        "Neon Tokyo (*.json)\0*.json\0"
     });
     if save {
-        let suggested = crate::layer::wide("Neon Tokyo.json");
+        let suggested = crate::layer::wide(if layout {
+            "Neon Tokyo Layout.json"
+        } else {
+            "Neon Tokyo.json"
+        });
         buf[..suggested.len()].copy_from_slice(&suggested);
     }
     let mut dialog = OPENFILENAMEW {
@@ -184,6 +192,10 @@ fn choose_path(owner: HWND, save: bool, app: bool) -> Result<PathBuf, &'static s
         lpstrDefExt: if app { w!("exe") } else { w!("json") },
         lpstrTitle: if app {
             w!("Выберите приложение (.exe) без запуска")
+        } else if layout && save {
+            w!("Экспорт композиции Neon Tokyo")
+        } else if layout {
+            w!("Импорт композиции Neon Tokyo")
         } else if save {
             w!("Экспорт темы Neon Tokyo")
         } else {
@@ -237,13 +249,18 @@ fn choose_path(owner: HWND, save: bool, app: bool) -> Result<PathBuf, &'static s
     }
     Ok(path)
 }
-fn run(owner: HWND, request: Request, t: Theme) -> Reply {
+fn run(owner: HWND, request: Request, t: Theme, layout: Option<Layout>) -> Reply {
     if matches!(request, Request::Color) {
         return choose_color(owner, t.custom_color);
     }
-    let save = matches!(request, Request::Export);
+    let save = matches!(request, Request::Export | Request::SaveLayout(_));
     let app = matches!(request, Request::Bind | Request::Game(_));
-    let path = match choose_path(owner, save, app) {
+    let path = match choose_path(
+        owner,
+        save,
+        app,
+        layout.is_some() || matches!(request, Request::OpenLayout),
+    ) {
         Ok(v) => v,
         Err(e) => return Reply::Status(e),
     };
@@ -261,14 +278,31 @@ fn run(owner: HWND, request: Request, t: Theme) -> Reply {
         {
             return Reply::Status("Сохраните тему вне папки данных Neon");
         }
-        let Ok(bytes) = serde_json::to_vec_pretty(&t) else {
+        let encoded = match &layout {
+            Some(layout) => serde_json::to_vec_pretty(layout),
+            None => serde_json::to_vec_pretty(&t),
+        };
+        let Ok(bytes) = encoded else {
             return Reply::Status("Ошибка создания темы");
         };
         return Reply::Status(if fs::write(path, bytes).is_ok() {
-            "Тема экспортирована"
+            if layout.is_some() {
+                "Композиция экспортирована"
+            } else {
+                "Тема экспортирована"
+            }
         } else {
             "Не удалось записать файл"
         });
+    }
+    if matches!(request, Request::OpenLayout) {
+        return File::open(path)
+            .ok()
+            .and_then(Layout::read)
+            .map(Reply::Layout)
+            .unwrap_or(Reply::Status(
+                "Файл недоступен или формат композиции неверен",
+            ));
     }
     File::open(path)
         .ok()
@@ -278,6 +312,11 @@ fn run(owner: HWND, request: Request, t: Theme) -> Reply {
 }
 pub(super) fn start(owner: HWND, request: Request, cfg: &Settings) -> Receiver<Reply> {
     let t = Theme::from_settings(cfg);
+    let layout = if let Request::SaveLayout(area) = request {
+        Some(Layout::capture(cfg, area))
+    } else {
+        None
+    };
     let owner = owner as usize;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -285,7 +324,7 @@ pub(super) fn start(owner: HWND, request: Request, cfg: &Settings) -> Receiver<R
             CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
         };
         let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
-        let result = run(owner as HWND, request, t);
+        let result = run(owner as HWND, request, t, layout);
         if initialized {
             unsafe { CoUninitialize() }
         }

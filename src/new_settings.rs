@@ -24,6 +24,34 @@ pub(super) const TABS: &[(&str, &str)] = &[
         "Полосы и цвет",
         "Число полос ограничено шириной экрана. Ноль означает авто.",
     ),
+    (
+        "Значки панели",
+        "Колесо над значком переключает окна приложения.",
+    ),
+    (
+        "Анимации",
+        "Проверяйте переходы на образце справа. Изменения обратимы.",
+    ),
+    (
+        "Композиция",
+        "Удерживайте Shift, чтобы отделить карточку от колонки.",
+    ),
+    (
+        "Индикаторы",
+        "Зоны работают при перемещении окна с зажатым Shift.",
+    ),
+    (
+        "Сцена и частоты",
+        "Оформление плеера и баланс частот визуализации.",
+    ),
+    (
+        "Обмен стилями",
+        "Сохраняются оформление и раскладка без файлов и команд.",
+    ),
+    (
+        "Журнал",
+        "64 последних события в памяти. Без имён файлов и окон.",
+    ),
 ];
 fn target(s: &Settings, id: u8) -> [u8; 3] {
     match id {
@@ -138,6 +166,125 @@ pub(super) fn rows(id: usize, s: &Settings, card: usize) -> Vec<Row> {
             ),
             ("Обложка трека", Action::Cover, Toggle(!s.hide_cover)),
         ],
+        5 => vec![
+            (
+                "Стиль значков",
+                New(50),
+                Step(
+                    ["Оригинал", "Стекло", "Моно", "Неон", "Минимал", "Киберпанк"]
+                        [s.dock_icons as usize]
+                        .into(),
+                ),
+            ),
+            ("Разделители групп", New(51), Toggle(s.dock_dividers)),
+            ("Переключать окна колесом", New(52), Toggle(s.dock_wheel)),
+            ("Индикатор прогресса", New(53), Toggle(s.dock_progress)),
+            ("Тихий режим панели", New(54), Toggle(s.dock_quiet)),
+            (
+                "Столбцы в «Пуске»",
+                New(55),
+                Step(s.start_columns.to_string()),
+            ),
+        ],
+        6 => vec![
+            ("Плавные переходы", Action::Motion, Toggle(s.animations)),
+            (
+                "Скорость переходов",
+                New(60),
+                Step(format!("{} %", s.motion_speed)),
+            ),
+            (
+                "Кривая движения",
+                New(61),
+                Step(["Плавно", "Линейно", "Резко"][s.motion_curve as usize].into()),
+            ),
+            ("Свечение за мышью", New(62), Step(format!("{} %", s.halo))),
+            (
+                "Свет по краям рабочего стола",
+                New(63),
+                Toggle(s.ambient_edges),
+            ),
+            ("Базовые переходы", New(64), Button("Сбросить")),
+        ],
+        7 => vec![
+            (
+                "Стиль часов",
+                New(80),
+                Step(
+                    [
+                        "Классика",
+                        "Цифровые",
+                        "Аналоговые",
+                        "Перекидные",
+                        "Приборы",
+                    ][s.clock_style as usize]
+                        .into(),
+                ),
+            ),
+            ("Соединять карточки в колонку", New(81), Toggle(s.magnetic)),
+            (
+                "Интервал в колонке",
+                New(82),
+                Step(format!("{} px", s.slot_gap)),
+            ),
+            ("Обои в редакторе", New(83), Toggle(s.wallpaper_preview)),
+            ("Меню виджетов Neon", New(84), Toggle(s.neon_menus)),
+        ],
+        8 => vec![
+            (
+                "Зоны окон",
+                New(90),
+                Step(["Выкл", "Половины", "Трети", "Сетка 2 × 2"][s.window_zones as usize].into()),
+            ),
+            ("Подключение USB", New(91), Toggle(s.usb_osd)),
+            (
+                "Язык рядом с текстовым курсором",
+                New(92),
+                Toggle(s.caret_osd),
+            ),
+            (
+                "Звуковая тема",
+                New(93),
+                Step(["Неон", "Мягко", "Импульс"][s.sound_style as usize].into()),
+            ),
+        ],
+        9 => vec![
+            (
+                "Визуализация обложки",
+                New(100),
+                Step(["Обложка", "Винил", "Кольцо", "Волна"][s.music_art as usize].into()),
+            ),
+            ("Плеер на весь экран", New(101), Toggle(s.music_stage)),
+            ("Автонастройка спектра", New(102), Toggle(s.spectrum_auto)),
+            (
+                "Низкие частоты",
+                New(103),
+                Step(format!("{} %", s.eq_gain[0])),
+            ),
+            (
+                "Средние частоты",
+                New(104),
+                Step(format!("{} %", s.eq_gain[1])),
+            ),
+            (
+                "Высокие частоты",
+                New(105),
+                Step(format!("{} %", s.eq_gain[2])),
+            ),
+            ("Баланс частот", New(106), Button("Сбросить")),
+        ],
+        11 => vec![
+            ("Конфликты с Проводником", New(120), Button("Проверить")),
+            ("Более ранние события", New(121), Button("Раньше")),
+            ("Более свежие события", New(122), Button("Позже")),
+            ("Очистить журнал", New(123), Button("Очистить")),
+        ],
+        10 => vec![
+            ("Сохранить композицию", New(110), Button("Экспорт")),
+            ("Загрузить композицию", New(111), Button("Импорт")),
+            ("Сохранить только тему", Action::Export, Button("Экспорт")),
+            ("Загрузить только тему", Action::Import, Button("Импорт")),
+        ],
         _ => vec![
             (
                 "Число полос",
@@ -188,6 +335,16 @@ pub(super) fn sample(id: usize, card: usize) -> usize {
         20 | 23 | 24 | 70..=72 => 200 + card,
         30..=34 => 203,
         40..=45 => 0,
+        50..=54 => 100,
+        55 => 101,
+        60..=64 => 10,
+        80 => 200,
+        81..=84 => 11,
+        90..=92 => 12,
+        93 => 9,
+        100..=101 => 13,
+        102..=106 => 14,
+        110 | 111 => 15,
         _ => 2,
     }
 }
@@ -198,6 +355,11 @@ pub(super) fn range(id: usize, s: &Settings, card: usize) -> Option<(i32, i32, i
         40 => (0, 512, 8, s.spectrum_count.into()),
         41 => (1, 12, 1, bar_width(s).into()),
         42 => (0, 20, 1, bar_gap(s).into()),
+        55 => (4, 8, 1, s.start_columns.into()),
+        60 => (50, 200, 10, s.motion_speed.into()),
+        62 => (0, 100, 5, s.halo.into()),
+        82 => (0, 24, 1, s.slot_gap.into()),
+        103..=105 => (0, 200, 10, s.eq_gain[id - 103].into()),
         70 => (60, 150, 5, s.card_scale(card)),
         72 => (0, 60, 1, s.widget_interval[card].into()),
         _ => return None,
@@ -358,6 +520,47 @@ pub(super) fn change(session: &mut Session, s: &mut Settings, id: usize, dir: i3
             s.arrange_cards(area);
         }
         72 => s.widget_interval[i] = val as u8,
+        50 => s.dock_icons = inc(s.dock_icons, 6),
+        51 => s.dock_dividers = !s.dock_dividers,
+        52 => s.dock_wheel = !s.dock_wheel,
+        53 => s.dock_progress = !s.dock_progress,
+        54 => s.dock_quiet = !s.dock_quiet,
+        55 => s.start_columns = val as u8,
+        60 => s.motion_speed = val as u8,
+        61 => s.motion_curve = inc(s.motion_curve, 3),
+        62 => s.halo = val as u8,
+        63 => s.ambient_edges = !s.ambient_edges,
+        64 => {
+            s.motion_speed = 100;
+            s.motion_curve = 0;
+            s.halo = 50;
+        }
+        80 => s.clock_style = inc(s.clock_style, 5),
+        81 => s.magnetic = !s.magnetic,
+        82 => {
+            s.slot_gap = val as u8;
+            s.arrange_cards(area);
+        }
+        83 => s.wallpaper_preview = !s.wallpaper_preview,
+        84 => s.neon_menus = !s.neon_menus,
+        90 => s.window_zones = inc(s.window_zones, 4),
+        91 => s.usb_osd = !s.usb_osd,
+        92 => s.caret_osd = !s.caret_osd,
+        93 => s.sound_style = inc(s.sound_style, 3),
+        100 => s.music_art = inc(s.music_art, 4),
+        101 => s.music_stage = !s.music_stage,
+        102 => s.spectrum_auto = !s.spectrum_auto,
+        103..=105 => s.eq_gain[id - 103] = val as u8,
+        106 => s.eq_gain = [100; 3],
+        120..=123 => session.log.action(id, s.panel_mode),
+        110 | 111 => {
+            let req = if id == 110 {
+                theme_file::Request::SaveLayout(area)
+            } else {
+                theme_file::Request::OpenLayout
+            };
+            session.dialog = Some(theme_file::start(session.owner, req, s));
+        }
         _ => {}
     }
 }

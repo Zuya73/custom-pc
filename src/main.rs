@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod ambient;
 mod audio;
+mod backdrop;
 mod config;
 mod connections;
 mod context_menu;
@@ -16,12 +18,14 @@ mod folder_theme;
 mod glass;
 mod gpu;
 mod guides;
+mod health;
 mod indicators;
 mod launcher;
 mod layer;
 mod link;
 mod lock_art;
 mod metrics;
+mod motion;
 mod music;
 mod osd;
 mod pacing;

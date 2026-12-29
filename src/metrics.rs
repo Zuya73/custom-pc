@@ -30,6 +30,13 @@ pub struct Snapshot {
     pub installed: Option<u64>,
     pub board: Option<i32>,
     pub fps: Option<u32>,
+    pub frames: [Option<u16>; 30],
+    pub frametime_ms: Option<f32>,
+    pub low_one: Option<u32>,
+    pub silicon: [Option<i32>; 4],
+    pub volts: [Option<f32>; 4],
+    pub gpu_fans: [Option<u32>; 2],
+    pub clocks: [Option<u32>; 2],
     pub gpu_clock: Option<u32>,
     pub gpu_hot: Option<i32>,
     pub drives: [Option<i32>; 4],
@@ -225,7 +232,25 @@ fn parse(xml: &str) -> Snapshot {
         })
         .max_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
     let dimms = [temp("TDIMMTS2"), temp("TDIMMTS4")];
+    // Never derive frame percentiles from the 2-second FPS snapshots. Only
+    // use an explicit value published by the provider, if present.
+    let timing = |keys: &[&str]| {
+        keys.iter()
+            .filter_map(|k| get(k))
+            .find(|v| *v > 0. && *v <= 5000.)
+    };
     Snapshot {
+        low_one: timing(&["SRTSSFPS1LOW", "SRTSS1PLOW", "SRTSS1PERCENTLOW"])
+            .map(|v| v.round() as u32),
+        frametime_ms: timing(&["SRTSSFRAMETIME", "SRTSSFRAMETIMEMS"]).map(|v| v as f32),
+        silicon: ["TCCD1", "TMOS", "TCHIP", "TGPU1MEM"].map(temp),
+        volts: ["VCPU", "VSOC", "VGPU1", "VP12V"].map(|k| {
+            get(k)
+                .filter(|v| (0.01..=20.).contains(v))
+                .map(|v| v as f32)
+        }),
+        gpu_fans: ["FGPU1", "FGPU1GPU2"].map(|k| value(k, 30000.)),
+        clocks: ["SMEMCLK", "SGPU1MEMCLK"].map(|k| value(k, 50000.)),
         cpu_c: temp("TCPU").or_else(|| temp("TCPUDIO")),
         gpu_c: temp("TGPU1"),
         ram_c: dimms[0].zip(dimms[1]).map(|(a, b)| a.max(b)),
@@ -317,6 +342,7 @@ impl Metrics {
             let mut history = [[None; 4]; 30];
             let mut next = started;
             let mut traffic = [None; 30];
+            let mut frames = [None; 30];
             let mut thermal = Thermal::default();
             let mut minute = 0;
             loop {
@@ -325,6 +351,9 @@ impl Metrics {
                 if now >= next {
                     let elapsed = 1 + (now - next).as_secs() / 2;
                     let shift = (elapsed as usize).min(history.len());
+                    frames.rotate_left(shift);
+                    frames[30 - shift..].fill(None);
+                    frames[29] = s.fps.map(|v| v as u16);
                     traffic.rotate_left(shift);
                     traffic[30 - shift..].fill(None);
                     traffic[29] = s.network.map(|(a, b)| [a as f32, b as f32]);
@@ -337,6 +366,7 @@ impl Metrics {
                 thermal.record(elapsed - minute, [s.cpu_c, s.gpu_c, s.ram_c]);
                 minute = elapsed;
                 s.thermal = thermal;
+                s.frames = frames;
                 s.traffic = traffic;
                 s.history = history;
                 if tx.send(s).is_err() {
@@ -412,4 +442,14 @@ fn game_data_does_not_invent_frames() {
         (s.fps, s.gpu_hot, s.gpu_clock),
         (Some(144), Some(73), Some(2535))
     );
+}
+
+#[test]
+fn explicit_and_missing_frame_sensors() {
+    let s = parse("<id>SRTSSFPS</id><value>140</value>");
+    assert_eq!((s.frametime_ms, s.low_one), (None, None));
+    let s=parse("<id>SRTSSFRAMETIME</id><value>7,2</value><id>SRTSSFPS1LOW</id><value>65</value><id>TGPU1MEM</id><value>56</value><id>VCPU</id><value>1,12</value><id>TMOS</id><value>350</value>");
+    assert_eq!((s.frametime_ms, s.low_one), (Some(7.2), Some(65)));
+    assert_eq!(s.silicon, [None, None, None, Some(56)]);
+    assert_eq!(s.volts[0], Some(1.12));
 }

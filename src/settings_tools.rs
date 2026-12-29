@@ -1,24 +1,37 @@
 //! Search jumps to the actual control and selects it. No duplicated actions.
 use super::*;
 
-pub(super) const PER_PAGE: usize = 14;
-pub(super) const TOTAL: usize = TABS.len() + new_settings::TABS.len();
-pub(super) const ORDER: [usize; TOTAL] = {
-    let mut order = [0; TOTAL];
-    let mut i = 0;
-    while i < TOTAL {
-        order[i] = if i < 25 {
-            [
-                0, 4, 20, 17, 1, 21, 2, 10, 13, 22, 16, 15, 5, 12, 3, 24, 23, 14, 18, 11, 19, 6, 7,
-                8, 9,
-            ][i]
-        } else {
-            i
-        };
-        i += 1;
+// Keep the falloff local. Alpha is preserved at the outer rounded corners.
+pub(super) fn halo(p: &mut Pixmap, x: i32, y: i32, level: u8) {
+    let r = 108;
+    let w = p.width() as i32;
+    let h = p.height() as i32;
+    let data = p.data_mut();
+    let color = crate::palette::map(LILAC);
+    for j in (y - r).max(0)..(y + r).min(h) {
+        for i in (x - r).max(0)..(x + r).min(w) {
+            let d = (i - x).pow(2) + (j - y).pow(2);
+            if d >= r * r {
+                continue;
+            }
+            let weight = 1. - d as f32 / (r * r) as f32;
+            let light = (weight.powi(3) * level as f32 * 0.52) as u16;
+            let k = ((j * w + i) * 4) as usize;
+            for c in 0..3 {
+                data[k + c] = data[k + c]
+                    .saturating_add((u16::from(color[c]) * light / 255) as u8)
+                    .min(data[k + 3]);
+            }
+        }
     }
-    order
-};
+}
+
+pub(super) const PER_PAGE: usize = 11;
+pub(super) const TOTAL: usize = TABS.len() + new_settings::TABS.len();
+pub(super) const ORDER: [usize; TOTAL] = [
+    0, 4, 20, 26, 17, 1, 21, 25, 14, 18, 30, 2, 10, 13, 22, 16, 15, 27, 5, 3, 24, 29, 23, 28, 11,
+    19, 12, 6, 31, 7, 8, 9,
+];
 pub(super) fn tab_name(tab: usize) -> &'static str {
     if tab < TABS.len() {
         TABS[tab]
@@ -489,7 +502,7 @@ mod tests {
         v.select(3);
         s.spectrum_style = 1;
         v.compare = Some(206);
-        for id in 30..32 {
+        for id in 40..42 {
             v.draw(&s, &f, &rows_for(3, &s, 1, 0))
                 .save_png(std::path::PathBuf::from(&dir).join(format!("center-{id}.png")))
                 .unwrap();

@@ -43,6 +43,13 @@ struct Geometry {
     set: u8,
     zoom: bool,
     temps: bool,
+    quiet: bool,
+    wheel: bool,
+    dividers: bool,
+    progress: bool,
+    icons: u8,
+    columns: u8,
+    halo: u8,
 }
 impl Default for Geometry {
     fn default() -> Self {
@@ -55,6 +62,13 @@ impl Default for Geometry {
             set: 0,
             zoom: true,
             temps: false,
+            quiet: false,
+            wheel: true,
+            dividers: true,
+            progress: true,
+            icons: 0,
+            columns: 6,
+            halo: 50,
         }
     }
 }
@@ -69,6 +83,13 @@ impl Geometry {
             set: cfg.dock_set.min(4),
             zoom: cfg.dock_zoom,
             temps: cfg.dock_temps,
+            quiet: cfg.dock_quiet,
+            wheel: cfg.dock_wheel,
+            dividers: cfg.dock_dividers,
+            progress: cfg.dock_progress,
+            icons: cfg.dock_icons.min(5),
+            columns: cfg.start_columns.clamp(4, 8),
+            halo: cfg.halo.min(100),
         }
     }
     fn thermal(self, width: i32) -> bool {
@@ -315,6 +336,7 @@ pub struct Dock {
     menu: Layer,
     overflow: crate::overflow::Popup,
     expanded: bool,
+    maximized: bool,
     tip: Layer,
     preview: gallery::Gallery,
     effects: bool,
@@ -373,6 +395,7 @@ impl Dock {
             menu,
             overflow: crate::overflow::Popup::new(),
             expanded: false,
+            maximized: false,
             tip: Layer::new("Neon · Метка", false),
             preview: Default::default(),
             effects: true,
@@ -437,7 +460,8 @@ impl Dock {
     }
     pub fn prefetch(&mut self) {
         if let Some(bar) = bounds(find("Shell_TrayWnd")) {
-            self.apps.request(self.geo.limit(Layout::width(bar)));
+            self.apps
+                .request_data(self.geo.limit(Layout::width(bar)), self.geo.progress);
             self.polled = Instant::now() + Duration::from_millis(240);
         }
     }
@@ -563,6 +587,24 @@ impl Dock {
             self.overflow.key(key);
             return;
         }
+        if self.geo.wheel
+            && self.is_bar(h)
+            && self.enabled
+            && self.grab.is_none()
+            && matches!(key, 0x21 | 0x22)
+        {
+            if let Some(Hit::Dock(i)) = self.layout.hit(cursor()) {
+                if let Some(a) = i.checked_sub(2).and_then(|j| self.apps.list().get(j)) {
+                    self.preview.hide();
+                    self.tip.hide();
+                    self.shown_tip = false;
+                    self.hov_time = Instant::now();
+                    a.cycle_window(key == 0x21);
+                    self.polled = Instant::now();
+                }
+                return;
+            }
+        }
         if self.flyout.owns(h) && key == 27 {
             self.flyout.hide();
             return;
@@ -647,7 +689,7 @@ impl Dock {
         if let Some((h, from, _)) = self.grab {
             if let Some(to) = self.slot(h, p).filter(|to| *to != from) {
                 self.apps.reorder(from, to);
-                self.motion.icons_changed();
+                self.motion.reorder(from, to, self.layout.count);
                 self.grab = Some((h, to, true));
                 self.dirty = true;
                 self.menu_dirty = true;
@@ -803,7 +845,7 @@ impl Dock {
                     crate::ui::set_dock_group(idx);
                     crate::feedback::play(crate::feedback::Cue::Tap);
                 } else if let Some(path) = self.launcher.entry(x, y) {
-                    self.apps.pin_entry(path, h);
+                    self.launcher.manage(path.to_owned(), h, &mut self.apps);
                 } else if let Some(i) = self.slot(h, p) {
                     if let Some(app) = self.apps.list().get(i) {
                         if let Some((path, pinned)) = dock_apps::context(app, h) {
@@ -857,11 +899,15 @@ impl Dock {
     }
     fn paint_menu(&mut self, fonts: &Fonts) {
         let mut r = self.layout.menu();
-        let progress = (self.changed.elapsed().as_secs_f32() / 0.18).min(1.);
+        let progress = if self.effects && crate::ui::animations_enabled() {
+            crate::motion::fraction(self.changed.elapsed().as_secs_f32() / 0.18)
+        } else {
+            1.
+        };
         let amount = if self.opening {
-            1. - (1. - progress).powi(3)
+            progress
         } else if self.closing {
-            1. - progress * progress
+            1. - progress
         } else {
             1.
         };
@@ -923,12 +969,21 @@ impl Dock {
             self.open,
         );
         part(&mut bg, &d, l.dock);
+        if self.motion.subdued > 0. {
+            bg.fill_rect(
+                tiny_skia::Rect::from_xywh(0., 0., l.logical_width as f32, 48.).unwrap(),
+                &draw::solid([10, 8, 19, (self.motion.subdued * 75.) as u8]),
+                Transform::identity(),
+                None,
+            );
+        }
         fit_image(bg, l.bar)
     }
     pub fn tick(&mut self, forecast: Option<&Forecast>) -> Option<Rect> {
         self.tick_on(find("Shell_TrayWnd"), forecast)
     }
     fn tick_on(&mut self, shell: HWND, forecast: Option<&Forecast>) -> Option<Rect> {
+        crate::launcher::check_timer(Instant::now());
         self.launcher.poll_picker();
         if let Some(rx) = &self.pending_drop {
             match rx.try_recv() {
@@ -982,6 +1037,12 @@ impl Dock {
         if reset {
             self.motion.configure(self.geo.pitch, self.geo.height);
             self.motion.zoom = self.geo.zoom;
+            self.motion.dividers = self.geo.dividers;
+            self.motion.icon_style = self.geo.icons;
+            self.motion.progress = self.geo.progress;
+            self.motion.halo = self.geo.halo;
+            self.launcher.columns = self.geo.columns as usize;
+            self.launcher.icon_style = self.geo.icons;
             self.launcher.dock_group = self.geo.set as usize;
             self.polled = n;
             self.backdrop = None;
@@ -1010,7 +1071,7 @@ impl Dock {
             if due {
                 self.polled = n + Duration::from_millis(240);
                 if self.grab.is_none() {
-                    self.apps.request(limit);
+                    self.apps.request_data(limit, self.geo.progress);
                 }
             }
             if self.grab.is_none()
@@ -1050,6 +1111,10 @@ impl Dock {
             }
         }
         if due || reset {
+            self.maximized = self.geo.quiet
+                && !active.is_null()
+                && unsafe { IsZoomed(active) != 0 }
+                && bounds(active).is_some_and(|r| monitor_rect(r, true) == monitor);
             let lang = language();
             if lang != self.language {
                 self.backdrop = None;
@@ -1111,6 +1176,7 @@ impl Dock {
         Some(span)
     }
     pub fn animate(&mut self, fonts: &Fonts) -> bool {
+        self.flyout.effects = self.effects;
         if !self.enabled {
             if !self.flyout.visible() {
                 return false;
@@ -1122,8 +1188,12 @@ impl Dock {
         }
 
         if let Some((start, from, to)) = self.slide {
-            let t = (start.elapsed().as_secs_f32() / 0.18).min(1.);
-            let x = to + ((from - to) as f32 * (1. - t).powi(3)).round() as i32;
+            let t = if self.effects && crate::ui::animations_enabled() {
+                crate::motion::fraction(start.elapsed().as_secs_f32() / 0.18)
+            } else {
+                1.
+            };
+            let x = to + ((from - to) as f32 * (1. - t)).round() as i32;
             self.dirty |= self.layout.dock != x;
             self.layout.dock = x;
             if t >= 1. {
@@ -1159,6 +1229,21 @@ impl Dock {
         let k = (self.hov_time.elapsed().as_secs_f32() / 0.14).min(1.);
         let animate = self.effects && crate::ui::animations_enabled();
         self.motion.set_effects(animate);
+        let near = p.x >= self.layout.bar.x
+            && p.x < self.layout.bar.right()
+            && p.y >= self.layout.bar.y - self.layout.px(16)
+            && p.y < self.layout.bar.bottom();
+        let pointer = if animate && matches!(h, Some(Hit::Dock(_))) {
+            Some(
+                ((p.x - self.layout.bar.x) * self.layout.logical_width / self.layout.bar.w
+                    - self.layout.dock) as f32,
+            )
+        } else {
+            None
+        };
+        let subdued =
+            self.maximized && !near && !self.open && !self.flyout.visible() && !self.expanded;
+        let light = self.motion.lighting(pointer, subdued, animate);
         let menu_animating = self.open
             && self
                 .launcher
@@ -1176,6 +1261,7 @@ impl Dock {
             self.layout.count,
             animate,
         ) || tracking
+            || light
             || (matches!(h, Some(Hit::Tray(_))) && k < 1. && animate);
         let r = self.layout.bar;
         let tray_fading = self.overflow.animate(fonts, r, h == Some(Hit::Tray(0)));

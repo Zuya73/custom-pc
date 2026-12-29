@@ -156,6 +156,32 @@ impl Sample<'_> {
             }
         }
     }
+    fn packed(&mut self, x: f32, y: f32, size: f32, n: usize) {
+        if n < 2 || self.c.dock_icons == 0 || self.c.panel_mode != PanelMode::Custom {
+            self.icon(x, y, size, n);
+            return;
+        }
+        let mut sample = Sample {
+            b: Pixmap::new(32, 32).unwrap(),
+            f: self.f,
+            c: self.c,
+        };
+        sample.icon(16., 16., 30., n);
+        if let Some(pic) = crate::dock_draw::styled(&sample.b, self.c.dock_icons) {
+            self.b.draw_pixmap(
+                0,
+                0,
+                pic.as_ref(),
+                &PixmapPaint {
+                    quality: tiny_skia::FilterQuality::Bicubic,
+                    ..Default::default()
+                },
+                Transform::from_scale(size / 32., size / 32.)
+                    .post_translate(x - size / 2., y - size / 2.),
+                None,
+            );
+        }
+    }
     fn dock(&mut self) {
         let c = self.c;
         let custom = c.panel_mode == PanelMode::Custom;
@@ -198,6 +224,19 @@ impl Sample<'_> {
             );
         }
         self.card([206. - w / 2., y, w, h], custom || (!stock && c.dock));
+        if custom && c.dock_dividers {
+            for dx in [-1., 1.] {
+                self.rect([205. + dx * pitch, y + 12., 1.5, h - 24.], 0.7, &[LILAC]);
+            }
+        }
+        if custom && c.halo > 0 && c.animations && c.dock_effects {
+            self.dot(
+                206. + 1.5 * pitch,
+                y + h / 2.,
+                24.,
+                [175, 120, 255, (c.halo as f32 * 0.52) as u8],
+            );
+        }
         for i in 0..6 {
             let x = 206. + (i as f32 - 2.5) * pitch;
             let hover = i == 4 && custom && c.dock_effects && c.animations && c.dock_zoom;
@@ -208,7 +247,7 @@ impl Sample<'_> {
                 }
                 self.rect([x - 10., y + h - 4., 20., 3.], 1.5, &[LILAC, PINK]);
             }
-            self.icon(
+            self.packed(
                 x,
                 y + h / 2. - if hover { 3. } else { 0. },
                 if hover { h * 0.71 } else { h * 0.56 },
@@ -218,10 +257,21 @@ impl Sample<'_> {
                     i
                 },
             );
+            if i == 2 && custom && c.dock_progress {
+                self.rect([x - 15., y + h - 6., 30., 3.], 1.5, &[DIM]);
+                self.rect([x - 15., y + h - 6., 18., 3.], 1.5, &[ICE, PINK])
+            }
+            if i == 5 && custom && c.dock_wheel {
+                self.dot(x + 10., y + 11., 7., PALE);
+                self.label(x + 10., y + 11., "2", 10., DARK);
+            }
             if i == 3 && custom && c.notifications && c.dock_badges {
                 self.dot(x + 10., y + 11., 7., PINK);
                 self.label(x + 10., y + 11., "3", 10., DARK);
             }
+        }
+        if custom && c.dock_quiet {
+            self.rect([206. - w / 2., y, w, h], 16., &[[10, 8, 19, 75]]);
         }
     }
     fn start(&mut self) {
@@ -243,13 +293,24 @@ impl Sample<'_> {
                 if i == active { WHITE } else { LILAC },
             )
         }
-        for (i, name) in ["Проекты", "Дизайн", "Музыка", "Редактор", "Почта"]
-            .iter()
-            .enumerate()
+        let n = self.c.start_columns.clamp(4, 8) as usize;
+        for (i, name) in [
+            "Папки",
+            "Фото",
+            "Музыка",
+            "Код",
+            "Почта",
+            "Чат",
+            "Видео",
+            "Игры",
+        ]
+        .iter()
+        .take(n)
+        .enumerate()
         {
-            let x = 56. + i as f32 * 75.;
-            self.icon(x, 97., 28., i + 2);
-            self.label(x, 126., name, 12., WHITE)
+            let x = 22. + (i as f32 + 0.5) * 368. / n as f32;
+            self.packed(x, 97., 28., 2 + i % 5);
+            self.label(x, 126., name, if n > 6 { 10. } else { 12. }, WHITE)
         }
         if self.c.panel_mode == PanelMode::Custom {
             let k = self.c.start_scale.clamp(80, 120) as f32 / 120.;
@@ -453,6 +514,38 @@ impl Sample<'_> {
 }
 
 #[test]
+fn icon_styles_differ_without_effects() {
+    let f = Fonts::load().unwrap();
+    let mut cfg = Settings::new(Default::default());
+    cfg.panel_mode = PanelMode::Custom;
+    cfg.animations = false;
+    cfg.dock_effects = false;
+    let mut frames = Vec::new();
+    let mut sheet = Pixmap::new(412, 318).unwrap();
+    for i in 0..=5 {
+        cfg.dock_icons = i;
+        let p = paint(&f, &cfg, 0);
+        assert!(!frames.contains(&p));
+        let crop = p
+            .clone_rect(tiny_skia::IntRect::from_xywh(0, 91, 412, 53).unwrap())
+            .unwrap();
+        sheet.draw_pixmap(
+            0,
+            i as i32 * 53,
+            crop.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+        frames.push(p);
+    }
+    if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
+        sheet
+            .save_png(std::path::PathBuf::from(dir).join("icon-styles.png"))
+            .unwrap();
+    }
+}
+#[test]
 fn panel_sample_examples() {
     let f = Fonts::load().unwrap();
     let mut c = Settings::new(crate::config::Rect::new(0, 0, 2560, 1440));
@@ -462,6 +555,8 @@ fn panel_sample_examples() {
     c.dock_badges = true;
     c.start_side = 1;
     c.dock_set = 2;
+    c.dock_icons = 1;
+    c.start_columns = 8;
     c.switcher = true;
     c.volume_osd = true;
     c.audio = true;

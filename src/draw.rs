@@ -102,11 +102,14 @@ pub fn local() -> NaiveDateTime {
         .and_hms_opt(t.wHour as u32, t.wMinute as u32, 0)
         .unwrap()
 }
+mod clock;
 mod feedback;
+mod sky;
 pub(crate) use feedback::{alpha, bass};
 #[derive(Clone, Copy, Default)]
 struct CardOptions {
     clock_12h: bool,
+    clock_style: u8,
     short_date: bool,
     relative_days: bool,
     hide_cover: bool,
@@ -219,6 +222,10 @@ impl Fonts {
         match i {
             0 => {
                 let now = preview.unwrap_or_else(local);
+                if self.options.clock_style != 0 {
+                    clock::face(self, &mut b, t, now);
+                    return b;
+                }
                 let (hour, suffix) = self.options.clock_hour(now);
                 let shift = if suffix.is_some() { 20. } else { 0. };
                 label(&mut b, &format!("{hour:02}"), 125. - shift, 59., 94., WHITE);
@@ -546,10 +553,14 @@ impl Glyphs {
 pub(crate) fn advance(font: &Font, ch: char, size: f32) -> f32 {
     GLYPHS.with_borrow_mut(|cache| cache.get(font, ch, size).0.advance_width)
 }
-type BackgroundKey = (i32, i32, u32, (bool, u8, bool), [Ink; 7]);
+type BackgroundKey = (i32, i32, u32, (bool, u8, bool), [Ink; 8], usize);
+// Preserve the rounded outline, shadow and gradient together. Individually
+// scaled widgets used to evict each other's background on every refresh.
+const BG_BYTES: usize = 2 * 1024 * 1024;
+const BG_SLOTS: usize = 4;
 thread_local! {
     static GLYPHS:std::cell::RefCell<Glyphs>=std::cell::RefCell::new(Glyphs::default());
-    static BACKGROUND:std::cell::RefCell<Option<(BackgroundKey,Pixmap)>>=const{std::cell::RefCell::new(None)};
+    static BACKGROUND:std::cell::RefCell<Vec<(BackgroundKey,Pixmap)>>=const{std::cell::RefCell::new(Vec::new())};
 }
 pub(crate) fn card_background(r: BoxPx) -> Pixmap {
     let key = (
@@ -565,14 +576,15 @@ pub(crate) fn card_background(r: BoxPx) -> Pixmap {
             [134, 105, 203, 255],
             [226, 104, 202, 255],
             PINK,
+            [3, 1, 7, 255],
         ]
         .map(crate::palette::map),
+        crate::palette::gradient_inks(&[LILAC, PINK]).len(),
     );
     BACKGROUND.with_borrow_mut(|slot| {
-        if let Some((old, b)) = slot.as_ref() {
-            if old == &key {
-                return b.clone();
-            }
+        if let Some(i) = slot.iter().position(|(old, _)| old == &key) {
+            slot[..=i].rotate_right(1);
+            return slot[0].1.clone();
         }
         let mut b = Pixmap::new(r.w as u32, r.h as u32).unwrap();
         let s = r.w as f32 / 412.;
@@ -601,7 +613,17 @@ pub(crate) fn card_background(r: BoxPx) -> Pixmap {
             line(&mut b, &bg, &edge(412., 154.), 1.5, t);
         }
         if b.data().len() <= 1024 * 1024 {
-            *slot = Some((key, b.clone()));
+            let mut used = b.data().len();
+            let keep = slot
+                .iter()
+                .take(BG_SLOTS - 1)
+                .take_while(|(_, p)| {
+                    used += p.data().len();
+                    used <= BG_BYTES
+                })
+                .count();
+            slot.truncate(keep);
+            slot.insert(0, (key, b.clone()));
         }
         b
     })
@@ -912,6 +934,9 @@ fn card_page(i: usize) -> usize {
 pub(crate) mod events;
 mod trends;
 pub(crate) fn clock_click(x: i32, y: i32) {
+    if card_page(0) == 1 && events::month_click(x, y) {
+        return;
+    }
     if card_page(0) == 2 && (208..=390).contains(&x) && (107..=142).contains(&y) {
         events::toggle_timer();
     } else {
@@ -958,7 +983,8 @@ impl Fonts {
         match (i, page) {
             (0, 2) => events::draw(self, b, t),
             (0, _) => {
-                let d = local();
+                let today = local();
+                let d = events::month(today);
                 let offset = d.with_day(1).unwrap().weekday().num_days_from_monday();
                 label(
                     b,
@@ -978,7 +1004,7 @@ impl Fonts {
                     ][d.month0() as usize]
                         .to_uppercase(),
                     80.,
-                    46.,
+                    48.,
                     18.,
                     LILAC,
                 );
@@ -988,7 +1014,12 @@ impl Fonts {
                 } else {
                     "%H:%M"
                 };
-                label(b, &d.format(clock).to_string(), 80., 111., 17., PINK);
+                for (x, symbol) in [(42., "‹"), (116., "›")] {
+                    label(b, symbol, x, 22., 22., ICE)
+                }
+                label(b, "МЕСЯЦ", 80., 22., 10., PALE);
+                label(b, &today.format(clock).to_string(), 80., 108., 16., PINK);
+                label(b, "События  ›", 80., 131., 13., ICE);
                 for (n, name) in DAYS.iter().enumerate() {
                     label(
                         b,
@@ -1007,7 +1038,7 @@ impl Fonts {
                     if events::has_date(date.date()) {
                         circle(b, x + 14., y - 6., 2., PINK, t);
                     }
-                    if day == d.day() {
+                    if date.date() == today.date() {
                         fill(
                             b,
                             &round(x - 14., y - 8., 28., 17., 8.),
@@ -1021,7 +1052,7 @@ impl Fonts {
                         x,
                         y,
                         13.,
-                        if day != d.day() && n % 7 > 4 {
+                        if date.date() != today.date() && n % 7 > 4 {
                             LILAC
                         } else {
                             WHITE
@@ -1091,6 +1122,9 @@ impl Fonts {
                     label(b, "Нет данных о погоде", 206., 76., 16., PALE);
                     return;
                 };
+                if page == 7 {
+                    return sky::draw(self, b, f, offline);
+                }
                 if page == 6 {
                     return trends::rain(self, b, f, offline);
                 }
@@ -1179,8 +1213,8 @@ impl Fonts {
                 label(
                     b,
                     &d.daylight.as_ref().map_or_else(
-                        || "Ульяновск".into(),
-                        |(rise, set)| format!("День   {rise} – {set}"),
+                        || "Ветер   ›".into(),
+                        |(rise, set)| format!("День  {rise} – {set}  ›"),
                     ),
                     if offline { 311. } else { 298. },
                     26.,
@@ -1210,7 +1244,8 @@ impl Fonts {
                         LILAC,
                     );
                 }
-                for (n, (h, v, _)) in d.hours.iter().take(6).enumerate() {
+                let base = hour_start(&d.hours);
+                for (n, (h, v, _)) in d.hours.iter().skip(base).take(6).enumerate() {
                     let x = 51. + n as f32 * 62.;
                     label(b, &format!("{h:02}:00"), x, 79., 13., LILAC);
                     label(b, &temp(*v), x, 103., 18., WHITE);
@@ -1218,16 +1253,16 @@ impl Fonts {
                 // Keep each reported probability in its hour. Join adjacent descriptions
                 // only where Yandex omitted the probabilities.
                 let mut start = 0;
-                let hours = &d.hours[..d.hours.len().min(6)];
+                let hours = &d.hours[base..d.hours.len().min(base + 6)];
                 while start < hours.len() {
                     let rain = hours[start].2;
-                    let condition = d.hourly_conditions.get(start);
+                    let condition = d.hourly_conditions.get(base + start);
                     let mut end = start + 1;
                     while rain.is_none()
                         && condition.is_some()
                         && end < hours.len()
                         && hours[end].2.is_none()
-                        && d.hourly_conditions.get(end) == condition
+                        && d.hourly_conditions.get(base + end) == condition
                     {
                         end += 1;
                     }
@@ -1258,6 +1293,9 @@ impl Fonts {
                     );
                     label(b, &caption, left + width / 2., 127., 12., ICE);
                     start = end;
+                }
+                if d.hours.len() > 6 {
+                    label(b, "›", 394., 89., 18., PINK);
                 }
             }
         }
@@ -1334,8 +1372,11 @@ fn live_widget_pages() {
     assert!(forecast.details.periods.iter().all(|day| day.len() == 4));
     assert!(forecast.details.feels.is_some());
     assert_eq!(forecast.details.extended.iter().flatten().count(), 4);
-    assert_eq!(forecast.details.hours.len(), 6);
-    assert_eq!(forecast.details.hourly_conditions.len(), 6);
+    assert!((6..=24).contains(&forecast.details.hours.len()));
+    assert_eq!(
+        forecast.details.hourly_conditions.len(),
+        forecast.details.hours.len()
+    );
     check_widget_pages(forecast, false);
 }
 #[test]
@@ -1433,7 +1474,7 @@ thread_local! {
 }
 
 pub(crate) fn weather_animate(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
-    if !matches!(card_page(2), 0 | 5) {
+    if !matches!(card_page(2), 0 | 5 | 7) {
         return false;
     }
     let now = std::time::Instant::now();
@@ -1454,10 +1495,34 @@ pub(crate) fn weather_animate(hwnd: windows_sys::Win32::Foundation::HWND) -> boo
     true
 }
 
+thread_local! {static HOUR_START:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+fn hour_start(hours: &[(u8, i32, Option<u8>)]) -> usize {
+    let first = HOUR_START.get();
+    if first < hours.len() {
+        first
+    } else {
+        0
+    }
+}
 pub(crate) fn weather_click(x: i32, y: i32, forecast: Option<&Forecast>) {
     let Some(f) = forecast else { return };
     let mut pages = CARD_PAGES.get();
-    pages[2] = if pages[2] == 1 {
+    if pages[2] == 0 {
+        HOUR_START.set(0);
+    }
+    pages[2] = if pages[2] == 1 && x >= 232 && y < 60 {
+        7
+    } else if pages[2] == 7 {
+        1
+    } else if pages[2] == 1 && y >= 60 && f.details.hours.len() > 6 {
+        let next = hour_start(&f.details.hours) + 6;
+        HOUR_START.set(if next >= f.details.hours.len() {
+            0
+        } else {
+            next
+        });
+        1
+    } else if pages[2] == 1 {
         6
     } else if pages[2] == 6 {
         5
@@ -1515,6 +1580,54 @@ fn player_spectrum_throttled() {
     assert!(!player_levels(&[0.; crate::audio::BANDS]));
 }
 
+#[test]
+#[ignore = "benchmark mixed-scale card rendering with Windows fonts"]
+fn mixed_scale_widget_benchmark() {
+    let f = Fonts::load().unwrap();
+    let sizes = [(330, 123), (412, 154), (494, 185), (618, 231)];
+    let render = |i: usize| {
+        let (w, h) = sizes[i];
+        f.card(
+            1,
+            BoxPx::new(0, 0, w, h),
+            crate::metrics::Snapshot::default(),
+            None,
+            false,
+        )
+    };
+    let clear = || BACKGROUND.with_borrow_mut(Vec::clear);
+    let reference: Vec<_> = (0..4)
+        .map(|i| {
+            clear();
+            render(i)
+        })
+        .collect();
+    for (i, p) in reference.iter().enumerate() {
+        assert_eq!(p.data(), render(i).data());
+    }
+    for mixed in [false, true] {
+        clear();
+        let start = std::time::Instant::now();
+        for i in 0..160 {
+            std::hint::black_box(render(i % 4));
+            if !mixed {
+                BACKGROUND.with_borrow_mut(|v| v.truncate(1));
+            }
+        }
+        println!(
+            "mixed={mixed} 160 full cards in {:?}, per card {:?}",
+            start.elapsed(),
+            start.elapsed() / 160
+        );
+    }
+    for n in 0..10 {
+        card_background(BoxPx::new(0, 0, 616 + n, 300));
+        BACKGROUND.with_borrow(|slot| {
+            assert!(slot.len() <= BG_SLOTS);
+            assert!(slot.iter().map(|(_, b)| b.data().len()).sum::<usize>() <= BG_BYTES)
+        });
+    }
+}
 #[test]
 #[ignore = "local rendering benchmark with Windows fonts"]
 fn widget_render_benchmark() {

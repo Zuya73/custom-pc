@@ -73,6 +73,7 @@ fn volume_worker(output: Option<String>) -> (Sender<Action>, Receiver<Level>) {
 }
 
 pub struct Flyout {
+    pub effects: bool,
     layer: Layer,
     kind: usize,
     notices: Vec<(String, String)>,
@@ -102,6 +103,7 @@ impl Flyout {
             SetWindowLongPtrW(layer.hwnd, GWLP_USERDATA, 1);
         }
         Self {
+            effects: true,
             layer,
             kind: 0,
             notices: Vec::new(),
@@ -156,7 +158,7 @@ impl Flyout {
             6..=9 => self.panel.as_ref().map_or(187, system::Panel::height),
             5 => self.mixer.as_ref().map_or(182, mixer::Mixer::height),
             3 | 4 => 380,
-            1 => 264 + self.connections.len() as i32 * 24,
+            1 => 310 + self.connections.len() as i32 * 24,
             _ => 160,
         };
         Rect::new(bar.right() - WIDTH - 8, bar.y - height - 8, WIDTH, height)
@@ -342,6 +344,10 @@ impl Flyout {
             return;
         }
         if self.kind == 5 {
+            if self.mixer.as_mut().is_some_and(|m| m.profile_click(x, y)) {
+                self.dirty = true;
+                return;
+            }
             match (x, y) {
                 (16..=58, 16..=52) => self.wheel(true),
                 (298..=340, 16..=52) => self.wheel(false),
@@ -381,7 +387,7 @@ impl Flyout {
             }
             return;
         }
-        if self.kind == 1 && (18..=337).contains(&x) && (150..=188).contains(&y) {
+        if self.kind == 1 && (18..=337).contains(&x) && (196..=234).contains(&y) {
             self.hide();
             open("ms-availablenetworks:");
             return;
@@ -420,6 +426,12 @@ impl Flyout {
             (1, 104..=142, 0) => open("ms-settings:network-vpn"),
             (1, 104..=142, 1) => open("ms-settings:network-status"),
             (1, 104..=142, 2) => hotkey(&[VK_LWIN, VK_A]),
+            (1, 150..=188, 0) => {
+                self.toggle(5);
+                return;
+            }
+            (1, 150..=188, 1) => open("ms-settings:display"),
+            (1, 150..=188, 2) => crate::ui::open_center(),
             _ => return,
         }
         self.hide();
@@ -435,13 +447,13 @@ impl Flyout {
             self.dirty |= mixer.tick();
         }
         let p = cursor();
-        let t = if crate::ui::animations_enabled() {
-            (self.opened.elapsed().as_secs_f32() / 0.16).min(1.)
+        let t = if self.effects && crate::ui::animations_enabled() {
+            crate::motion::fraction(self.opened.elapsed().as_secs_f32() / 0.16)
         } else {
             1.
         };
         let mut r = self.rect(bar);
-        r.y += (8. * (1. - t).powi(3)).round() as i32;
+        r.y += (8. * (1. - t)).round() as i32;
         let pos = (p.x - r.x, p.y - r.y);
         let hover = (pos.0 >= 0 && pos.0 < r.w && pos.1 >= 0 && pos.1 < r.h).then_some(pos);
         if !self.dragging
@@ -484,7 +496,7 @@ impl Flyout {
             }
         }
 
-        let alpha = ((1. - (1. - t).powi(3)) * 255.).clamp(1., 255.) as u8;
+        let alpha = (t * 255.).clamp(1., 255.) as u8;
         if self.dirty {
             let b = self.paint(fonts, r);
             self.layer.upload(r, &b, alpha);
@@ -724,7 +736,7 @@ impl Flyout {
                 text(
                     &mut b,
                     &f.semibold,
-                    "Подключения",
+                    "Быстрые настройки",
                     (178., 30.),
                     18.,
                     0.,
@@ -734,14 +746,14 @@ impl Flyout {
                     || "Скорость сети  ·  нет данных".to_string(),
                     |(a, b)| format!("↓ {a:.1}    ↑ {b:.1}  КБ/с").replace(".", ","),
                 );
-                text(&mut b, &f.semibold, &label, (178., 218.), 15., 0., ICE);
-                button(&mut b, "Доступные сети Wi-Fi", 18, 150, 319);
+                text(&mut b, &f.semibold, &label, (178., 264.), 15., 0., ICE);
+                button(&mut b, "Доступные сети Wi-Fi", 18, 196, 319);
                 for (i, s) in self.connections.iter().enumerate() {
                     text(
                         &mut b,
                         &f.semibold,
                         s,
-                        (178., 246. + 24. * i as f32),
+                        (178., 292. + 24. * i as f32),
                         14.,
                         0.,
                         PALE,
@@ -754,6 +766,9 @@ impl Flyout {
                     "VPN",
                     "Сеть",
                     "Панель Win",
+                    "Микшер",
+                    "Экран",
+                    "Neon",
                 ]
                 .iter()
                 .enumerate()

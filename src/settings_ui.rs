@@ -16,10 +16,14 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+#[path = "composition.rs"]
+mod composition;
 #[path = "effect_sample.rs"]
 mod effect_sample;
 #[path = "inspector.rs"]
 mod inspector;
+#[path = "journal.rs"]
+mod journal;
 #[path = "layout_editor.rs"]
 mod layout_editor;
 #[path = "new_settings.rs"]
@@ -540,6 +544,7 @@ fn cycle<T: Copy + PartialEq>(choices: &[T], value: T, dir: i32) -> T {
 }
 
 struct Session {
+    log: journal::Page,
     history: std::collections::VecDeque<Settings>,
     command: Option<Command>,
     card: usize,
@@ -556,6 +561,7 @@ impl Session {
     fn new(cfg: &Settings) -> Self {
         Self {
             card: 0,
+            log: Default::default(),
             history: Default::default(),
             command: None,
             editor: Default::default(),
@@ -579,9 +585,10 @@ impl Session {
         let initial = s.clone();
         let confirmed = self.confirm == Some(action);
         self.clear();
-        if matches!(action, Reset | Store | Recall) && !confirmed {
+        if matches!(action, Reset | Store | Recall | New(123)) && !confirmed {
             self.confirm = Some(action);
             self.message = match action {
+                New(123) => "Нажмите ещё раз, чтобы очистить журнал",
                 Reset => "Нажмите ещё раз для сброса настроек",
                 Store => "Нажмите ещё раз для перезаписи профиля",
                 _ => "Нажмите ещё раз для загрузки профиля",
@@ -819,7 +826,7 @@ fn hit(x: i32, y: i32, list: &[Row]) -> Option<Hit> {
         return Some(if x > 153 { Hit::Favorites } else { Hit::Search });
     }
     if (16..193).contains(&x) && (542..586).contains(&y) {
-        return Some(Hit::Turn(if x < 104 { -1 } else { 1 }));
+        return Some(Hit::Turn((x - 16) / 59));
     }
     if (599..730).contains(&x) && (14..49).contains(&y) {
         return Some(Hit::History);
@@ -994,6 +1001,8 @@ struct View {
     session: Session,
     tab: usize,
     focus: Option<usize>,
+    halo: Option<(i32, i32)>,
+    halo_time: Instant,
     hover: Option<Hit>,
     selected: usize,
     page: usize,
@@ -1015,6 +1024,8 @@ impl View {
             session: Session::new(cfg),
             tab: 0,
             focus: None,
+            halo: None,
+            halo_time: Instant::now(),
             hover: None,
             selected: 0,
             page: 0,
@@ -1025,6 +1036,10 @@ impl View {
         self.slider = None;
         self.nav = ORDER.iter().position(|t| *t == tab).unwrap_or_default() / PER_PAGE;
         self.tab = tab;
+        if tab == 31 {
+            self.compare = None;
+            self.session.log.page = 0;
+        }
         self.selected = usize::from(tab == 2);
         self.page = 0;
         self.hover = None;
@@ -1115,13 +1130,15 @@ impl View {
                 if on { WHITE } else { PALE },
             )
         }
-        for (n, (x, name)) in [(16, "Стиль"), (107, "Система")].into_iter().enumerate()
+        for (n, (x, name)) in [(16, "Стиль"), (75, "Экран"), (134, "Ещё")]
+            .into_iter()
+            .enumerate()
         {
             tile(
                 &mut b,
                 x,
                 546,
-                86,
+                57,
                 36,
                 if n == self.nav {
                     [88, 58, 120, 255]
@@ -1133,7 +1150,7 @@ impl View {
                 &mut b,
                 &f.semibold,
                 name,
-                ((x + 43) as f32, 563.),
+                ((x + 28) as f32, 563.),
                 14.,
                 0.,
                 if n == self.nav { WHITE } else { MUTED },
@@ -1484,6 +1501,45 @@ impl View {
             );
             label(&mut b, f, &self.usage.caption, 230, 444, 13., MUTED);
         }
+        if self.tab == 30 {
+            tile(&mut b, 225, 323, 505, 125, [46, 34, 65, 136]);
+            label(
+                &mut b,
+                f,
+                "Что сохраняется в файле JSON",
+                240,
+                346,
+                15.,
+                LILAC,
+            );
+            label(
+                &mut b,
+                f,
+                "Тема включает цвета, форму и оформление эквалайзера.",
+                240,
+                374,
+                14.,
+                WHITE,
+            );
+            label(
+                &mut b,
+                f,
+                "Композиция добавляет карточки, панель и эффекты.",
+                240,
+                397,
+                14.,
+                WHITE,
+            );
+            label(
+                &mut b,
+                f,
+                "Приложения и пути остаются на этом ПК. Отмена — Ctrl+Z.",
+                240,
+                423,
+                13.,
+                MUTED,
+            );
+        }
         if let Some((head, a, bottom)) = info {
             if self.tab == 0 {
                 label(&mut b, f, a, 230, 486, 13., MUTED);
@@ -1504,6 +1560,7 @@ impl View {
                 4 if cfg.accent == 22 && self.session.dialog.is_none() => {
                     "06 Сакура   ·   10 Лёд   ·   17 Закат   ·   21 Obsidian"
                 }
+                31 if self.session.confirm.is_none() => "Журнал очищается при выходе из Neon",
                 _ => self.session.message,
             },
             231,
@@ -1516,6 +1573,9 @@ impl View {
             },
         );
         label(&mut b, f, "Esc   Закрыть", 638, 566, 13., PALE);
+        if let Some((x, y)) = self.halo.filter(|_| !self.search.open && cfg.halo > 0) {
+            tools::halo(&mut b, x, y, cfg.halo);
+        }
         if self.search.open {
             self.paint_search(&mut b, f, cfg);
         }
@@ -1731,6 +1791,16 @@ impl Center {
                 v.session.message = "Цвет применён";
                 true
             }
+            Reply::Layout(layout) => {
+                if let Some(next) = layout.apply(cfg, area()) {
+                    *cfg = next;
+                    v.session.message = "Композиция применена · Ctrl+Z для отмены";
+                    true
+                } else {
+                    v.session.message = "Неверный формат композиции";
+                    false
+                }
+            }
             Reply::Import(theme) => {
                 theme.apply(cfg);
                 v.session.message = "Тема применена";
@@ -1842,7 +1912,7 @@ impl Center {
                 false
             }
             Some(Hit::Turn(dir)) => {
-                let tab = ORDER[usize::from(dir > 0) * PER_PAGE];
+                let tab = ORDER[dir as usize * PER_PAGE];
                 v.select(tab);
                 false
             }
@@ -1969,6 +2039,12 @@ impl Center {
         let Some(v) = self.view.as_mut() else {
             return false;
         };
+        if v.tab == 31 && v.session.log.refresh() {
+            self.last = None;
+        }
+        if v.tab == 15 && crate::backdrop::poll(cfg.wallpaper_preview) {
+            self.last = None;
+        }
         let p = cursor();
         let (x, y) = local(self.rect, p);
         if !v.search.open && unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } < 0 {
@@ -2024,6 +2100,21 @@ impl Center {
         } else {
             v.pick(cfg, &self.displayed, x, y)
         };
+        if v.halo_time.elapsed().as_millis() >= 33 {
+            let point = (cfg.halo > 0
+                && cfg.animations
+                && !v.search.open
+                && (0..W).contains(&x)
+                && (0..H).contains(&y)
+                && unsafe { GetForegroundWindow() } == self.window.hwnd
+                && crate::ui::animations_enabled())
+            .then_some((x, y));
+            if point != v.halo {
+                v.halo = point;
+                self.last = None;
+            }
+            v.halo_time = Instant::now();
+        }
         if hot != v.hover {
             v.wake = Instant::now();
         }
@@ -2044,8 +2135,8 @@ impl Center {
             self.redraw(cfg, f);
         }
         if self.opening {
-            let t = (self.opened.elapsed().as_secs_f32() / 0.16).min(1.);
-            let alpha = 255 - (191. * (1. - t).powi(3)) as u8;
+            let t = crate::motion::fraction(self.opened.elapsed().as_secs_f32() / 0.16);
+            let alpha = 255 - (191. * (1. - t)) as u8;
             if self.alpha != alpha {
                 self.alpha = alpha;
                 self.window.present(self.rect, alpha);

@@ -1,6 +1,8 @@
 //! Local Start menu. Never interpret a search string as an executable or a URI.
 #[path = "dock_calc.rs"]
 mod calc;
+#[path = "dock_collections.rs"]
+mod collections;
 use crate::{
     dock_apps::{self, App},
     draw::{
@@ -43,6 +45,30 @@ const T: Transform = Transform {
     ty: 0.,
 };
 const MUTED: Ink = [187, 170, 213, 255];
+thread_local! {static DEADLINE:std::cell::Cell<Option<Instant>>=const{std::cell::Cell::new(None)};}
+pub(crate) fn cancel_timer() {
+    DEADLINE.set(None);
+}
+fn timer_minutes() -> Option<u64> {
+    DEADLINE.get().map(|t| {
+        t.saturating_duration_since(Instant::now())
+            .as_secs()
+            .div_ceil(60)
+            .max(1)
+    })
+}
+pub(super) fn check_timer(now: Instant) -> bool {
+    if let Some(t) = DEADLINE.get().filter(|t| *t <= now) {
+        cancel_timer();
+        // A suspended PC must not shut down unexpectedly when it wakes hours later.
+        if now.duration_since(t) < Duration::from_secs(8) {
+            #[cfg(not(test))]
+            crate::ui::power_confirmed(30);
+            return true;
+        }
+    }
+    false
+}
 
 struct Entry {
     name: String,
@@ -195,6 +221,7 @@ fn rank(name: &str, query: &str) -> Option<u8> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hit {
     Answer,
+    FolderDialog(bool),
     Favorite(usize),
     RemoveFavorite(usize),
     AddFolder,
@@ -211,6 +238,7 @@ enum Hit {
     Center,
     Power,
     PowerAction(usize),
+    Delay(u64),
     ConfirmPower(bool),
     Dismiss,
 }
@@ -257,7 +285,11 @@ pub struct Launcher {
     group: usize,
     pub dock_group: usize,
     dragging: bool,
-    magnification: [f32; 6],
+    magnification: [f32; 8],
+    pub columns: usize,
+    pub icon_style: u8,
+    custom: collections::Collections,
+    creating: Option<(PathBuf, String)>,
     frame: Instant,
     hits: Vec<(Hit, [i32; 4])>,
     dirty: bool,
@@ -269,6 +301,8 @@ pub struct Launcher {
     confirm: Option<usize>,
     approve: bool,
     pressed_confirm: bool,
+    delay: u64,
+    timer_label: Option<u64>,
 }
 pub(crate) fn pick_dir() -> Option<PathBuf> {
     use windows::Win32::{
@@ -376,7 +410,11 @@ impl Launcher {
             group: 0,
             dock_group: 0,
             dragging: false,
-            magnification: [0.; 6],
+            magnification: [0.; 8],
+            columns: 6,
+            icon_style: 0,
+            custom: Default::default(),
+            creating: None,
             frame: Instant::now(),
             hits: Vec::new(),
             dirty: true,
@@ -388,6 +426,8 @@ impl Launcher {
             confirm: None,
             approve: false,
             pressed_confirm: false,
+            delay: 0,
+            timer_label: None,
         }
     }
     pub fn bind(&mut self, owner: windows_sys::Win32::Foundation::HWND) {
@@ -425,12 +465,14 @@ impl Launcher {
         self.view = View::All;
         self.pins = 0;
         self.group = 0;
-        self.magnification = [0.; 6];
+        self.magnification = [0.; 8];
+        self.creating = None;
         self.dragging = false;
         self.focus = search;
         self.filter();
     }
     fn switch_folders(&mut self) {
+        self.custom = collections::Collections::read();
         self.view = match &self.view {
             View::Folders => View::All,
             View::All | View::Folder(_) => View::Folders,
@@ -449,9 +491,18 @@ impl Launcher {
         if self.query.is_empty() && matches!(self.view, View::Folders) {
             let mut groups = std::collections::BTreeMap::new();
             for entry in &self.entries {
-                *groups.entry(group(&entry.path)).or_insert(0usize) += 1;
+                *groups
+                    .entry(group(&entry.path).to_owned())
+                    .or_insert(0usize) += 1;
+                if let Some(name) = self.custom.find(&entry.path) {
+                    *groups
+                        .entry(format!("{}{name}", collections::PREFIX))
+                        .or_insert(0usize) += 1;
+                }
             }
-            self.folders = groups.into_iter().map(|(s, n)| (s.to_owned(), n)).collect();
+            self.folders = groups.into_iter().collect();
+            self.folders
+                .sort_by_key(|(name, _)| !name.starts_with(collections::PREFIX));
             self.results = (0..self.folders.len()).collect();
             self.selected = 0;
             self.failed = false;
@@ -465,7 +516,16 @@ impl Launcher {
             .enumerate()
             .filter(|(_, e)| {
                 !self.query.is_empty()
-                    || !matches!(&self.view,View::Folder(dir) if dir!=group(&e.path))
+                    || match &self.view {
+                        View::Folder(dir) => {
+                            if let Some(name) = dir.strip_prefix(collections::PREFIX) {
+                                self.custom.find(&e.path) == Some(name)
+                            } else {
+                                dir == group(&e.path)
+                            }
+                        }
+                        _ => true,
+                    }
             })
             .filter_map(|(i, e)| rank(&e.folded, &q).map(|r| (r, i)))
             .collect();
@@ -513,6 +573,11 @@ impl Launcher {
         }
     }
     pub fn tick(&mut self) -> bool {
+        let timer = timer_minutes();
+        if self.timer_label != timer {
+            self.timer_label = timer;
+            self.dirty = true;
+        }
         if self.tool.tick() {
             self.answer = self.tool.eval(&self.query);
             self.dirty = true;
@@ -563,6 +628,10 @@ impl Launcher {
         !self.failed
     }
     pub fn key(&mut self, vk: u32) -> bool {
+        if self.creating.is_some() {
+            self.edit_folder(vk);
+            return false;
+        }
         if self.confirm.is_some() {
             self.dirty = true;
             match vk {
@@ -627,6 +696,14 @@ impl Launcher {
         false
     }
     pub fn character(&mut self, ch: char) {
+        if let Some((_, s)) = &mut self.creating {
+            if !ch.is_control() && s.chars().count() < 26 {
+                s.push(ch);
+                self.failed = false;
+                self.dirty = true;
+            }
+            return;
+        }
         if !self.favorites
             && self.confirm.is_none()
             && self.power.is_none()
@@ -681,15 +758,17 @@ impl Launcher {
             .take(index)
             .filter(|a| group == 0 || dock_apps::groups::group(a) == group)
             .count()
-            / 6;
+            / self.columns;
         self.hits.clear();
     }
     pub fn animate(&mut self, mouse: Option<(i32, i32)>, enabled: bool) -> bool {
         let now = Instant::now();
         let k = 1. - (-24. * now.duration_since(self.frame).as_secs_f32().min(0.025)).exp();
         self.frame = now;
-        let slot =
-            mouse.and_then(|(x, y)| self.pin(x, y).map(|_| ((x - 30).max(0) / 108) as usize));
+        let slot = mouse.and_then(|(x, y)| {
+            self.pin(x, y)
+                .map(|_| ((x - 30).max(0) as usize * self.columns / 648).min(self.columns - 1))
+        });
         let mut changed = false;
         for (i, v) in self.magnification.iter_mut().enumerate() {
             let goal = if enabled && slot == Some(i) {
@@ -736,6 +815,8 @@ impl Launcher {
         }
         self.power = None;
         self.favorites = false;
+        self.delay = 0;
+        self.creating = None;
         self.confirm = Some(action);
         self.approve = false;
         self.pressed_confirm = false;
@@ -749,6 +830,12 @@ impl Launcher {
             return false;
         };
         let valid = approve && (28..=30).contains(&action);
+        if valid && action == 30 && matches!(self.delay, 15 | 30 | 60) {
+            DEADLINE.set(Some(Instant::now() + Duration::from_secs(self.delay * 60)));
+            self.delay = 0;
+            self.hits.clear();
+            return true;
+        }
         #[cfg(not(test))]
         if valid {
             crate::ui::power_confirmed(action);
@@ -767,6 +854,7 @@ impl Launcher {
         let hit = self.hit(x, y);
         self.failed = false;
         match hit {
+            Some(Hit::FolderDialog(ok)) => self.edit_folder(if ok { 13 } else { 27 }),
             Some(Hit::ConfirmPower(yes)) => {
                 if !yes || self.pressed_confirm {
                     return self.resolve_power(yes);
@@ -791,6 +879,17 @@ impl Launcher {
             Some(Hit::Answer) => self.copy_answer(),
             Some(Hit::Power) => self.power = Some(0),
             Some(Hit::PowerAction(i)) => return self.invoke_power(i),
+            Some(Hit::Delay(0)) => {
+                cancel_timer();
+                self.power = None;
+                self.hits.clear();
+            }
+            Some(Hit::Delay(m)) => {
+                if self.power.is_some() && matches!(m, 15 | 30 | 60) {
+                    self.confirm_power(30);
+                    self.delay = m;
+                }
+            }
             Some(Hit::Center) => {
                 crate::ui::open_center();
                 return true;
@@ -821,7 +920,7 @@ impl Launcher {
                 self.pins = self
                     .pins
                     .saturating_add_signed(delta as isize)
-                    .min(apps.len().saturating_sub(1) / 6)
+                    .min(apps.len().saturating_sub(1) / self.columns)
             }
             Some(Hit::Page(delta)) => self.page(delta),
             Some(Hit::Item(i)) => return self.launch(i),
@@ -943,8 +1042,9 @@ impl Launcher {
                 .enumerate()
                 .filter(|(_, a)| self.group == 0 || dock_apps::groups::group(a) == self.group)
                 .collect();
-            self.pins = self.pins.min(members.len().saturating_sub(1) / 6);
-            let pages = members.len().div_ceil(6);
+            let cols = self.columns;
+            self.pins = self.pins.min(members.len().saturating_sub(1) / cols);
+            let pages = members.len().div_ceil(cols);
             for (i, name) in dock_apps::groups::NAMES.iter().enumerate() {
                 let x = 30 + i as i32 * 130;
                 let r = [x, 215, 124, 32];
@@ -1022,12 +1122,24 @@ impl Launcher {
                     hit(Hit::Pins(d), r)
                 })
             }
-            for (slot, (j, a)) in members.into_iter().skip(self.pins * 6).take(6).enumerate() {
-                let x = 30 + slot as i32 * 108;
-                let hot = hit(Hit::Pin(j), [x, 128, 104, 81]);
-                tile(&mut b, [x, 128, 104, 81], hot, false);
+            for (slot, (j, a)) in members
+                .into_iter()
+                .skip(self.pins * cols)
+                .take(cols)
+                .enumerate()
+            {
+                let x0 = 30 + (slot * 648 / cols) as i32;
+                let w = (648 / cols) as i32 - 4;
+                let x = x0 + w / 2 - 52;
+                let hot = hit(Hit::Pin(j), [x0, 128, w, 81]);
+                tile(&mut b, [x0, 128, w, 81], hot, false);
+                let styled = a
+                    .icon
+                    .as_ref()
+                    .and_then(|i| crate::dock_draw::styled(i, self.icon_style));
+                let pin = styled.as_ref().or(a.icon.as_ref());
                 let zoom = self.magnification[slot];
-                if let Some(img) = a.icon.as_ref().filter(|_| zoom.abs() > 0.001) {
+                if let Some(img) = pin.filter(|_| zoom.abs() > 0.001) {
                     let size = 32. + zoom * 7.;
                     let transform = Transform::from_scale(
                         size / img.width() as f32,
@@ -1046,9 +1158,9 @@ impl Launcher {
                         None,
                     );
                 } else {
-                    icon(&mut b, fonts, a.icon.as_ref(), &a.name, x + 52, 157);
+                    icon(&mut b, fonts, pin, &a.name, x + 52, 157);
                 }
-                let name = short(fonts, &a.name, 94., 13.);
+                let name = short(fonts, &a.name, (w - 8) as f32, 13.);
                 text(
                     &mut b,
                     &fonts.semibold,
@@ -1223,7 +1335,11 @@ impl Launcher {
             icon(
                 &mut b,
                 fonts,
-                self.icons.get(&item.path),
+                self.icons
+                    .get(&item.path)
+                    .and_then(|p| crate::dock_draw::styled(p, self.icon_style))
+                    .as_ref()
+                    .or_else(|| self.icons.get(&item.path)),
                 &item.name,
                 x + 28,
                 y + 24,
@@ -1266,10 +1382,13 @@ impl Launcher {
         let hot = hit(Hit::Power, r);
         tile(&mut b, r, hot || self.power.is_some(), false);
         power_icon(&mut b, 651., 646., if hot { WHITE } else { PINK });
+        if timer_minutes().is_some() {
+            circle(&mut b, 669., 629., 4., PINK, T);
+        }
         if let Some(active) = self.power {
             hit(Hit::Dismiss, [0, 0, W, H]);
             fill(&mut b, &body, &solid([9, 5, 21, 130]), T);
-            let pop = round(410., 406., 264., 208., 18.);
+            let pop = round(410., 316., 264., 298., 18.);
             fill(
                 &mut b,
                 &pop,
@@ -1283,6 +1402,52 @@ impl Launcher {
                 T,
             );
             line(&mut b, &pop, &edge(W as f32, H as f32), 1.3, T);
+            if let Some(left) = timer_minutes() {
+                label(
+                    &mut b,
+                    fonts,
+                    &format!("Выключение через {left} мин"),
+                    (432, 342, 229),
+                    14.,
+                    PALE,
+                );
+                let r = [428, 361, 226, 40];
+                let hot = hit(Hit::Delay(0), r);
+                tile(&mut b, r, hot, true);
+                text(
+                    &mut b,
+                    &fonts.semibold,
+                    "Отменить таймер",
+                    (541., 381.),
+                    14.,
+                    0.,
+                    PINK,
+                )
+            } else {
+                label(
+                    &mut b,
+                    fonts,
+                    "Таймер выключения",
+                    (432, 342, 229),
+                    15.,
+                    PALE,
+                );
+                for (i, m) in [15, 30, 60].into_iter().enumerate() {
+                    let x = 428 + i as i32 * 77;
+                    let r = [x, 361, 72, 40];
+                    let hot = hit(Hit::Delay(m), r);
+                    tile(&mut b, r, hot, false);
+                    text(
+                        &mut b,
+                        &fonts.semibold,
+                        &format!("{m} мин"),
+                        ((x + 36) as f32, 381.),
+                        13.,
+                        0.,
+                        if hot { WHITE } else { LILAC },
+                    );
+                }
+            }
             label(&mut b, fonts, "Питание", (434, 432, 192), 17., WHITE);
             fill(
                 &mut b,
@@ -1355,7 +1520,13 @@ impl Launcher {
                 T,
             );
             line(&mut b, &plate, &edge(504., 260.), 1.6, T);
+            let delayed = format!("Выключить через {} мин?", self.delay);
             let (title, details, verb) = match action {
+                30 if self.delay > 0 => (
+                    delayed.as_str(),
+                    "Отменить можно в «Пуске» → «Питание».",
+                    "Запустить таймер",
+                ),
                 28 => (
                     "Заблокировать компьютер?",
                     "Приложения останутся открыты.",
@@ -1476,6 +1647,72 @@ impl Launcher {
                 14.,
                 ICE,
             );
+        }
+        if let Some((_, name)) = &self.creating {
+            hit(Hit::FolderDialog(false), [0, 0, W, H]);
+            fill(&mut b, &body, &solid([9, 5, 21, 170]), T);
+            let plate = round(96., 220., 512., 240., 21.);
+            fill(
+                &mut b,
+                &plate,
+                &gradient(
+                    96.,
+                    220.,
+                    512.,
+                    240.,
+                    &[[49, 29, 69, 255], [21, 13, 35, 255]],
+                ),
+                T,
+            );
+            line(&mut b, &plate, &edge(512., 240.), 1.4, T);
+            label(
+                &mut b,
+                fonts,
+                "Новая папка Neon",
+                (124, 256, 445),
+                20.,
+                WHITE,
+            );
+            label(
+                &mut b,
+                fonts,
+                if self.failed {
+                    "Проверьте имя и лимит в 20 папок"
+                } else {
+                    "Появится в «Папках» вместе с выбранным приложением."
+                },
+                (124, 289, 465),
+                14.,
+                if self.failed { PINK } else { PALE },
+            );
+            tile(&mut b, [124, 313, 456, 45], false, true);
+            hit(Hit::Search, [110, 223, 490, 153]);
+            label(
+                &mut b,
+                fonts,
+                if name.is_empty() {
+                    "Введите название…"
+                } else {
+                    name
+                },
+                (142, 336, 426),
+                16.,
+                if name.is_empty() { MUTED } else { WHITE },
+            );
+            for (x, yes, s) in [(124, false, "Отмена"), (358, true, "Создать")] {
+                let r = [x, 384, 222, 48];
+                let over = hit(Hit::FolderDialog(yes), r);
+                tile(&mut b, r, over, yes);
+                text(
+                    &mut b,
+                    &fonts.semibold,
+                    s,
+                    ((x + 111) as f32, 408.),
+                    15.,
+                    0.,
+                    WHITE,
+                )
+            }
         }
         b
     }
@@ -1740,6 +1977,52 @@ mod tests {
             assert!(menu.hits.is_empty());
             assert!(!menu.click(82, 160, &apps));
         }
+    }
+    #[test]
+    fn columns_keep_every_pin_reachable_and_dialog_blocks_underlying_items() {
+        let mut menu = Launcher::new();
+        let fonts = Fonts::load().unwrap();
+        let apps: Vec<_> = (0..17).map(dock_apps::test_pin).collect();
+        for cols in 4..=8 {
+            menu.columns = cols;
+            menu.after_drop(0, cols + 1, &apps);
+            let _ = menu.draw(&fonts, &apps, None);
+            assert_eq!(menu.pins, 1);
+            for i in 0..cols {
+                let x = 30 + (i * 648 / cols + 324 / cols) as i32;
+                assert_eq!(menu.pin(x, 156), Some(i + cols));
+            }
+        }
+        menu.creating = Some(("sample.lnk".into(), "Игры".into()));
+        let b = menu.draw(&fonts, &apps, None);
+        assert!(menu.pin(82, 157).is_none());
+        assert!(menu.group_at(194, 229).is_none());
+        assert!(!menu.key(27));
+        assert!(menu.creating.is_none());
+        if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
+            b.save_png(PathBuf::from(dir).join("folder14.png")).unwrap();
+        }
+    }
+    #[test]
+    fn timer_requires_confirmation_and_cancels() {
+        cancel_timer();
+        let mut menu = Launcher::new();
+        menu.confirm_power(30);
+        menu.delay = 15;
+        assert!(!menu.key(13));
+        assert!(timer_minutes().is_none());
+        menu.confirm_power(30);
+        menu.delay = 15;
+        assert!(menu.resolve_power(true));
+        assert_eq!(timer_minutes(), Some(15));
+        cancel_timer();
+        assert!(!check_timer(Instant::now() + Duration::from_secs(1000)));
+        let t = Instant::now();
+        DEADLINE.set(Some(t));
+        assert!(!check_timer(t + Duration::from_secs(20)));
+        DEADLINE.set(Some(t));
+        assert!(check_timer(t));
+        assert!(!check_timer(t))
     }
     #[test]
     fn search_order() {

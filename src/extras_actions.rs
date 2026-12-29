@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Probe {
     hop: u32,
-    replies: VecDeque<Option<u32>>,
+    pub(super) replies: VecDeque<Option<u32>>,
 }
 impl Probe {
     pub(super) fn record(&mut self, probe: Option<(u32, Option<u32>)>) {
@@ -64,6 +64,9 @@ pub(super) fn network(b: &mut Pixmap, t: Transform, stats: &Snapshot) {
 
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) latency: bool,
+    pub(super) fps_graph: bool,
+    pub(super) sensors: u8,
     pub(super) memory_sort: bool,
     pub(super) session: game::Summary,
     pub(super) timer: Timer,
@@ -171,6 +174,14 @@ impl Extras {
         }
         let mut target = None;
         match i {
+            0 | 4 | 13 => {
+                match i {
+                    0 => self.state.latency = !self.state.latency,
+                    4 => self.state.fps_graph = !self.state.fps_graph,
+                    _ => self.state.sensors = (self.state.sensors + 1) % 3,
+                }
+                self.dirty[i] = true;
+            }
             3 => target = Some("shell:Downloads".into()),
             5 => edit_notes(),
             6 if (55..139).contains(&y) && (22..390).contains(&x) => {

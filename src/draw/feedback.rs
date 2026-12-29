@@ -48,6 +48,7 @@ impl Fonts {
         Self {
             options: CardOptions {
                 clock_12h: cfg.clock_12h,
+                clock_style: cfg.clock_style,
                 short_date: cfg.short_date,
                 relative_days: cfg.relative_days,
                 hide_cover: cfg.hide_cover,

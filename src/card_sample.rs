@@ -389,3 +389,80 @@ mod tests {
         }
     }
 }
+
+#[test]
+#[ignore = "render synthetic telemetry with Windows fonts"]
+#[allow(clippy::field_reassign_with_default)]
+fn clock_and_sensor_views() {
+    let f = Fonts::load().unwrap();
+    let mut cfg = Settings::new(Rect::new(0, 0, 1920, 1080));
+    let r = Rect::new(0, 0, 412, 154);
+    let mut gallery = Pixmap::new(1236, 616).unwrap();
+    let mut put = |pic: &Pixmap, n: i32| {
+        gallery.draw_pixmap(
+            412 * (n % 3),
+            154 * (n / 3),
+            pic.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+    };
+    let mut seen = Vec::new();
+    for i in 0..5 {
+        cfg.clock_style = i;
+        let base = card_sample(&f, &cfg, 0);
+        cfg.clock_12h = true;
+        let am = card_sample(&f, &cfg, 0);
+        assert_ne!(base.data(), am.data());
+        assert!(!seen.contains(&base.data().to_vec()));
+        seen.push(base.data().to_vec());
+        put(&am, i as i32);
+        cfg.clock_12h = false;
+    }
+    let mut s = stats();
+    s.frames =
+        std::array::from_fn(|i| (i != 7).then_some((120. + 23. * (i as f32 * 0.7).sin()) as u16));
+    s.silicon = [Some(55), Some(46), Some(42), Some(49)];
+    s.volts = [Some(1.122), Some(1.25), Some(0.95), Some(12.04)];
+    s.gpu_fans = [Some(1200), Some(1180)];
+    s.clocks = [Some(3200), Some(10500)];
+    let mut data = Sample::default();
+    for i in 0..30 {
+        data.ping.record(Some((1, (i != 12).then_some(3 + i % 7))))
+    }
+    let mut state = State::default();
+    state.fps_graph = true;
+    state.latency = true;
+    state.sensors = 1;
+    for (n, i) in [0, 4, 13].into_iter().enumerate() {
+        put(&render(&f, r, i, &s, &data, &state), 6 + n as i32);
+    }
+    state.sensors = 2;
+    put(&render(&f, r, 13, &s, &data, &state), 9);
+    draw::clock_click(42, 25);
+    put(&f.card(0, r, s, None, false), 5);
+    draw::clock_click(80, 131);
+    draw::cycle_card(0);
+    let mut w = forecast().clone();
+    w.at = w.at.date().and_hms_opt(14, 0, 0).unwrap();
+    w.details.wind = Some("4,5".into());
+    w.details.direction = Some("ЮЗ".into());
+    w.details.daylight = Some(("06:35".into(), "19:34".into()));
+    w.details.hours = (0..12)
+        .map(|h| (14 + h % 10, h as i32 - 5, Some(5 * h)))
+        .collect();
+    draw::weather_click(80, 30, Some(&w));
+    let first = f.card(2, r, s, Some(&w), false);
+    draw::weather_click(210, 86, Some(&w));
+    let next = f.card(2, r, s, Some(&w), false);
+    assert_ne!(first.data(), next.data());
+    put(&first, 10);
+    draw::weather_click(300, 25, Some(&w));
+    put(&f.card(2, r, s, Some(&w), true), 11);
+    if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
+        gallery
+            .save_png(std::path::PathBuf::from(dir).join("widgets14.png"))
+            .unwrap()
+    }
+}

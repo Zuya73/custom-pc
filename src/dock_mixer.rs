@@ -8,6 +8,8 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
+#[path = "dock_profiles.rs"]
+mod profiles;
 const PAGE: usize = 5;
 const STRIDE: i32 = 65;
 const FIRST_TRACK: i32 = 103;
@@ -19,6 +21,7 @@ struct Row {
     // Never use a PID or row index as an audio-session identifier.
     id: String,
     name: String,
+    identity: Option<String>,
     active: bool,
     level: u8,
     muted: bool,
@@ -66,6 +69,15 @@ fn session(control: IAudioSessionControl) -> Option<(Row, ISimpleAudioVolume)> {
         let info: IAudioSessionControl2 = control.cast().ok()?;
         let volume: ISimpleAudioVolume = control.cast().ok()?;
         let (level, muted) = read(&volume).ok()?;
+        let identity = info
+            .GetSessionIdentifier()
+            .ok()
+            .filter(|s| !s.is_null())
+            .and_then(|s| {
+                let key = s.to_string().ok().filter(|n| !n.is_empty());
+                CoTaskMemFree(Some(s.0.cast()));
+                key
+            });
         let value = info.GetSessionInstanceIdentifier().ok()?;
         if value.is_null() {
             return None;
@@ -85,6 +97,7 @@ fn session(control: IAudioSessionControl) -> Option<(Row, ISimpleAudioVolume)> {
         };
         Some((
             Row {
+                identity,
                 id,
                 name,
                 active: state == AudioSessionStateActive,
@@ -209,6 +222,8 @@ pub struct Mixer {
     page: usize,
     status: Option<&'static str>,
     drag: Option<(String, u8)>,
+    slot: usize,
+    message: Option<(String, Instant)>,
 }
 impl Mixer {
     pub fn new() -> Self {
@@ -229,10 +244,12 @@ impl Mixer {
             page: 0,
             status: Some("Загрузка…"),
             drag: None,
+            slot: 0,
+            message: None,
         }
     }
     pub fn height(&self) -> i32 {
-        117 + STRIDE * self.rows.len().clamp(1, PAGE) as i32
+        205 + STRIDE * self.rows.len().clamp(1, PAGE) as i32
     }
     fn pages(&self) -> usize {
         self.rows.len().div_ceil(PAGE).max(1)
@@ -248,6 +265,14 @@ impl Mixer {
     }
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
+        if self
+            .message
+            .as_ref()
+            .is_some_and(|(_, t)| t.elapsed().as_secs() >= 4)
+        {
+            self.message = None;
+            changed = true;
+        }
         while let Ok(update) = self.recv.try_recv() {
             match update {
                 Update::Snapshot(Some(rows)) => {
@@ -354,7 +379,9 @@ impl Mixer {
         text(
             b,
             &f.semibold,
-            self.status.unwrap_or(&page),
+            self.status
+                .or_else(|| self.message.as_ref().map(|(s, _)| s.as_str()))
+                .unwrap_or(&page),
             (178., 48.),
             13.,
             0.,
@@ -446,6 +473,18 @@ impl Mixer {
                 row.muted,
             );
         }
+        for (i, s) in ["Работа", "Игры", "Медиа"].into_iter().enumerate() {
+            button(
+                b,
+                s,
+                18 + i as i32 * 109,
+                self.height() - 143,
+                101,
+                i == self.slot,
+            );
+        }
+        button(b, "Сохранить уровни", 18, self.height() - 99, 155, false);
+        button(b, "Применить", 183, self.height() - 99, 155, false);
         button(b, "Назад", 18, self.height() - 55, 113, false);
         button(b, "Микшер Windows", 139, self.height() - 55, 199, false);
     }
@@ -464,6 +503,7 @@ mod tests {
             .map(|id| Row {
                 id: id.to_string(),
                 name: "Тест".into(),
+                identity: Some(format!("test-{id}")),
                 level: ((id * 17) % 101) as u8,
                 muted: id == 1,
                 active: id < 5,
@@ -477,10 +517,27 @@ mod tests {
                 page: 0,
                 status: None,
                 drag: None,
+                slot: 0,
+                message: None,
             },
             rx,
             tx,
         )
+    }
+    #[test]
+    fn mixer_profiles_render() {
+        let (mut m, rx, _) = sandbox();
+        let h = m.height();
+        assert!(m.profile_click(143, h - 125));
+        assert_eq!(m.slot, 1);
+        assert!(rx.try_recv().is_err());
+        let mut b = Pixmap::new(356, h as u32).unwrap();
+        b.fill(tiny_skia::Color::from_rgba8(25, 16, 43, 255));
+        m.paint(&mut b, &Fonts::load().unwrap(), Some((150, h - 120)));
+        if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
+            b.save_png(std::path::PathBuf::from(dir).join("mixer14.png"))
+                .unwrap();
+        }
     }
     #[test]
     fn mixer_drag_and_toggle_target_instances() {

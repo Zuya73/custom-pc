@@ -73,11 +73,11 @@ impl Map {
         let y = displays.iter().map(|r| r.y).min().unwrap();
         let w = (displays.iter().map(|r| r.right()).max().unwrap() - x).max(1) as f32;
         let h = (displays.iter().map(|r| r.bottom()).max().unwrap() - y).max(1) as f32;
-        let scale = (484. / w).min(260. / h);
+        let scale = (484. / w).min(248. / h);
         Self {
             scale,
             x: 477. - (x as f32 + w / 2.) * scale,
-            y: 288. - (y as f32 + h / 2.) * scale,
+            y: 280. - (y as f32 + h / 2.) * scale,
         }
     }
     fn project(self, r: Rect) -> Rect {
@@ -99,14 +99,19 @@ fn inside(r: Rect, x: i32, y: i32) -> bool {
     (r.x..r.right()).contains(&x) && (r.y..r.bottom()).contains(&y)
 }
 pub(super) fn contains(x: i32, y: i32) -> bool {
-    inside(Rect::new(225, 148, 505, 282), x, y)
+    inside(Rect::new(225, 148, 505, 282), x, y) || inside(Rect::new(225, 492, 505, 39), x, y)
 }
 fn positions(s: &Settings) -> [Rect; 19] {
     let extra = crate::extras::layout(s, area());
     std::array::from_fn(|i| if i < 4 { s.panels[i] } else { extra[i - 4] })
 }
+struct Miniatures {
+    cfg: Settings,
+    cards: [Option<Pixmap>; 19],
+}
 #[derive(Default)]
 pub(super) struct Editor {
+    cache: std::cell::RefCell<Option<Miniatures>>,
     current: usize,
     last_point: Option<(i32, i32)>,
     drag: Option<(i32, i32, Rect)>,
@@ -152,6 +157,9 @@ impl Editor {
         false
     }
     pub(super) fn motion(&mut self, s: &Settings, x: i32, y: i32) -> bool {
+        if y >= 430 {
+            return false;
+        }
         if self.dragging() && self.last_point == Some((x, y)) {
             return false;
         }
@@ -254,7 +262,7 @@ impl Editor {
         changed
     }
     pub(super) fn finish(&mut self, s: &mut Settings, x: i32, y: i32) -> bool {
-        if !contains(x, y) {
+        if y >= 430 || !contains(x, y) {
             self.cancel();
             return false;
         }
@@ -263,13 +271,23 @@ impl Editor {
         let Some((_, _, r)) = self.drag.take() else {
             return false;
         };
-        let result = self.commit(s, r);
+        let separate = s.magnetic
+            && unsafe { GetAsyncKeyState(VK_SHIFT as i32) } < 0
+            && self.resizing.is_none();
+        let detached = s.detach(self.current, separate);
+        let mut result = self.commit(s, r) || detached;
+        if result && !separate && self.resizing.is_none() {
+            result |= s.attach(self.current);
+        }
         self.resizing = None;
         result
     }
     pub(super) fn click(&mut self, s: &mut Settings, x: i32, y: i32) -> bool {
         if self.dragging() {
             return self.finish(s, x, y);
+        }
+        if y >= 492 {
+            return size_panel(s, x);
         }
         let displays = screens();
         let map = Map::new(&displays);
@@ -298,6 +316,14 @@ impl Editor {
         if let Some((_, _, r)) = self.drag {
             cards[self.current] = r;
         }
+        let mut cache = self.cache.borrow_mut();
+        if cache.as_ref().is_none_or(|v| v.cfg != *s) {
+            *cache = Some(Miniatures {
+                cfg: s.clone(),
+                cards: Default::default(),
+            })
+        }
+        let cache = cache.as_mut().unwrap();
         tile(b, 225, 148, 505, 282, [18, 12, 29, 235]);
         for display in displays {
             let r = map.project(display);
@@ -314,7 +340,13 @@ impl Editor {
                 ),
                 t,
             );
+            if s.wallpaper_preview {
+                crate::backdrop::draw(b, r);
+            }
             line(b, &shape, &solid([169, 145, 220, 150]), 1., t);
+            if s.panel_mode == PanelMode::Custom && r.w > 70 && r.bottom() < 415 {
+                mini_panel(b, r, s);
+            }
             if s.grid {
                 let step = (s.grid_step as f32 * map.scale).max(6.) as usize;
                 for x in (r.x + 4..r.right() - 3).step_by(step) {
@@ -351,7 +383,26 @@ impl Editor {
                 t,
             );
             line(b, &shape, &solid(if active { PINK } else { LILAC }), 1., t);
-            if r.h > 11 {
+            if r.w >= 46 && r.h >= 16 {
+                let image =
+                    cache.cards[i].get_or_insert_with(|| crate::extras::card_sample(f, s, i));
+                let tr = Transform::from_scale(r.w as f32 / 412., (r.h - 1) as f32 / 150.)
+                    .post_translate(r.x as f32, r.y as f32);
+                b.draw_pixmap(
+                    0,
+                    0,
+                    image.as_ref(),
+                    &tiny_skia::PixmapPaint {
+                        quality: tiny_skia::FilterQuality::Bilinear,
+                        ..Default::default()
+                    },
+                    tr,
+                    None,
+                );
+                if active {
+                    line(b, &shape, &solid(PINK), 1.6, t);
+                }
+            } else if r.h > 11 {
                 let size = (r.h as f32 * 0.68)
                     .min(12.)
                     .min((r.w - 3) as f32 / (LABELS[i].chars().count() as f32 * 0.66));
@@ -404,9 +455,9 @@ impl Editor {
                 label(
                     b,
                     f,
-                    "Тяните точку в нижнем углу карточки, чтобы изменить размер",
+                    "Точка меняет размер карточки. Ниже — размеры панели в пикселях.",
                     231,
-                    486,
+                    475,
                     13.,
                     MUTED,
                 );
@@ -432,6 +483,38 @@ impl Editor {
             },
         );
         label(b, f, &caption, 231, 450, 13., PALE);
+        for (i, (key, val)) in [
+            ("Шаг", s.dock_width),
+            ("Высота", s.dock_height),
+            ("Край", s.dock_margin),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x = 225 + i as i32 * 170;
+            tile(b, x, 492, 165, 36, [45, 31, 66, 235]);
+            text(
+                b,
+                &f.semibold,
+                &format!("{key}   {val}"),
+                ((x + 82) as f32, 509.),
+                14.,
+                0.,
+                PALE,
+            );
+            for (dx, sign) in [(17, "−"), (147, "+")] {
+                circle(b, (x + dx) as f32, 510., 13., [85, 58, 118, 180], t);
+                text(
+                    b,
+                    &f.semibold,
+                    sign,
+                    ((x + dx) as f32, 509.),
+                    15.,
+                    0.,
+                    WHITE,
+                );
+            }
+        }
     }
 }
 
@@ -636,4 +719,79 @@ fn stack_moves_all_members_and_respects_locked_anchors() {
     };
     assert!(!editor.commit(&mut s, Rect::new(120, 50, 412, 154)));
     assert_eq!(s.panels[0], card);
+}
+
+fn size_panel(s: &mut Settings, x: i32) -> bool {
+    if !(225..730).contains(&x) {
+        return false;
+    }
+    let id = (x - 225) / 170;
+    let dx = match (x - 225) % 170 {
+        0..=34 => -1,
+        130..=164 => 1,
+        _ => return false,
+    };
+    let (field, min, max, step) = match id {
+        0 => (&mut s.dock_width, 38, 58, 2),
+        1 => (&mut s.dock_height, 40, 48, 1),
+        _ => (&mut s.dock_margin, 0, 28, 1),
+    };
+    let prev = *field;
+    *field = (prev + step * dx).clamp(min, max);
+    *field != prev
+}
+fn mini_panel(b: &mut Pixmap, work: Rect, s: &Settings) {
+    let t = Transform::identity();
+    let w = work.w as f32;
+    let x = work.x as f32;
+    let y = work.bottom() as f32;
+    let h = 4. + (s.dock_height - 40) as f32 * 0.52;
+    let step = (s.dock_width as f32 * 0.19).min(w / 26.);
+    let len = step * 14. + 6.;
+    let start = x + (w - len) * 0.5;
+    let tw = (w * 0.115).min(51.);
+    draw_strip(b, x, y, w, 11., 1., false);
+    draw_strip(b, start, y + (11. - h) / 2., len, h, 3., true);
+    let right = x + w - tw - 1. - s.dock_margin as f32 * 0.2;
+    draw_strip(b, right, y + (11. - h) / 2., tw, h, 3., true);
+    for j in 0..14 {
+        let ink = [ICE, PALE, LILAC, PINK][j % 4];
+        circle(
+            b,
+            start + 3. + (j as f32 + 0.5) * step,
+            y + 5.5,
+            (step * 0.26).min(h * 0.3),
+            ink,
+            t,
+        );
+    }
+    for j in 1..5 {
+        circle(b, right + tw * j as f32 / 5., y + 5.5, 0.9, PALE, t);
+    }
+}
+fn draw_strip(b: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, stroke: bool) {
+    let shape = round(x, y, w, h, r);
+    fill(b, &shape, &solid([26, 17, 40, 250]), Transform::identity());
+    if stroke {
+        line(
+            b,
+            &shape,
+            &gradient(x, y, w, 0., &[LILAC, PINK, ICE]),
+            0.8,
+            Transform::identity(),
+        )
+    }
+}
+#[test]
+fn editor_panel_size_buttons_respect_limits() {
+    let mut s = Settings::new(Rect::new(0, 0, 2560, 1440));
+    let old = s.panels;
+    for _ in 0..60 {
+        size_panel(&mut s, 372);
+        size_panel(&mut s, 414);
+        size_panel(&mut s, 712);
+    }
+    assert_eq!((s.dock_width, s.dock_height, s.dock_margin), (58, 40, 28));
+    assert_eq!(s.panels, old);
+    assert!(!size_panel(&mut s, 315));
 }

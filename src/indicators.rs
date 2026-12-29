@@ -78,7 +78,7 @@ impl Indicators {
             }
             return;
         }
-        if c.caps_osd || c.language_osd {
+        if c.caps_osd || c.language_osd || c.caret_osd {
             self.input(c, f);
         } else {
             self.previous = None;
@@ -148,7 +148,7 @@ impl Indicators {
                     "Caps Lock выключен"
                 },
             )
-        } else if lang != locale && c.language_osd {
+        } else if lang != locale && (c.language_osd || c.caret_osd) {
             let mut buf = [0; 85];
             let n = unsafe {
                 windows_sys::Win32::Globalization::LCIDToLocaleName(locale, buf.as_mut_ptr(), 85, 0)
@@ -182,6 +182,24 @@ impl Indicators {
             0.,
             draw::WHITE,
         );
+        let (r, b) = if let Some(at) = (c.caret_osd && title == "Язык ввода")
+            .then(|| caret_rect(thread, a))
+            .flatten()
+        {
+            let mut small = card(60, 34);
+            draw::text(
+                &mut small,
+                &f.semibold,
+                &key,
+                (30., 16.),
+                15.,
+                0.,
+                draw::LILAC,
+            );
+            (at, small)
+        } else {
+            (r, b)
+        };
         let l = self
             .badge
             .get_or_insert_with(|| Layer::new("Neon · Ввод", false));
@@ -252,4 +270,134 @@ fn transport_edges() {
     }
     assert_eq!(key_at(r, POINT { x: -134, y: 130 }), None);
     assert_eq!(key_at(r, POINT { x: -167, y: 158 }), None);
+}
+
+fn caret_rect(thread: u32, work: Rect) -> Option<Rect> {
+    unsafe {
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of_val(&info) as u32;
+        if GetGUIThreadInfo(thread, &mut info) == 0 || info.hwndCaret.is_null() {
+            return None;
+        }
+        let mut p = POINT {
+            x: info.rcCaret.right,
+            y: info.rcCaret.bottom,
+        };
+        if windows_sys::Win32::Graphics::Gdi::ClientToScreen(info.hwndCaret, &mut p) == 0
+            || !inside(work, p)
+        {
+            return None;
+        }
+        Some(
+            Rect::new(
+                p.x + 9,
+                if p.y + 40 <= work.bottom() {
+                    p.y + 5
+                } else {
+                    p.y - 43 - (info.rcCaret.bottom - info.rcCaret.top).clamp(0, 200)
+                },
+                60,
+                34,
+            )
+            .fit(work),
+        )
+    }
+}
+// Probe only after a device notification. Keep counts, never device identifiers.
+fn usb_count() -> Option<usize> {
+    use windows_sys::Win32::Devices::{
+        DeviceAndDriverInstallation::*, Usb::GUID_DEVINTERFACE_USB_DEVICE,
+    };
+    let guid = GUID_DEVINTERFACE_USB_DEVICE;
+    let mut n = 0;
+    unsafe {
+        if CM_Get_Device_Interface_List_SizeW(
+            &mut n,
+            &guid,
+            std::ptr::null(),
+            CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+        ) != CR_SUCCESS
+            || !(1..=1048576).contains(&n)
+        {
+            return None;
+        }
+        let mut ids = vec![0u16; n as usize];
+        if CM_Get_Device_Interface_ListW(
+            &guid,
+            std::ptr::null(),
+            ids.as_mut_ptr(),
+            n,
+            CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+        ) != CR_SUCCESS
+        {
+            return None;
+        }
+        Some(ids.split(|&v| v == 0).filter(|v| !v.is_empty()).count())
+    }
+}
+#[derive(Default)]
+pub(crate) struct Usb {
+    count: Option<usize>,
+    due: Option<Instant>,
+    rx: Option<std::sync::mpsc::Receiver<Option<usize>>>,
+}
+impl Usb {
+    pub fn changed(&mut self) {
+        self.due = Some(Instant::now() + Duration::from_millis(380))
+    }
+    pub fn poll(&mut self, enabled: bool) -> Option<&'static str> {
+        if !enabled {
+            *self = Self::default();
+            return None;
+        }
+        if let Some(rx) = &self.rx {
+            let result = match rx.try_recv() {
+                Ok(n) => n,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+                _ => None,
+            };
+            self.rx = None;
+            if let Some(v) = result {
+                if let Some(old) = self.count.replace(v) {
+                    return match old.cmp(&v) {
+                        std::cmp::Ordering::Less => Some("USB · Устройство подключено"),
+                        std::cmp::Ordering::Greater => Some("USB · Устройство отключено"),
+                        _ => None,
+                    };
+                }
+            } else {
+                self.due = Some(Instant::now() + Duration::from_secs(30));
+            }
+        } else if self
+            .due
+            .map_or(self.count.is_none(), |t| t <= Instant::now())
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.due = None;
+            if std::thread::Builder::new()
+                .name("neon-usb".to_string())
+                .spawn(move || {
+                    let _ = tx.send(usb_count());
+                })
+                .is_ok()
+            {
+                self.rx = Some(rx)
+            } else {
+                self.changed()
+            }
+        }
+        None
+    }
+}
+#[test]
+fn usb_changes_are_coalesced() {
+    let mut u = Usb::default();
+    for (v, want) in [(0, false), (1, true), (1, false), (0, true)] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Some(v)).unwrap();
+        u.rx = Some(rx);
+        assert_eq!(u.poll(true).is_some(), want);
+    }
+    u.changed();
+    assert!(u.poll(false).is_none() && u.count.is_none() && u.due.is_none());
 }

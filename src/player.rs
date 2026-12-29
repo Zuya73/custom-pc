@@ -12,6 +12,8 @@ use windows_sys::Win32::{
     Foundation::{HWND, POINT},
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
+#[path = "music_art.rs"]
+mod art_view;
 const HEIGHT: i32 = 283;
 const OFFSET: i32 = 124;
 
@@ -89,7 +91,11 @@ fn paint(f: &Fonts, m: &Track, s: &Settings, hot: Option<usize>) -> Pixmap {
     }
     draw::line(&mut b, &card, &draw::edge(412., 280.), 1.5, t);
     let with_cover = !s.hide_cover && m.cover.is_some();
-    if let Some(art) = m.cover.as_ref().filter(|_| with_cover) {
+    if let Some(art) = m
+        .cover
+        .as_ref()
+        .filter(|_| with_cover && !matches!(s.music_art, 1 | 2))
+    {
         let zoom = 132. / art.width() as f32;
         let mut mask = tiny_skia::Mask::new(412, HEIGHT as u32).unwrap();
         mask.fill_path(
@@ -256,6 +262,12 @@ fn hit(x: i32, y: i32, has_cover: bool) -> Option<usize> {
 }
 #[derive(Default)]
 pub(crate) struct Expanded {
+    stage: Option<Layer>,
+    stage_rect: Option<Rect>,
+    art_mode: u8,
+    rotating: bool,
+    last_paint: Option<Instant>,
+    turn: f32,
     layer: Option<Layer>,
     at: Rect,
     anchor: Option<Rect>,
@@ -274,6 +286,7 @@ impl Expanded {
     }
     pub fn owns(&self, h: HWND) -> bool {
         self.layer.as_ref().is_some_and(|l| l.hwnd == h)
+            || self.stage.as_ref().is_some_and(|l| l.hwnd == h)
     }
     pub fn toggle(&mut self, r: Rect, f: &Fonts, m: &Track, s: &Settings) {
         if self.layer.is_some() {
@@ -284,8 +297,11 @@ impl Expanded {
         self.update(r, f, m, s)
     }
     pub fn click(&mut self, p: POINT, m: &mut Music, s: &mut Settings) -> bool {
-        let x = p.x - self.at.x;
-        let y = p.y - self.at.y;
+        if !contains(self.at, p) {
+            self.hide();
+            return false;
+        }
+        let (x, y) = art_view::local(p, self.at);
         match hit(x, y, !s.hide_cover && m.track.cover.is_some()) {
             Some(7) => self.hide(),
             Some(6) => {
@@ -311,7 +327,12 @@ impl Expanded {
             return;
         }
         let p = layer::cursor();
+        if self.stage.is_some() && unsafe { GetAsyncKeyState(VK_ESCAPE as i32) < 0 } {
+            self.hide();
+            return;
+        }
         if self.last.is_some()
+            && self.stage.is_none()
             && !contains(anchor, p)
             && !contains(self.at, p)
             && unsafe {
@@ -322,11 +343,8 @@ impl Expanded {
             return;
         }
         let hot = if contains(self.at, p) && self.owns(unsafe { WindowFromPoint(p) }) {
-            hit(
-                p.x - self.at.x,
-                p.y - self.at.y,
-                !s.hide_cover && m.cover.is_some(),
-            )
+            let (x, y) = art_view::local(p, self.at);
+            hit(x, y, !s.hide_cover && m.cover.is_some())
         } else {
             None
         };
@@ -343,6 +361,7 @@ impl Expanded {
         {
             return;
         }
+        let refresh = self.anchor != Some(anchor) || self.colors != colors;
         self.anchor = Some(anchor);
         self.at = placement(anchor, layer::work_for(anchor));
         self.colors = colors;
@@ -353,48 +372,130 @@ impl Expanded {
             .as_ref()
             .is_some_and(|v| v.key != m.key || v.cover_id != m.cover_id);
         let opening = self.last.is_none() && s.animations;
+        if s.music_stage {
+            let screen = layer::monitor_rect(anchor, true);
+            if refresh || new_track || self.stage_rect != Some(screen) {
+                let cover = m.cover.as_deref().filter(|_| !s.hide_cover && s.cover_blur);
+                self.stage_rect = None;
+                if let Some(bg) = art_view::stage_bg(screen, cover) {
+                    let l = self
+                        .stage
+                        .get_or_insert_with(|| Layer::new("Neon · Музыкальный экран", true));
+                    if l.upload(screen, &bg, 255) {
+                        l.place(screen, HWND_TOPMOST);
+                        self.stage_rect = Some(screen);
+                    }
+                }
+            }
+        } else {
+            self.stage_rect = None;
+        }
+        if let Some(screen) = self.stage_rect {
+            self.at = art_view::stage_rect(screen)
+        } else {
+            self.stage = None;
+        }
+        self.art_mode = if s.hide_cover || m.cover.is_none() {
+            0
+        } else {
+            s.music_art
+        };
+        self.rotating = self.art_mode != 0 && m.playing && s.animations;
+        if !s.animations {
+            self.fade = None
+        }
+        if new_track {
+            self.turn = 0.;
+        }
+        self.last_paint = None;
         if new_track && s.animations {
             self.fade = self.image.take().map(|old| (Instant::now(), old));
         }
         let layer = self.layer.as_mut().unwrap();
         if self.fade.is_none() {
-            layer.upload(self.at, &b, if opening { 24 } else { 255 });
+            let display = if self.stage.is_some() {
+                Some(art_view::zoomed(&b, self.at))
+            } else {
+                None
+            };
+            layer.upload(
+                self.at,
+                display.as_ref().unwrap_or(&b),
+                if opening { 24 } else { 255 },
+            );
         }
         layer.place(self.at, HWND_TOPMOST);
+        if let Some(bg) = &self.stage {
+            unsafe {
+                SetWindowPos(
+                    bg.hwnd,
+                    layer.hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+        }
         if opening {
             layer.start_fade();
         }
         self.last = Some(m.clone());
         self.image = Some(b);
     }
-    pub fn animate(&mut self) -> bool {
+    pub fn animate(&mut self, levels: &crate::audio::Levels) -> bool {
         let Some(layer) = self.layer.as_mut() else {
             return false;
         };
-        let Some((at, old)) = &self.fade else {
-            return layer.fade();
+        let opening = layer.fade();
+        let Some(image) = &self.image else {
+            return opening;
         };
-        let Some(b) = &self.image else { return false };
-        let t = (at.elapsed().as_secs_f32() / 0.26).min(1.);
-        let opacity = t * t * (3. - 2. * t);
-        let mut frame = old.clone();
-        frame.draw_pixmap(
-            0,
-            0,
-            b.as_ref(),
-            &PixmapPaint {
-                opacity,
-                ..Default::default()
-            },
-            Transform::identity(),
-            None,
-        );
-        layer.upload(self.at, &frame, 255);
-        if t >= 1. {
-            self.fade = None;
-            return false;
+        let now = Instant::now();
+        if self.fade.is_none()
+            && (self.art_mode == 0
+                || self
+                    .last_paint
+                    .is_some_and(|p| !self.rotating || now.duration_since(p).as_millis() < 30))
+        {
+            return opening;
         }
-        true
+        if let Some(start) = self.last_paint.filter(|_| self.rotating) {
+            self.turn = (self.turn + now.duration_since(start).as_secs_f32().min(0.1) / 9.).fract();
+        }
+        self.last_paint = Some(now);
+        let mut frame = image.clone();
+        if let Some(album) = self.last.as_ref().and_then(|m| m.cover.as_deref()) {
+            art_view::detail(&mut frame, album, self.art_mode, self.turn, levels);
+        }
+        if let Some((at, old)) = &self.fade {
+            let opacity = crate::motion::fraction(at.elapsed().as_secs_f32() / 0.26);
+            if opacity >= 1. {
+                self.fade = None;
+            } else {
+                frame.draw_pixmap(
+                    0,
+                    0,
+                    old.as_ref(),
+                    &PixmapPaint {
+                        opacity: 1. - opacity,
+                        ..Default::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+            }
+        }
+        if self.stage.is_some() {
+            frame = art_view::zoomed(&frame, self.at);
+        }
+        if !opening {
+            layer.upload(self.at, &frame, 255);
+        } else {
+            self.last_paint = None
+        }
+        self.fade.is_some() || opening
     }
 }
 #[cfg(test)]
@@ -454,6 +555,27 @@ mod tests {
             ..Default::default()
         };
         let img = paint(&f, &m, &cfg, Some(1));
+        let mut gallery = Pixmap::new(412 * 2, HEIGHT as u32 * 2).unwrap();
+        let levels: crate::audio::Levels =
+            std::array::from_fn(|i| 0.5 + 0.4 * (i as f32 * 1.35).sin());
+        for mode in 0..4 {
+            cfg.music_art = mode;
+            let mut frame = paint(&f, &m, &cfg, Some(1));
+            art_view::detail(&mut frame, m.cover.as_deref().unwrap(), mode, 0.07, &levels);
+            gallery.draw_pixmap(
+                (mode as i32 % 2) * 412,
+                (mode as i32 / 2) * HEIGHT,
+                frame.as_ref(),
+                &Default::default(),
+                Transform::identity(),
+                None,
+            );
+        }
+        if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
+            gallery
+                .save_png(std::path::PathBuf::from(dir).join("music14.png"))
+                .unwrap();
+        }
         if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
             img.save_png(std::path::PathBuf::from(dir).join("expanded.png"))
                 .unwrap();

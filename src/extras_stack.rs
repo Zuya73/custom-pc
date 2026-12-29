@@ -17,6 +17,8 @@ struct Layout {
     scales: [u8; 19],
     column: [bool; 19],
     scale: i32,
+    gap: u8,
+    locked: [bool; 4],
 }
 impl Layout {
     fn read(cfg: &Settings, work: Rect) -> Self {
@@ -28,6 +30,8 @@ impl Layout {
             scales: cfg.widget_scale,
             column: cfg.column,
             scale: cfg.scale,
+            gap: cfg.slot_gap,
+            locked: cfg.locked,
         }
     }
 }
@@ -108,6 +112,9 @@ impl Stacks {
                 continue;
             }
             drop(list);
+            let first = members(cfg, g)
+                .find(|&j| cfg.locked.get(j) == Some(&true))
+                .unwrap_or(first);
             let mut r = position(cfg, first).unwrap_or_else(|| free_slot(cfg, area, first - 4));
             let (w, h) = cfg.card_size(first);
             if (r.w, r.h) != (w, h) {
@@ -324,4 +331,28 @@ impl Extras {
             }
         }
     }
+}
+
+#[test]
+fn layout_memo_observes_spacing_and_locks() {
+    let area = Rect::new(0, 0, 1920, 1080);
+    let mut cfg = Settings::new(area);
+    cfg.column[..2].fill(true);
+    cfg.arrange_cards(area);
+    let first = Layout::read(&cfg, area);
+    cfg.slot_gap = 8;
+    assert!(first != Layout::read(&cfg, area));
+    cfg.arrange_cards(area);
+    assert_eq!(cfg.panels[1].y - cfg.panels[0].bottom(), 8);
+    let second = Layout::read(&cfg, area);
+    cfg.locked[1] = true;
+    assert!(second != Layout::read(&cfg, area));
+    assert!(!cfg.can_drag(0, false));
+    assert!(cfg.can_drag(0, true));
+    cfg.column.fill(false);
+    cfg.stacks[..2].fill(1);
+    let anchor = cfg.panels[1];
+    let mut stacks = Stacks::default();
+    stacks.sync(&mut cfg, area);
+    assert_eq!(cfg.panels[0], anchor);
 }

@@ -13,8 +13,10 @@ pub enum Cue {
     Tap,
     Notice,
 }
+static STYLE: AtomicU8 = AtomicU8::new(0);
 static VOLUME: AtomicU8 = AtomicU8::new(0);
 pub fn configure(c: &crate::config::Settings) {
+    STYLE.store(c.sound_style, Ordering::Relaxed);
     VOLUME.store(
         if c.sound_fx {
             c.sound_volume.min(100)
@@ -30,6 +32,11 @@ fn wave(kind: Cue, volume: u8) -> Vec<u16> {
         Cue::Close => (740., 325., 1920),
         Cue::Tap => (960., 620., 840),
         Cue::Notice => (610., 860., 3200),
+    };
+    let (start, end, n) = match STYLE.load(Ordering::Relaxed) {
+        1 => (start * 0.68, end * 0.62, n * 5 / 4),
+        2 => (start * 1.35, end * 0.5, n / 2),
+        _ => (start, end, n),
     };
     let mut raw = Vec::with_capacity(22 + n as usize);
     for chunk in [

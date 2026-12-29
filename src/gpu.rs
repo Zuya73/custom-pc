@@ -49,7 +49,7 @@ impl Frame {
             height: 0.46 * c.spectrum_height.clamp(30, 100) as f32,
             alpha: alpha as f32 / 255.,
             phase: if c.animations { phase } else { 0. },
-            mode: c.spectrum_style,
+            mode: crate::visualizer::mode(c),
         }
     }
     unsafe fn paint(&self, ctx: &ID2D1DeviceContext, width: i32, offset: POINT) -> Result<()> {
@@ -66,6 +66,7 @@ impl Frame {
                 + self.levels[(i + 1).min(last)])
                 * 0.25
         };
+        let bass = crate::visualizer::bass_peak(&self.levels);
         let mut previous = 0.;
         for i in 0..count {
             let u = (i as f32 + 0.5) / count as f32;
@@ -79,6 +80,7 @@ impl Frame {
                     1.
                 };
             let height = 1. + self.height * (v * self.gain).clamp(0., 1.).powf(0.82) * edge;
+            let height = crate::visualizer::shape(self.mode, height, bass, u, self.phase);
             let t = u * 4.;
             let j = t as usize;
             let color = |k: usize| {

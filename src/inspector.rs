@@ -58,6 +58,12 @@ impl Sample {
                 "Быстрый доступ",
                 "Значки рабочего стола",
                 "Звуки интерфейса",
+                "Движение и свет",
+                "Расположение карточек",
+                "Окна и события",
+                "Плеер",
+                "Баланс частот",
+                "Композиция",
             ][i],
             Self::Lock => "Экран блокировки",
             Self::Scene => "Выбранный сценарий",
@@ -148,11 +154,12 @@ impl View {
             return match new_settings::sample(id, self.session.card) {
                 n @ 100..=105 => Panel(n - 100),
                 n @ 200..=218 => Widget(n - 200),
-                n @ 0..=9 => Effect(n),
+                n @ 0..=15 => Effect(n),
                 _ => Current,
             };
         }
         match self.tab {
+            26 => Effect(10),
             22 => Widget(self.session.card),
             23 => Widget(3),
             1 => Panel([0, 1, 2, 5][self.page.min(3)]),
@@ -209,6 +216,9 @@ impl View {
     pub(super) fn details(&self, s: &Settings, list: &[Row]) -> Vec<Row> {
         use Action::*;
         use Control::*;
+        if self.tab == 31 {
+            return Vec::new();
+        }
         let source = |tab| rows_for(tab, s, self.session.slot, self.session.card);
         let sample = self.sample(s, list);
         let mut out = Vec::new();
@@ -321,7 +331,20 @@ impl View {
             Sample::Effect(5) => {
                 related(19, &[GameHud, GameMode, Extra(14), Extra(13), Extra(12)]);
             }
-            Sample::Effect(6 | 7 | 9) => {
+            Sample::Effect(10) => {
+                related(17, &[FocusBorder, DockEffects]);
+                related(4, &[Radius, Background]);
+            }
+            Sample::Effect(11 | 15) => {
+                related(5, &[Grid, Snap]);
+                related(0, &[Accent]);
+                related(4, &[Radius, Background]);
+            }
+            Sample::Effect(13 | 14) => {
+                related(23, &[New(30), New(31), New(32)]);
+                related(3, &[Music, Style]);
+            }
+            Sample::Effect(6 | 7 | 9 | 12) => {
                 related(0, &[Notifications, Motion]);
                 related(17, &[SoundFx, SoundVolume]);
                 related(11, &[VolumeOsd]);
@@ -341,6 +364,9 @@ impl View {
     }
     pub(super) fn pick(&self, s: &Settings, list: &[Row], x: i32, y: i32) -> Option<Hit> {
         if let Some(h) = hit(x, y, list) {
+            if self.tab == 31 && h == Hit::Compare {
+                return None;
+            }
             if let Hit::Tab(id) = h {
                 let base = BASE_ORDER.iter().position(|v| *v == id)?;
                 return ORDER.get(self.nav * PER_PAGE + base).copied().map(Hit::Tab);
@@ -391,7 +417,7 @@ impl View {
         };
         if let Sample::Widget(card) = self.sample(cfg, list) {
             self.session.card = card;
-            if row.1 == Action::PickCard && self.tab == 23 {
+            if row.1 == Action::PickCard && matches!(self.tab, 23 | 27) {
                 self.select(22);
             }
         }
@@ -399,6 +425,10 @@ impl View {
     }
 
     pub(super) fn draw_inspector(&self, b: &mut Pixmap, f: &Fonts, s: &Settings, list: &[Row]) {
+        if self.tab == 31 {
+            self.session.log.draw(b, f, s);
+            return;
+        }
         let sample = self.sample(s, list);
         let pages = self.pages(sample);
         tile(b, 742, 25, 1, H - 50, [170, 130, 220, 53]);
@@ -716,6 +746,7 @@ impl View {
         }
         match self.sample(cfg, list) {
             Sample::Effect(0) => cfg.audio,
+            Sample::Effect(10 | 13 | 14) => true,
             Sample::Widget(3) => cfg.player_bars,
             Sample::Widget(_) => cfg.theme_flow && cfg.theme_edge,
             _ => false,
@@ -741,11 +772,14 @@ impl View {
             );
         } else if self.phase > 0.
             && self.compare.is_none()
-            && sample == Sample::Effect(0)
-            && s.audio
+            && (matches!(sample, Sample::Effect(10 | 13 | 14))
+                || (sample == Sample::Effect(0) && s.audio))
             && s.animations
         {
-            let frame = effect_sample::animate(f, s, 0, self.phase);
+            let Sample::Effect(kind) = sample else {
+                unreachable!()
+            };
+            let frame = effect_sample::animate(f, s, kind, self.phase);
             b.draw_pixmap(
                 X,
                 86,

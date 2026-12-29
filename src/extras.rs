@@ -26,6 +26,8 @@ struct Sample {
 
 #[path = "extras_actions.rs"]
 mod actions;
+#[path = "extras_charts.rs"]
+mod charts;
 #[path = "card_sample.rs"]
 mod samples;
 pub(crate) use samples::card_sample;
@@ -447,7 +449,12 @@ fn render(
                 "Память  /  CPU  ↓".into()
             }
         }
-        13 => "AIDA64  ·  об/мин".into(),
+        13 => [
+            "AIDA64  ·  об/мин",
+            "AIDA64  ·  охлаждение",
+            "AIDA64  ·  питание",
+        ][state.sensors as usize]
+            .into(),
         14 => state.session.title(fonts, s),
         1 => "Свободно   /   Всего".into(),
         2 => "Bluetooth".into(),
@@ -465,6 +472,9 @@ fn render(
         t,
     );
     match index {
+        0 if state.latency => charts::ping(&mut b, fonts, t, &sample.ping),
+        4 if state.fps_graph => charts::frames(&mut b, fonts, t, stats),
+        13 if state.sensors != 0 => charts::sensors(&mut b, fonts, stats, state.sensors),
         12 => sample.processes.draw(&mut b, fonts, state.memory_sort),
         13 => monitor::cooling(&mut b, fonts, stats),
         14 => state.session.draw(&mut b, fonts),

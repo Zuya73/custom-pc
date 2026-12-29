@@ -55,6 +55,15 @@ pub enum PanelMode {
     Stock,
     Classic,
 }
+const fn default_start_columns() -> u8 {
+    6
+}
+const fn default_halo() -> u8 {
+    50
+}
+const fn default_eq() -> [u8; 3] {
+    [100; 3]
+}
 const fn enabled() -> bool {
     true
 }
@@ -133,6 +142,52 @@ fn game_key(path: &str) -> String {
 }
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Settings {
+    #[serde(default = "enabled")]
+    pub dock_dividers: bool,
+    #[serde(default = "enabled")]
+    pub dock_wheel: bool,
+    #[serde(default = "enabled")]
+    pub dock_progress: bool,
+    #[serde(default)]
+    pub dock_quiet: bool,
+    #[serde(default)]
+    pub dock_icons: u8,
+    #[serde(default = "default_start_columns")]
+    pub start_columns: u8,
+    #[serde(default)]
+    pub clock_style: u8,
+    #[serde(default)]
+    pub magnetic: bool,
+    #[serde(default = "enabled")]
+    pub wallpaper_preview: bool,
+    #[serde(default)]
+    pub window_zones: u8,
+    #[serde(default)]
+    pub usb_osd: bool,
+    #[serde(default)]
+    pub caret_osd: bool,
+    #[serde(default = "enabled")]
+    pub neon_menus: bool,
+    #[serde(default)]
+    pub sound_style: u8,
+    #[serde(default = "full")]
+    pub motion_speed: u8,
+    #[serde(default)]
+    pub motion_curve: u8,
+    #[serde(default = "default_halo")]
+    pub halo: u8,
+    #[serde(default)]
+    pub music_art: u8,
+    #[serde(default)]
+    pub music_stage: bool,
+    #[serde(default)]
+    pub ambient_edges: bool,
+    #[serde(default)]
+    pub spectrum_auto: bool,
+    #[serde(default)]
+    pub slot_gap: u8,
+    #[serde(default = "default_eq")]
+    pub eq_gain: [u8; 3],
     #[serde(default)]
     pub favorites: Vec<String>,
     #[serde(default = "enabled")]
@@ -336,6 +391,29 @@ pub struct Settings {
 impl Settings {
     pub fn new(area: Rect) -> Self {
         let mut s = Settings {
+            dock_dividers: true,
+            dock_wheel: true,
+            dock_progress: true,
+            dock_quiet: false,
+            dock_icons: 0,
+            start_columns: 6,
+            clock_style: 0,
+            magnetic: false,
+            wallpaper_preview: true,
+            window_zones: 0,
+            usb_osd: false,
+            caret_osd: false,
+            neon_menus: true,
+            sound_style: 0,
+            motion_speed: 100,
+            motion_curve: 0,
+            halo: 50,
+            music_art: 0,
+            music_stage: false,
+            ambient_edges: false,
+            spectrum_auto: false,
+            slot_gap: 0,
+            eq_gain: [100; 3],
             favorites: Vec::new(),
             dock_zoom: true,
             dock_temps: false,
@@ -500,7 +578,20 @@ impl Settings {
         s.normalize(area);
         Some(s)
     }
-    fn normalize(&mut self, area: Rect) {
+    pub(crate) fn normalize(&mut self, area: Rect) {
+        self.dock_icons = self.dock_icons.min(5);
+        self.start_columns = self.start_columns.clamp(4, 8);
+        self.clock_style = self.clock_style.min(4);
+        self.window_zones = self.window_zones.min(3);
+        self.sound_style = self.sound_style.min(2);
+        self.motion_speed = self.motion_speed.clamp(50, 200);
+        self.motion_curve = self.motion_curve.min(2);
+        self.halo = self.halo.min(100);
+        self.music_art = self.music_art.min(3);
+        self.slot_gap = self.slot_gap.min(24);
+        for gain in &mut self.eq_gain {
+            *gain = (*gain).min(200);
+        }
         self.favorites.truncate(64);
         self.dock_set = self.dock_set.min(4);
         self.start_side = self.start_side.min(2);

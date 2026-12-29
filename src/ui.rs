@@ -387,7 +387,21 @@ fn popup(
         item(menu, 7, "Закрыть Neon Tokyo", false);
         let p = cursor();
         SetForegroundWindow(owner);
-        let cmd = crate::context_menu::track(menu, p, owner);
+        let cmd = if cfg.neon_menus {
+            crate::context_menu::track(menu, p, owner)
+        } else {
+            let command = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                p.x,
+                p.y,
+                0,
+                owner,
+                std::ptr::null(),
+            );
+            DestroyMenu(menu);
+            command
+        };
         PostMessageW(owner, WM_NULL, 0, 0);
 
         cmd as usize
@@ -437,6 +451,7 @@ impl Weather {
                 Err(e) => Some(e),
             };
             self.offline = self.error.is_some();
+            crate::health::record(crate::health::Event::Weather(!self.offline));
             if let Some(f) = &mut self.value {
                 f.from_cache = self.offline;
             }
@@ -481,8 +496,7 @@ struct Fade {
     old_usage: [f32; 3],
 }
 fn ease(t: f32) -> f32 {
-    let t = t.clamp(0., 1.);
-    t * t * (3. - 2. * t)
+    crate::motion::fraction(t)
 }
 #[test]
 fn animation_is_bounded_and_monotonic() {
@@ -509,6 +523,7 @@ pub(crate) fn animations_enabled() -> bool {
     enabled != 0
 }
 struct App {
+    usb: crate::indicators::Usb,
     schedule: crate::efficiency::Schedule,
     player: crate::player::Expanded,
     edge_tick: Instant,
@@ -530,6 +545,7 @@ struct App {
     toast: crate::notice::Toast,
     wall: Option<[u8; 3]>,
     poll_wall: Instant,
+    wall_pending: Option<mpsc::Receiver<Option<[u8; 3]>>>,
     images: [Option<tiny_skia::Pixmap>; 4],
     fades: [Option<Fade>; 4],
     usage: [f32; 3],
@@ -551,6 +567,7 @@ struct App {
     dock: crate::dock::Dock,
     audio: audio::Shared,
     stats: crate::metrics::Snapshot,
+    drag_origin: Option<POINT>,
     drag: Option<(usize, i32, i32)>,
     guides: crate::guides::Guides,
     front: Instant,
@@ -567,6 +584,7 @@ impl App {
         let area = area();
         let cfg = Settings::load_desktop(area);
         ANIMATIONS.set(cfg.animations);
+        crate::motion::configure(&cfg);
         crate::palette::select(&cfg, None, None);
         let mut dock = crate::dock::Dock::new();
         if cfg.panel_mode == PanelMode::Custom {
@@ -577,6 +595,7 @@ impl App {
         let stats = Default::default();
         let audio = audio::start(cfg.audio, cfg.media_only);
         let mut app = Self {
+            usb: Default::default(),
             schedule: Default::default(),
             player: Default::default(),
             edge_tick: Instant::now(),
@@ -598,6 +617,7 @@ impl App {
             win: Default::default(),
             wall: None,
             poll_wall: Instant::now(),
+            wall_pending: None,
             images: Default::default(),
             fades: Default::default(),
             usage: [0.; 3],
@@ -619,6 +639,7 @@ impl App {
             dock,
             audio,
             stats,
+            drag_origin: None,
             drag: None,
             guides: Default::default(),
             front: Instant::now(),
@@ -770,7 +791,7 @@ impl App {
                 self.hover.paint(&mut f.frame, self.music.track.mask, false);
             }
             self.widgets[i].upload(self.cfg.panels[i], &f.frame, draw::alpha(&self.cfg, i));
-            if elapsed >= length {
+            if ease(elapsed / length) >= 1. {
                 self.fades[i] = None
             } else {
                 active = true
@@ -787,6 +808,7 @@ impl App {
     }
     fn save(&self) {
         if self.cfg.save().is_err() {
+            crate::health::record(crate::health::Event::SaveFailed);
             eprintln!("Не удалось сохранить настройки");
         }
     }
@@ -983,6 +1005,7 @@ impl App {
         }
         crate::feedback::configure(&self.cfg);
         ANIMATIONS.set(self.cfg.animations);
+        crate::motion::configure(&self.cfg);
         crate::palette::select(&self.cfg, self.music.track.accent, self.wall);
         self.sync_cursor();
         self.panel_keys();
@@ -1022,6 +1045,7 @@ impl App {
             self.switcher.cancel();
         }
         if self.cfg.panel_mode != PanelMode::Custom {
+            crate::launcher::cancel_timer();
             self.guard.sync(null_mut());
         }
         match self.cfg.panel_mode {
@@ -1207,16 +1231,19 @@ impl App {
             }
             Event::Show => self.show(),
             Event::Display => {
+                self.player.hide();
                 self.refresh_rate = crate::pacing::desktop_hz();
                 self.others.rescan();
             }
             Event::Taskbar => {
+                crate::health::record(crate::health::Event::ExplorerRestarted);
                 self.others.rescan();
                 self.tray.add();
                 self.guard.sync(null_mut());
                 self.panel_tick();
             }
             Event::Devices => {
+                self.usb.changed();
                 self.osd.devices_changed();
                 let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
                 if mask != 0 {
@@ -1236,6 +1263,7 @@ impl App {
                 }
             }
             Event::Down(h, p) => {
+                self.drag_origin = Some(p);
                 self.pressed = None;
                 self.others.route(h, &mut self.dock).down(h, p);
                 if let Some(drag) = self.extras.down(h, p, &self.cfg) {
@@ -1278,11 +1306,20 @@ impl App {
                 self.others.each(|d| d.up());
                 self.dock.up();
                 self.guides.hide();
-                if self.drag.take().is_some() {
+                if let Some((i, _, _)) = self.drag.take() {
+                    let moved = self.drag_origin.take().is_none();
                     unsafe {
                         ReleaseCapture();
                     }
-                    self.save();
+                    if moved
+                        && unsafe { GetAsyncKeyState(VK_SHIFT as i32) } >= 0
+                        && self.cfg.attach(i)
+                    {
+                        self.repaint();
+                    }
+                    if moved {
+                        self.save();
+                    }
                 }
             }
             Event::Move(p) => {
@@ -1295,6 +1332,20 @@ impl App {
                     self.pressed = None;
                 }
                 if let Some((i, dx, dy)) = self.drag {
+                    if let Some(start) = self.drag_origin {
+                        if (p.x - start.x).abs() <= 3 && (p.y - start.y).abs() <= 3 {
+                            return;
+                        }
+                        let separate =
+                            self.cfg.magnetic && unsafe { GetAsyncKeyState(VK_SHIFT as i32) } < 0;
+                        if !self.cfg.can_drag(i, separate) {
+                            return;
+                        }
+                        self.drag_origin = None;
+                        if self.cfg.detach(i, separate) {
+                            self.repaint()
+                        }
+                    }
                     if i >= 4 {
                         self.extras.drag(i - 4, p, dx, dy, &mut self.cfg);
                         self.extras.place_group(&self.cfg, i, &mut self.widgets);
@@ -1365,6 +1416,9 @@ impl App {
         if crate::config::auto_scene(&mut self.cfg) {
             self.apply_settings();
             return;
+        }
+        if let Some(msg) = self.usb.poll(self.cfg.usb_osd && self.cfg.notifications) {
+            self.notify(msg);
         }
         if let Some(msg) = self.shelf.tick(&self.fonts) {
             self.notify(msg);
@@ -1495,9 +1549,13 @@ impl App {
         }
         let track = self.music.track.key.clone();
         let changed = self.music.tick();
+        if changed {
+            crate::health::record(crate::health::Event::Player(self.music.track.mask != 0));
+        }
         self.extras.track(&self.music.track);
         if changed {
             if self.music.track.key != track && !self.music.track.title.is_empty() {
+                crate::visualizer::next_track(&self.cfg);
                 self.dock
                     .notify(&format!("Музыка · {}", self.music.track.title));
                 if self.cfg.notifications && self.cfg.music_pulse && self.music.track.playing {
@@ -1510,9 +1568,32 @@ impl App {
                 self.schedule.mark(3);
             }
         }
-        if self.cfg.accent == 4 && Instant::now() >= self.poll_wall {
+        if let Some(rx) = &self.wall_pending {
+            match rx.try_recv() {
+                Ok(color) => {
+                    self.wall = color.or(self.wall);
+                    self.wall_pending = None
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.wall_pending = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if (self.cfg.accent == 4
+            || (self.cfg.acrylic && self.cfg.live_wallpaper && !self.cfg.theme_override))
+            && self.wall_pending.is_none()
+            && Instant::now() >= self.poll_wall
+        {
             self.poll_wall = Instant::now() + crate::palette::wallpaper_interval();
-            self.wall = crate::palette::desktop_color().or(self.wall);
+            let (tx, rx) = mpsc::channel();
+            if thread::Builder::new()
+                .name("neon-live-tint".into())
+                .spawn(move || {
+                    let _ = tx.send(crate::palette::desktop_color());
+                })
+                .is_ok()
+            {
+                self.wall_pending = Some(rx);
+            }
         }
         if crate::palette::select(&self.cfg, self.music.track.accent, self.wall) {
             self.center.invalidate();
@@ -1591,6 +1672,7 @@ pub fn run(smoke: bool) -> bool {
             return false;
         };
         if !smoke {
+            crate::health::record(crate::health::Event::Started);
             app.normal_session = true;
             crate::workspace::recovery();
             app.system_cursor = Some(Default::default());
@@ -1601,6 +1683,7 @@ pub fn run(smoke: bool) -> bool {
         let mut last = None;
         let mut pending_move = None;
         let mut clock = crate::pacing::Clock::new();
+        let mut ambient = crate::ambient::Glow::default();
         let mut last_animation: Option<Instant> = None;
         let owner = app.widgets[0].hwnd;
         app.panel_keys();
@@ -1667,7 +1750,8 @@ pub fn run(smoke: bool) -> bool {
                 } else if app.cfg.panel_mode == PanelMode::Classic && app.shell.tracking() {
                     app.shell.tick(&app.cfg);
                 }
-                let levels = app.audio.lock().unwrap().levels;
+                let mut levels = app.audio.lock().unwrap().levels;
+                crate::visualizer::balance(&mut levels, app.cfg.eq_gain);
                 if !app.paused && draw::bass(&levels, &app.cfg) {
                     app.extras.pulse(&app.cfg, &mut app.widgets);
                 }
@@ -1700,6 +1784,7 @@ pub fn run(smoke: bool) -> bool {
                     }
                     app.extras.flow(&app.cfg, t);
                 }
+                ambient.update(&app.cfg, &levels, app.paused || !app.music.track.playing);
                 let switching = app.switcher.tick(&app.fonts);
                 let active = app
                     .shell
@@ -1716,7 +1801,7 @@ pub fn run(smoke: bool) -> bool {
                             | app.indicators.animate()
                             | app.desktop.animate()
                             | app.workspace.animate()
-                            | app.player.animate()
+                            | app.player.animate(&levels)
                             | app.animate_cards()
                             | app.dock.animate(&app.fonts)
                             | app.osd.tick(
@@ -1738,7 +1823,14 @@ pub fn run(smoke: bool) -> bool {
                 };
                 if idle.is_none() {
                     if let Some(prev) = last_animation.replace(frame_start) {
-                        app.center.frame((frame_start - prev).as_secs_f32() * 1000.);
+                        let ms = (frame_start - prev).as_secs_f32() * 1000.;
+                        app.center.frame(ms);
+                        let fps = if app.cfg.sync_refresh {
+                            app.cfg.fps.min(app.refresh_rate)
+                        } else {
+                            app.cfg.fps
+                        };
+                        crate::health::frame(ms, fps);
                     }
                 } else {
                     last_animation = None;

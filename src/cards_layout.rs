@@ -58,18 +58,20 @@ impl Settings {
             return;
         };
         let (w, h) = self.card_size(anchor);
-        let rows = (area.h / h).max(1).min(len as i32);
+        let gap = self.slot_gap.min(24) as i32;
+        let stride = h + gap;
+        let rows = ((area.h + gap) / stride).max(1).min(len as i32);
         let cols = (len as i32 + rows - 1) / rows;
         let x = target.x + (k as i32 / rows) * (w + 5);
-        let y = target.y - (k as i32 % rows) * h;
+        let y = target.y - (k as i32 % rows) * stride;
         let left = (area.x + (cols - 1) * (w + 5)).min((area.right() - w).max(area.x));
         let x = x.clamp(left, (area.right() - w).max(left));
-        let y = y.clamp(area.y, (area.bottom() - rows * h).max(area.y));
+        let y = y.clamp(area.y, (area.bottom() + gap - rows * stride).max(area.y));
         for (n, &i) in ids.iter().enumerate() {
             let n = n as i32;
             self.put_card(
                 i,
-                Rect::new(x - n / rows * (w + 5), y + n % rows * h, w, h).fit(area),
+                Rect::new(x - n / rows * (w + 5), y + n % rows * stride, w, h).fit(area),
             );
         }
     }
@@ -103,7 +105,7 @@ impl Settings {
             return;
         }
         let before: [Option<Rect>; 19] = std::array::from_fn(|i| self.card_rect(i));
-        let mut anchor = None;
+        let mut anchor = (0..4).find(|&i| self.column[i] && self.locked[i] && self.present_card(i));
         for i in 0..19 {
             let (w, h) = self.card_size(i);
             let existing = self.card_rect(i);
@@ -165,6 +167,65 @@ impl Settings {
             self.arrange_column(i, r, a);
         }
     }
+    pub fn can_drag(&self, i: usize, separate: bool) -> bool {
+        i < 19
+            && !(0..4).any(|j| {
+                self.locked[j]
+                    && (j == i
+                        || !separate && self.column[i] && self.column[j]
+                        || self.stacks[i] != 0 && self.stacks[j] == self.stacks[i])
+            })
+    }
+    pub fn detach(&mut self, i: usize, separate: bool) -> bool {
+        if separate && self.magnetic && self.column[i] && self.can_drag(i, true) {
+            self.widget_scale[i] = self.card_scale(i) as u8;
+            self.column[i] = false;
+            true
+        } else {
+            false
+        }
+    }
+    pub fn attach(&mut self, i: usize) -> bool {
+        if !self.magnetic
+            || !self.can_drag(i, false)
+            || self.column[i]
+            || self.stacks[i] != 0
+            || !self.present_card(i)
+        {
+            return false;
+        }
+        let Some(r) = self.card_rect(i) else {
+            return false;
+        };
+        let gap = i32::from(self.slot_gap);
+        let already = self.column.iter().any(|v| *v);
+        let Some((j, anchor)) = (0..19)
+            .filter(|&j| {
+                j != i
+                    && self.present_card(j)
+                    && self.can_drag(j, false)
+                    && self.stacks[j] == 0
+                    && (!already || self.column[j])
+            })
+            .filter_map(|j| self.card_rect(j).map(|p| (j, p)))
+            .filter(|&(_, p)| (r.x - p.x).abs() <= 16 || (r.right() - p.right()).abs() <= 16)
+            .filter(|&(j, p)| {
+                if i < j {
+                    (r.bottom() + gap - p.y).abs() <= 14
+                } else {
+                    (p.bottom() + gap - r.y).abs() <= 14
+                }
+            })
+            .min_by_key(|&(_, p)| (r.x - p.x).abs())
+        else {
+            return false;
+        };
+        self.widget_scale[i] = self.widget_scale[j];
+        self.column[i] = true;
+        self.column[j] = true;
+        self.arrange_column(j, anchor, crate::layer::work_for(anchor));
+        true
+    }
     pub fn column_edges(&self, i: usize) -> (bool, bool) {
         if !self.column[i] || !self.present_card(i) {
             return (false, false);
@@ -225,4 +286,24 @@ mod tests {
         assert_eq!(cfg.panels[1].w, 412);
         assert_eq!(cfg.panels[2].y, cfg.panels[1].bottom() - 3);
     }
+}
+
+#[test]
+fn magnets_locks_gap_and_detach() {
+    let mut cfg = Settings::new(Rect::new(0, 0, 1920, 1080));
+    cfg.panels[0] = Rect::new(50, 50, 412, 154);
+    cfg.panels[1] = Rect::new(52, 208, 412, 154);
+    assert!(!cfg.attach(1));
+    cfg.magnetic = true;
+    cfg.slot_gap = 6;
+    cfg.locked[0] = true;
+    assert!(!cfg.attach(1));
+    cfg.locked[0] = false;
+    assert!(cfg.attach(1));
+    assert_eq!(cfg.panels[1].y, cfg.panels[0].bottom() + 6);
+    assert_eq!(cfg.column_edges(1), (false, false));
+    cfg.locked[0] = true;
+    assert!(!cfg.can_drag(1, false));
+    assert!(cfg.detach(1, true));
+    assert!(!cfg.column[1]);
 }

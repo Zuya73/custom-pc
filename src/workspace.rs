@@ -109,6 +109,7 @@ fn apply(h: HWND, attr: i32, value: u32) -> Option<Tint> {
 }
 #[derive(Default)]
 pub struct Workspace {
+    zone: Zones,
     target: Option<(usize, bool, bool, u32, u32)>,
     border: Option<Tint>,
     title: Option<Tint>,
@@ -117,6 +118,7 @@ pub struct Workspace {
 }
 impl Workspace {
     pub fn sync(&mut self, cfg: &Settings, paused: bool) {
+        self.zone.tick(if paused { 0 } else { cfg.window_zones });
         let front = if !paused && (cfg.focus_border || cfg.explorer_style) {
             unsafe { GetForegroundWindow() }
         } else {
@@ -340,4 +342,167 @@ fn session_restore() {
         assert_eq!((rect.left, rect.top), (24, 24));
         assert!(!saved.restore());
     }
+}
+
+use crate::config::Rect;
+fn target_zone(mode: u8, a: Rect, p: POINT) -> Option<Rect> {
+    if a.w < 640 || a.h < 360 || p.x < a.x || p.x >= a.right() || p.y < a.y || p.y >= a.bottom() {
+        return None;
+    }
+    let (cols, rows) = match mode {
+        1 => (2, 1),
+        2 => (3, 1),
+        3 => (2, 2),
+        _ => return None,
+    };
+    let cell = |v: i32, origin: i32, size: i32, n: i32| {
+        let i = ((v - origin + 1) * n - 1) / size;
+        let lo = origin + i * size / n;
+        let hi = origin + (i + 1) * size / n;
+        (lo + 5, hi - lo - 10)
+    };
+    let (x, w) = cell(p.x, a.x, a.w, cols);
+    let (y, h) = cell(p.y, a.y, a.h, rows);
+    Some(Rect::new(x, y, w, h))
+}
+#[derive(Default)]
+struct Zones {
+    moving: Option<(HWND, u32, Rect)>,
+    target: Option<Rect>,
+    outline: Option<layer::Layer>,
+}
+impl Zones {
+    fn clear(&mut self) {
+        if self.target.take().is_some() {
+            self.outline = None;
+        }
+    }
+    fn tick(&mut self, mode: u8) {
+        if mode == 0 {
+            self.moving = None;
+            self.clear();
+            return;
+        }
+        unsafe {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+            let shift = GetAsyncKeyState(VK_SHIFT as i32) < 0;
+            let down = GetAsyncKeyState(VK_LBUTTON as i32) < 0;
+            if self.moving.is_none() && !down {
+                return;
+            }
+            let h = GetForegroundWindow();
+            let mut info: GUITHREADINFO = zeroed();
+            info.cbSize = size_of::<GUITHREADINFO>() as u32;
+            if h.is_null()
+                || GetGUIThreadInfo(0, &mut info) == 0
+                || GetAsyncKeyState(VK_ESCAPE as i32) < 0
+            {
+                self.clear();
+                self.moving = None;
+                return;
+            }
+            if info.flags & GUI_INMOVESIZE == 0 {
+                if let (Some((id, pid, orig)), Some(r)) = (self.moving.take(), self.target) {
+                    if !down
+                        && shift
+                        && id == h
+                        && owner(h) == pid
+                        && normal(h)
+                        && IsZoomed(h) == 0
+                        && layer::bounds(h).is_some_and(|b| b.w == orig.w && b.h == orig.h)
+                    {
+                        SetWindowPos(
+                            h,
+                            null_mut(),
+                            r.x,
+                            r.y,
+                            r.w,
+                            r.h,
+                            SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+                        );
+                    }
+                }
+                self.clear();
+                return;
+            }
+            if info.hwndMoveSize != h
+                || !normal(h)
+                || GetWindowLongW(h, GWL_STYLE) as u32 & WS_THICKFRAME == 0
+            {
+                self.clear();
+                self.moving = None;
+                return;
+            }
+            let Some(r) = layer::bounds(h) else {
+                self.clear();
+                return;
+            };
+            if !self.moving.is_some_and(|(id, _, _)| id == h) {
+                self.clear();
+                self.moving = Some((h, owner(h), r));
+                return;
+            }
+            let (_, _, start) = self.moving.unwrap();
+            if !shift || start == r || start.w != r.w || start.h != r.h {
+                self.clear();
+                return;
+            }
+            let p = layer::cursor();
+            let a = layer::work_for(Rect::new(p.x, p.y, 1, 1));
+            let Some(next) = target_zone(mode, a, p) else {
+                self.clear();
+                return;
+            };
+            if self.target == Some(next) {
+                return;
+            }
+            if next.w as i64 * next.h as i64 > 12_000_000 {
+                self.clear();
+                return;
+            }
+            let Some(mut pic) = tiny_skia::Pixmap::new(next.w as u32, next.h as u32) else {
+                self.clear();
+                return;
+            };
+            let t = tiny_skia::Transform::identity();
+            let shape = draw::round(2., 2., next.w as f32 - 4., next.h as f32 - 4., 16.);
+            draw::fill(&mut pic, &shape, &draw::solid([125, 94, 225, 38]), t);
+            draw::line(
+                &mut pic,
+                &shape,
+                &draw::edge(next.w as f32, next.h as f32),
+                2.,
+                t,
+            );
+            let wnd = self
+                .outline
+                .get_or_insert_with(|| layer::Layer::new("Neon · Зона", false));
+            if wnd.upload(next, &pic, 255) {
+                wnd.place(next, HWND_TOPMOST);
+                self.target = Some(next)
+            } else {
+                self.clear()
+            }
+        }
+    }
+}
+#[test]
+fn odd_and_negative_zone_edges() {
+    let a = Rect::new(-1921, -100, 1921, 1081);
+    for mode in 1..=3 {
+        for point in [(-1921, -100), (-1, 980), (-985, 700)] {
+            let r = target_zone(
+                mode,
+                a,
+                POINT {
+                    x: point.0,
+                    y: point.1,
+                },
+            )
+            .unwrap();
+            assert!(r.x >= a.x && r.right() <= a.right() && r.bottom() <= a.bottom());
+        }
+    }
+    assert!(target_zone(1, a, POINT { x: 0, y: 10 }).is_none());
+    assert!(target_zone(0, a, POINT { x: -1, y: 10 }).is_none());
 }

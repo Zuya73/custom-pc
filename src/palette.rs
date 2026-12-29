@@ -100,6 +100,7 @@ fn rgb(v: u32) -> [u8; 3] {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Style {
+    glass: Option<[u8; 3]>,
     custom: Option<Colors>,
     edge: bool,
     flow: bool,
@@ -114,7 +115,7 @@ struct Style {
     alpha: u8,
     limits: [i32; 3],
 }
-thread_local! {static THEME:Cell<Style>=const{Cell::new(Style{custom:None,edge:true,flow:false,shadow:0,index:0,cursor:false,live:true,color:None,previous:None,step:STEPS,radius:17,alpha:100,limits:[90,85,70]})};}
+thread_local! {static THEME:Cell<Style>=const{Cell::new(Style{glass:None,custom:None,edge:true,flow:false,shadow:0,index:0,cursor:false,live:true,color:None,previous:None,step:STEPS,radius:17,alpha:100,limits:[90,85,70]})};}
 // Quantize only the costly full-shell repaints. Unchanged palettes never read the clock.
 const STEPS: u8 = 10;
 thread_local! { static START:Cell<Option<std::time::Instant>>=const{Cell::new(None)}; }
@@ -174,6 +175,7 @@ pub fn select(cfg: &Settings, cover: Option<[u8; 3]>, wall: Option<[u8; 3]>) -> 
         }
     }
     let next = Style {
+        glass: wall.filter(|_| cfg.acrylic && cfg.live_wallpaper && !cfg.theme_override),
         custom: cfg.theme_override.then(|| Colors::from_settings(cfg)),
         edge: cfg.theme_edge,
         flow: cfg.theme_flow && cfg.theme_edge && cfg.animations,
@@ -220,7 +222,20 @@ pub fn threshold(i: usize) -> i32 {
     THEME.get().limits[i]
 }
 // Only remap purple/blue design colors. Application icons are separate bitmaps.
-pub fn map(mut c: Ink) -> Ink {
+pub fn map(c: Ink) -> Ink {
+    let mut result = base_map(c);
+    // Keep the text luminance stable even when the wallpaper is almost white.
+    if matches!(c, [46, 27, 65, 245] | [26, 18, 44, 245] | [17, 13, 31, 245]) {
+        if let Some(tint) = THEME.get().glass {
+            let peak = u32::from(*tint.iter().max().unwrap_or(&1)).max(1);
+            for i in 0..3 {
+                result[i] = ((u32::from(result[i]) * 4 + u32::from(tint[i]) * 60 / peak) / 5) as u8;
+            }
+        }
+    }
+    result
+}
+fn base_map(mut c: Ink) -> Ink {
     let theme = THEME.get();
     // Only the two base stops of the desktop cards use variable opacity.
     // Explorer must never show through the taskbar.

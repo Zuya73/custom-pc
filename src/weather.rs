@@ -39,6 +39,8 @@ pub struct Forecast {
 pub struct Details {
     pub feels: Option<i32>,
     pub wind: Option<String>,
+    #[serde(default)]
+    pub direction: Option<String>,
     pub pressure: Option<i32>,
     pub humidity: Option<i32>,
     pub daylight: Option<(String, String)>,
@@ -198,6 +200,19 @@ fn num(s: &str) -> Option<i32> {
         .ok()
         .filter(|n| (-75..=65).contains(n))
 }
+fn compass(name: &str) -> Option<&'static str> {
+    Some(match name.to_lowercase().as_str() {
+        "северный" => "С",
+        "северо-восточный" => "СВ",
+        "восточный" => "В",
+        "юго-восточный" => "ЮВ",
+        "южный" => "Ю",
+        "юго-западный" => "ЮЗ",
+        "западный" => "З",
+        "северо-западный" => "СЗ",
+        _ => return None,
+    })
+}
 fn parse(page: &str, at: NaiveDateTime) -> Option<Forecast> {
     let clean = Regex::new(r"(?is)<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>")
         .ok()?
@@ -222,6 +237,9 @@ fn parse(page: &str, at: NaiveDateTime) -> Option<Forecast> {
     let mut details = Details {
         feels: field(r"(?i)ощущается как\s*([+−\-]?\d+)°").and_then(num),
         wind: field(r"(?i)скорость ветра\s*(\d{1,2}(?:[.,]\d)?)\s*м/с").map(String::from),
+        direction: field(r"(?i)скорость ветра\s*\d{1,2}(?:[.,]\d)?\s*м/с,?\s+([а-яё-]{3,30})")
+            .and_then(compass)
+            .map(str::to_owned),
         pressure: field(r"(?i)давление\s*(\d{3})\s*мм").and_then(|v| v.parse().ok()),
         humidity: field(r"(?i)влажность\s*(\d{1,3})%")
             .and_then(|v| v.parse().ok())
@@ -324,7 +342,7 @@ fn parse(page: &str, at: NaiveDateTime) -> Option<Forecast> {
         }
         last = hour;
         let degrees=num(&cap[2])?;
-        if details.hours.len()<6 && hour<24 && (day>0 || hour>=at.hour() as i32){
+        if details.hours.len()<24 && (0..24).contains(&hour) && (day>0 || hour>=at.hour() as i32) && !details.hours.iter().any(|(h,_,_)|*h==hour as u8){
             let chance=cap.get(4).and_then(|s|s.as_str().parse().ok()).filter(|v|*v<=100);
             details.hours.push((hour as u8,degrees,chance));
             details.hourly_conditions.push(cap[3].trim().to_owned());
@@ -570,6 +588,9 @@ mod tests {
         assert_eq!(extra.details.hours[1], (22, -6, None));
         assert_eq!(extra.details.hourly_conditions, ["снег", "пасмурно"]);
         assert_eq!(extra.details.pressure, Some(762));
+        assert_eq!(extra.details.direction.as_deref(), Some("Ю"));
+        assert_eq!(compass("Северо-западный"), Some("СЗ"));
+        assert_eq!(compass("Давление"), None);
         assert_eq!(extra.details.periods[2][1].feels, Some(-2));
         assert_eq!(extra.details.periods[1][0].temp, -5);
         assert_eq!(extra.condition, "Слабый снег");

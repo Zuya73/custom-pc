@@ -460,8 +460,8 @@ impl Layer {
         let Some(start) = self.appear else {
             return false;
         };
-        let progress = (start.elapsed().as_secs_f32() / 0.14).min(1.);
-        let a = (24. + 231. * progress * (2. - progress)).round() as u8;
+        let progress = crate::motion::fraction(start.elapsed().as_secs_f32() / 0.14);
+        let a = (24. + 231. * progress).round() as u8;
         if self.alpha != a && !self.present(self.last, a) {
             self.hide();
             return false;

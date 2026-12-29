@@ -49,7 +49,7 @@ pub(crate) struct Geometry {
 }
 impl Geometry {
     pub fn new(c: &Settings) -> Self {
-        if matches!(c.spectrum_style, 1 | 4) {
+        if matches!(mode(c), 1 | 4) {
             return Self {
                 count: 0,
                 width: 3,
@@ -104,7 +104,8 @@ pub fn paint(b: &mut Pixmap, levels: &[f32], cfg: &Settings, phase: f32) {
         (levels[i.saturating_sub(1)] + 2. * levels[i] + levels[(i + 1).min(last)]) * 0.25
     };
     let palette = stops(cfg, phase, levels);
-    let style = cfg.spectrum_style;
+    let style = mode(cfg);
+    let bass = bass_peak(levels);
     let phase = if cfg.animations { phase } else { 0. };
     let height_limit = 0.46 * cfg.spectrum_height.clamp(30, 100) as f32;
     let gain = cfg.sensitivity.clamp(50, 200) as f32 / 100.;
@@ -117,6 +118,7 @@ pub fn paint(b: &mut Pixmap, levels: &[f32], cfg: &Settings, phase: f32) {
         let v = band(a) + (band((a + 1).min(last)) - band(a)) * pos.fract();
         let edge = ((1. - u) * 16.).min(1.) * if style == 2 { (u * 16.).min(1.) } else { 1. };
         let height = 1. + height_limit * (v * gain).clamp(0., 1.).powf(0.82) * edge;
+        let height = shape(style, height, bass, u, phase);
         let top = 51. - height;
         let t = u * 4.;
         let j = t as usize;
@@ -147,7 +149,15 @@ pub fn paint(b: &mut Pixmap, levels: &[f32], cfg: &Settings, phase: f32) {
                 let pos = z * last as f32;
                 let j = pos as usize;
                 let v = band(j) + (band((j + 1).min(last)) - band(j)) * pos.fract();
-                50. - height_limit * (v * gain).clamp(0., 1.).powf(0.82) * ((1. - z) * 16.).min(1.)
+                51. - shape(
+                    style,
+                    1. + height_limit
+                        * (v * gain).clamp(0., 1.).powf(0.82)
+                        * ((1. - z) * 16.).min(1.),
+                    bass,
+                    z,
+                    phase,
+                )
             };
             let (p0, p1, p2, p3) = (sample(i - 1), top, sample(i + 1), sample(i + 2));
             for dx in 0..6 {
@@ -320,4 +330,70 @@ fn spacing_color_and_symmetric_density() {
                 .eq(row.as_chunks::<4>().0.iter().rev()));
         }
     }
+}
+
+thread_local! {static SONG:std::cell::Cell<u8>=const{std::cell::Cell::new(0)};}
+pub(crate) fn next_track(s: &Settings) {
+    SONG.set(if s.spectrum_auto {
+        (SONG.get() + 1) % 5
+    } else {
+        0
+    })
+}
+pub(crate) fn mode(s: &Settings) -> u8 {
+    if s.spectrum_auto {
+        (s.spectrum_style.min(4) + SONG.get()) % 5
+    } else {
+        s.spectrum_style
+    }
+}
+/// The FFT already uses logarithmic bands. Cross-fade at both boundaries.
+pub(crate) fn balance(levels: &mut crate::audio::Levels, gains: [u8; 3]) {
+    if gains == [100; 3] {
+        return;
+    }
+    let [low, mid, high] = gains.map(|v| v.min(200) as f32 * 0.01);
+    for (i, v) in levels.iter_mut().enumerate() {
+        let mix = |a: f32, b: f32, center: f32| {
+            a + (b - a) * ((i as f32 - center + 3.) / 6.).clamp(0., 1.)
+        };
+        let k = if i < 32 {
+            mix(low, mid, 18.)
+        } else {
+            mix(mid, high, 45.)
+        };
+        *v = (*v * k).clamp(0., 1.);
+    }
+}
+#[test]
+fn three_bands_and_track_rotation() {
+    let mut levels = [0.6; crate::audio::BANDS];
+    balance(&mut levels, [0, 100, 200]);
+    assert_eq!((levels[0], levels[31], levels[67]), (0., 0.6, 1.));
+    let mut s = Settings::new(Default::default());
+    s.spectrum_auto = true;
+    let first = mode(&s);
+    for _ in 0..4 {
+        next_track(&s);
+        assert_ne!(mode(&s), first)
+    }
+    next_track(&s);
+    assert_eq!(mode(&s), first);
+}
+pub(crate) fn bass_peak(levels: &[f32]) -> f32 {
+    levels
+        .iter()
+        .take(12)
+        .fold(0f32, |peak, n| peak.max(*n))
+        .clamp(0., 1.)
+}
+// Keep both renderers on the same envelope. Low frequencies lift the
+// particles while the phase offset travels across the liquid wave.
+pub(crate) fn shape(style: u8, height: f32, bass: f32, u: f32, phase: f32) -> f32 {
+    let scale = match style {
+        1 => 1. + (u * 19. - phase * 2.7).sin() * 0.13 * bass,
+        3 => 0.8 + bass * 0.52,
+        _ => 1.,
+    };
+    (height * scale).min(48.)
 }

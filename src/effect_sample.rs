@@ -481,7 +481,7 @@ impl Canvas<'_> {
         let volume = cfg.sound_volume.min(100);
         let audible = enabled && volume > 0;
         self.status(
-            "Звуки интерфейса",
+            ["Звуки · Неон", "Звуки · Мягко", "Звуки · Импульс"][cfg.sound_style as usize],
             if enabled {
                 "Включены"
             } else {
@@ -637,14 +637,372 @@ pub(super) fn animate(f: &Fonts, cfg: &Settings, kind: usize, phase: f32) -> Pix
         6 => c.indicators(cfg),
         8 => c.desktop(cfg),
         9 => c.sounds(cfg),
+        10 => c.motion(cfg, phase),
+        11 => c.magnets(cfg),
+        12 => c.zones(cfg),
+        13 => c.music_art(cfg, phase),
+        14 => c.bands(cfg, phase),
+        15 => c.composition(cfg),
         _ => c.shortcuts(cfg),
     }
     c.image
 }
 
+impl Canvas<'_> {
+    fn motion(&mut self, cfg: &Settings, phase: f32) {
+        let speed = cfg.motion_speed as f32 / 100.;
+        self.status(
+            ["Плавная кривая", "Равномерно", "Резкое начало"][cfg.motion_curve as usize],
+            if cfg.animations {
+                "Переходы"
+            } else {
+                "Пауза"
+            },
+            cfg.animations,
+        );
+        let curve = |t: f32| match cfg.motion_curve {
+            1 => t,
+            2 => 1. - (1. - t).powi(3),
+            _ => t * t * (3. - 2. * t),
+        };
+        let time = if phase > 0. && cfg.animations {
+            (phase * speed * 0.68).fract()
+        } else {
+            0.42
+        };
+        let mut path = PathBuilder::new();
+        for i in 0..=50 {
+            let t = i as f32 / 50.;
+            let x = 25. + t * 157.;
+            let y = 123. - curve(t) * 69.;
+            if i == 0 {
+                path.move_to(x, y)
+            } else {
+                path.line_to(x, y)
+            }
+        }
+        self.tile([23., 53., 2., 72.], 1., PANEL);
+        self.tile([23., 124., 160., 2.], 1., PANEL);
+        line(
+            &mut self.image,
+            &path.finish().unwrap(),
+            &gradient(25., 55., 157., 69., &[ICE, LILAC, PINK]),
+            2.6,
+            T,
+        );
+        circle(
+            &mut self.image,
+            25. + time * 157.,
+            123. - curve(time) * 69.,
+            4.,
+            WHITE,
+            T,
+        );
+        self.tile([209., 48., 182., 82.], 11., INSET);
+        let x = 228. + curve(time) * 143.;
+        if cfg.ambient_edges {
+            self.outline([210., 49., 180., 80.], 11.)
+        }
+        if cfg.halo > 0 {
+            for r in (1..=8).rev() {
+                circle(
+                    &mut self.image,
+                    x,
+                    82.,
+                    r as f32 * 3.4,
+                    [177, 117, 255, cfg.halo / 4],
+                    T,
+                );
+            }
+        }
+        circle(&mut self.image, x, 82., 7., LILAC, T);
+        self.label(
+            &format!("{} %   ·   свет {} %", cfg.motion_speed, cfg.halo),
+            300.,
+            112.,
+            13.,
+            PALE,
+        );
+    }
+    fn magnets(&mut self, cfg: &Settings) {
+        self.status("Интервал в колонке", &format!("{} px", cfg.slot_gap), true);
+        self.tile([20., 46., 190., 87.], 9., INSET);
+        if cfg.wallpaper_preview {
+            for i in 0..14 {
+                let h = 10. + ((i * 37) % 57) as f32;
+                self.tile(
+                    [24. + 13. * i as f32, 130. - h, 11., h],
+                    2.,
+                    [88, 52, 115, 146],
+                );
+            }
+        }
+        let gap = cfg.slot_gap as f32 * 0.65;
+        for i in 0..2 {
+            let dx = if cfg.magnetic { 0. } else { i as f32 * 19. };
+            let x = 54. + dx;
+            let y = 56. + (i as f32) * (31. + gap) - gap * 0.5;
+            self.tile([x, y, 104., 28.], 6., PANEL);
+            self.outline([x, y, 104., 28.], 6.);
+            if i == 0 {
+                self.label("21 : 47", x + 52., y + 14., 16., WHITE)
+            } else {
+                self.band([x + 11., y + 7., 62., 4.], 2.);
+                self.band([x + 11., y + 16., 82., 4.], 2.);
+            }
+        }
+        self.left(
+            if cfg.magnetic {
+                "Магнит включён"
+            } else {
+                "Свободно"
+            },
+            230.,
+            62.,
+            15.,
+            LILAC,
+        );
+        self.tile(
+            [226., 79., 164., 49.],
+            7.,
+            if cfg.neon_menus {
+                PANEL
+            } else {
+                [46, 46, 46, 255]
+            },
+        );
+        if cfg.neon_menus {
+            self.outline([226., 79., 164., 49.], 7.)
+        }
+        self.left("Закрепить", 239., 93., 12., WHITE);
+        self.left("Масштаб", 239., 114., 12., WHITE);
+        self.label("›", 375., 114., 18., LILAC);
+    }
+    fn zones(&mut self, cfg: &Settings) {
+        self.status(
+            "Привязка окон",
+            if cfg.window_zones == 0 {
+                "Выключена"
+            } else {
+                "Shift + мышь"
+            },
+            cfg.window_zones > 0,
+        );
+        let (cols, rows) = [(1, 1), (2, 1), (3, 1), (2, 2)][cfg.window_zones as usize];
+        for i in 0..cols * rows {
+            let w = 192. / cols as f32;
+            let h = 88. / rows as f32;
+            let rect = [
+                20. + w * (i % cols) as f32,
+                45. + h * (i / cols) as f32,
+                w - 4.,
+                h - 4.,
+            ];
+            self.tile(rect, 6., PANEL);
+            if i == 0 && cfg.window_zones > 0 {
+                self.outline(rect, 6.)
+            }
+            self.label(
+                &(i + 1).to_string(),
+                rect[0] + (w - 4.) / 2.,
+                rect[1] + (h - 4.) / 2.,
+                14.,
+                PALE,
+            );
+        }
+        self.tile([222., 45., 170., 39.], 9., PANEL);
+        self.left("Текст", 234., 64., 14., WHITE);
+        self.tile([274., 55., 1.5, 19.], 0., ICE);
+        if cfg.caret_osd {
+            self.band([282., 52., 45., 24.], 6.);
+            self.label("РУС", 304., 64., 12., INSET);
+        }
+        self.tile([222., 91., 170., 38.], 9., PANEL);
+        circle(
+            &mut self.image,
+            238.,
+            110.,
+            4.,
+            if cfg.usb_osd { ICE } else { DIM },
+            T,
+        );
+        self.left(
+            if cfg.usb_osd {
+                "USB подключён"
+            } else {
+                "USB · без подсказки"
+            },
+            250.,
+            110.,
+            13.,
+            if cfg.usb_osd { WHITE } else { DIM },
+        );
+    }
+    fn music_art(&mut self, cfg: &Settings, phase: f32) {
+        self.status(
+            ["Обложка", "Винил", "Кольцо спектра", "Волна"][cfg.music_art as usize],
+            if cfg.music_stage {
+                "Во весь экран"
+            } else {
+                "Карточка"
+            },
+            true,
+        );
+        if cfg.music_stage {
+            self.tile([16., 40., 380., 99.], 11., PANEL);
+        }
+        let x = 75.;
+        let y = 89.;
+        match cfg.music_art {
+            1 => {
+                circle(&mut self.image, x, y, 44., INSET, T);
+                for r in [42., 37., 32., 27.] {
+                    self.outline([x - r, y - r, 2. * r, 2. * r], r);
+                }
+                circle(&mut self.image, x, y, 17., LILAC, T);
+                circle(
+                    &mut self.image,
+                    x + phase.cos() * 10.,
+                    y + phase.sin() * 10.,
+                    3.,
+                    PINK,
+                    T,
+                );
+                circle(&mut self.image, x, y, 3., INSET, T);
+            }
+            2 => {
+                for i in 0..66 {
+                    let a = i as f32 * std::f32::consts::TAU / 66.;
+                    let r = 35. + (a * 7. + phase * 3.).sin() * 4. + (a * 3. - phase).sin() * 4.;
+                    circle(
+                        &mut self.image,
+                        x + r * a.cos(),
+                        y + r * a.sin(),
+                        1.7,
+                        if i < 33 { PINK } else { ICE },
+                        T,
+                    );
+                }
+                circle(&mut self.image, x, y, 21., PANEL, T);
+                self.label("N", x, y, 21., WHITE);
+            }
+            3 => {
+                for i in 0..21 {
+                    let h = 8. + (phase * 3. + i as f32 * 0.45).sin().abs() * 54.;
+                    self.band([x - 42. + i as f32 * 4., y - h / 2., 3., h], 1.5);
+                }
+            }
+            _ => {
+                self.band([32., 46., 86., 86.], 12.);
+                circle(&mut self.image, x, y, 26., PANEL, T);
+                self.label("N", x, y, 24., WHITE);
+            }
+        }
+        self.left("Night Drive", 146., 63., 19., WHITE);
+        self.left("Neon Tokyo", 146., 87., 14., SUB);
+        self.tile([146., 110., 237., 5.], 2.5, PANEL);
+        self.band([146., 110., 107. + (phase * 6.) % 120., 5.], 2.5);
+    }
+    fn bands(&mut self, cfg: &Settings, phase: f32) {
+        self.status(
+            "Усиление спектра",
+            if cfg.spectrum_auto {
+                "Авто"
+            } else {
+                "Вручную"
+            },
+            cfg.spectrum_auto,
+        );
+        for (i, name) in ["Низкие", "Средние", "Высокие"].iter().enumerate() {
+            let gain = cfg.eq_gain[i] as f32 / 100.;
+            let x = 23. + i as f32 * 124.;
+            self.tile([x, 105., 112., 2.], 1., PANEL);
+            for j in 0..16 {
+                let n = (i * 16 + j) as f32;
+                let h =
+                    (17. + 9. * (n * 0.42 - phase * 3.).sin() + 6. * (n * 0.83 + phase * 2.).cos())
+                        * gain;
+                if h > 0. {
+                    self.tile(
+                        [x + j as f32 * 7., 103. - h, 5., h],
+                        2.,
+                        [ICE, LILAC, PINK][i],
+                    );
+                }
+            }
+            self.label(
+                &format!("{} {}%", name, cfg.eq_gain[i]),
+                x + 56.,
+                124.,
+                13.,
+                WHITE,
+            );
+        }
+    }
+    fn composition(&mut self, cfg: &Settings) {
+        self.status("Композиция", "Только оформление", true);
+        self.tile([19., 45., 186., 86.], 9., INSET);
+        let visible =
+            cfg.hidden.iter().filter(|h| !**h).count() + cfg.extra.iter().filter(|h| **h).count();
+        for i in 0..visible {
+            let x = 162. - (i / 4) as f32 * 34.;
+            let y = 53. + (i % 4) as f32 * 15.;
+            self.tile([x, y, 31., 13.], 3., PANEL);
+            self.band([x + 4., y + 5., 19., 3.], 1.);
+        }
+        self.band([74., 118., 76., 5.], 2.);
+        self.left(&format!("Карточки · {visible}"), 222., 61., 15., WHITE);
+        self.left(&format!("Масштаб · {} %", cfg.scale), 222., 87., 14., PALE);
+        self.left("Палитра и эффекты", 222., 113., 14., LILAC);
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires local Windows fonts"]
+    fn live_previews_reflect_options() {
+        let fonts = Fonts::load().unwrap();
+        let mut s = Settings::new(crate::config::Rect::new(0, 0, 2560, 1440));
+        for kind in 10..=15 {
+            let before = animate(&fonts, &s, kind, 0.28);
+            match kind {
+                10 => {
+                    s.motion_curve = 2;
+                    s.ambient_edges = true;
+                }
+                11 => {
+                    s.slot_gap = 15;
+                    s.magnetic = true;
+                }
+                12 => {
+                    s.window_zones = 3;
+                    s.caret_osd = true;
+                    s.usb_osd = true;
+                }
+                13 => {
+                    s.music_art = 2;
+                    s.music_stage = true;
+                }
+                14 => {
+                    s.spectrum_auto = true;
+                    s.eq_gain = [60, 140, 165];
+                }
+                _ => {
+                    s.extra = [true; 15];
+                }
+            }
+            let after = animate(&fonts, &s, kind, 0.28);
+            assert!(after.data() != before.data(), "kind {kind}");
+            if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
+                after
+                    .save_png(
+                        std::path::PathBuf::from(dir).join(format!("center-{}.png", kind + 40)),
+                    )
+                    .unwrap();
+            }
+        }
+    }
     #[test]
     #[ignore = "requires local Windows fonts"]
     fn preview_effects() {
