@@ -117,9 +117,13 @@ impl Fonts {
             )
             .ok()
         };
-        Some(Self {
-            light: get("segoeuil.ttf")?,
-            semibold: get("seguisb.ttf")?,
+        std::thread::scope(|s| {
+            let light = s.spawn(|| get("segoeuil.ttf"));
+            let semibold = get("seguisb.ttf")?;
+            Some(Self {
+                light: light.join().ok()??,
+                semibold,
+            })
         })
     }
     pub fn card(
@@ -173,7 +177,7 @@ impl Fonts {
         };
         let page = card_page(i);
         if page > 0 {
-            self.extra_card(&mut b, i, page, stats, data);
+            self.extra_card(&mut b, i, page, stats, data, offline);
             return b;
         }
         match i {
@@ -717,6 +721,7 @@ impl Fonts {
         page: usize,
         stats: crate::metrics::Snapshot,
         weather: Option<&Forecast>,
+        offline: bool,
     ) {
         let s = b.width() as f32 / 412.;
         let t = Transform::from_scale(s, b.height() as f32 / 154.);
@@ -915,8 +920,19 @@ impl Fonts {
                         WHITE,
                     );
                     label(b, "Ощущается", 197., 27., 14., LILAC);
-                    label(b, "Ульяновск", 326., 27., 14., PINK);
-                    for (n, item) in d.periods[day].iter().enumerate() {
+                    if offline {
+                        label(
+                            b,
+                            &format!("кэш {}", f.at.format("%H:%M")),
+                            326.,
+                            27.,
+                            13.,
+                            PINK,
+                        )
+                    } else {
+                        label(b, "Ульяновск", 326., 27., 14., PINK);
+                    }
+                    for (n, item) in d.periods[day].iter().take(4).enumerate() {
                         let y = 53. + n as f32 * 25.;
                         label(b, ["Утро", "День", "Вечер", "Ночь"][n], 55., y, 14., PALE);
                         label(b, &temp(item.temp), 119., y, 16., WHITE);
@@ -937,23 +953,42 @@ impl Fonts {
                     }
                     return;
                 }
-                label(
-                    b,
-                    &format!("Ощущается  {}", unit(d.feels, "°")),
-                    96.,
-                    26.,
-                    16.,
-                    WHITE,
-                );
+                if offline {
+                    label(
+                        b,
+                        &format!("Ощущается  {}", unit(d.feels, "°")),
+                        83.,
+                        26.,
+                        14.,
+                        WHITE,
+                    );
+                    label(
+                        b,
+                        &format!("кэш {}", f.at.format("%H:%M")),
+                        194.,
+                        26.,
+                        12.,
+                        PINK,
+                    );
+                } else {
+                    label(
+                        b,
+                        &format!("Ощущается  {}", unit(d.feels, "°")),
+                        96.,
+                        26.,
+                        16.,
+                        WHITE,
+                    );
+                }
                 label(
                     b,
                     &d.daylight.as_ref().map_or_else(
                         || "Ульяновск".into(),
                         |(rise, set)| format!("День   {rise} – {set}"),
                     ),
-                    298.,
+                    if offline { 311. } else { 298. },
                     26.,
-                    15.,
+                    if offline { 14. } else { 15. },
                     LILAC,
                 );
                 label(
@@ -979,11 +1014,54 @@ impl Fonts {
                         LILAC,
                     );
                 }
-                for (n, (h, v, rain)) in d.hours.iter().take(6).enumerate() {
+                for (n, (h, v, _)) in d.hours.iter().take(6).enumerate() {
                     let x = 51. + n as f32 * 62.;
                     label(b, &format!("{h:02}:00"), x, 79., 13., LILAC);
                     label(b, &temp(*v), x, 103., 18., WHITE);
-                    label(b, &unit(rain.map(i32::from), "%"), x, 127., 13., ICE);
+                }
+                // Keep each reported probability in its hour. Join adjacent descriptions
+                // only where Yandex omitted the probabilities.
+                let mut start = 0;
+                let hours = &d.hours[..d.hours.len().min(6)];
+                while start < hours.len() {
+                    let rain = hours[start].2;
+                    let condition = d.hourly_conditions.get(start);
+                    let mut end = start + 1;
+                    while rain.is_none()
+                        && condition.is_some()
+                        && end < hours.len()
+                        && hours[end].2.is_none()
+                        && d.hourly_conditions.get(end) == condition
+                    {
+                        end += 1;
+                    }
+                    let mut caption = match rain {
+                        Some(n) => format!("{n}%"),
+                        None => condition.cloned().unwrap_or_else(|| "—".into()),
+                    };
+                    let width = 62. * (end - start) as f32 - 5.;
+                    let left = 22.5 + 62. * start as f32;
+                    let measure = |value: &str| {
+                        value
+                            .chars()
+                            .map(|ch| self.semibold.metrics(ch, 12. * s).advance_width)
+                            .sum::<f32>()
+                            / s
+                    };
+                    if measure(&caption) > width - 4. {
+                        let ellipsis = measure("…");
+                        while measure(&caption) + ellipsis > width - 4. && caption.pop().is_some() {
+                        }
+                        caption.push('…');
+                    }
+                    fill(
+                        b,
+                        &round(left, 117., width, 21., 7.),
+                        &solid([191, 145, 235, 26]),
+                        t,
+                    );
+                    label(b, &caption, left + width / 2., 127., 12., ICE);
+                    start = end;
                 }
             }
         }
@@ -1030,24 +1108,63 @@ fn live_widget_pages() {
     if std::env::var_os("NEON_WIDGET_CHECK").is_none() {
         return;
     }
+    let forecast = Forecast::fetch().expect("Yandex forecast unavailable");
+    assert_eq!(forecast.at.date(), crate::weather::now().date());
+    assert!(forecast.details.periods.iter().all(|day| day.len() == 4));
+    assert!(forecast.details.feels.is_some());
+    assert_eq!(forecast.details.hours.len(), 6);
+    assert_eq!(forecast.details.hourly_conditions.len(), 6);
+    check_widget_pages(forecast, false);
+}
+#[test]
+#[ignore = "renders weather from the local cache when offline"]
+fn cached_widget_pages() {
+    if std::env::var_os("NEON_CHECK_CACHE").is_none() {
+        return;
+    }
+    check_widget_pages(Forecast::cached().expect("No current local cache"), true);
+}
+#[cfg(test)]
+fn check_widget_pages(forecast: Forecast, offline: bool) {
     let fonts = Fonts::load().unwrap();
     let mut stats = crate::metrics::Metrics::new().sample();
     stats.history[29] = stats.usage.map(|n| n.map(|v| v as u8));
-    let forecast = Forecast::fetch().unwrap();
-    assert!(forecast.details.feels.is_some());
-    assert_eq!(forecast.details.hours.len(), 6);
+    let r = BoxPx::new(0, 0, 412, 154);
+    let render = |i| {
+        let card = fonts.card(i, r, stats, Some(&forecast), offline);
+        if offline && i == 2 {
+            let online = fonts.card(i, r, stats, Some(&forecast), false);
+            assert_ne!(
+                card.data(),
+                online.data(),
+                "no cache marker on page {}",
+                card_page(2)
+            );
+            if card_page(2) > 0 {
+                let offset = 44 * 412 * 4;
+                assert_eq!(
+                    &card.data()[offset..],
+                    &online.data()[offset..],
+                    "offline changed forecast rows"
+                );
+            }
+        }
+        card
+    };
+    let _overview = render(2);
     for (j, x) in [84, 206, 328].into_iter().enumerate() {
         weather_click(x, 95, Some(&forecast));
-        assert_eq!(card_page(2), j + 2);
-        let _card = fonts.card(2, BoxPx::new(0, 0, 412, 154), stats, Some(&forecast), false);
+        if !offline {
+            assert_eq!(card_page(2), j + 2);
+        }
+        let _card = render(2);
         weather_click(x, 95, Some(&forecast));
         assert_eq!(card_page(2), 0);
     }
-    let r = BoxPx::new(0, 0, 412, 154);
     let mut image = Pixmap::new(824, 462).unwrap();
     for (n, i) in [0, 1, 1, 1, 2].into_iter().enumerate() {
         cycle_card(i);
-        let card = fonts.card(i, r, stats, Some(&forecast), false);
+        let card = render(i);
         image.draw_pixmap(
             (n % 2) as i32 * 412,
             (n / 2) as i32 * 154,

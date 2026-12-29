@@ -40,8 +40,16 @@ impl Glass {
                 cyTopHeight: -1,
                 cyBottomHeight: -1,
             };
+            // Request the dark material before the first composition, even on a light Windows theme.
+            let dark = 1i32;
             let mode = DWMSBT_TRANSIENTWINDOW;
             if h.is_null()
+                || DwmSetWindowAttribute(
+                    h,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                    (&dark as *const i32).cast(),
+                    4,
+                ) < 0
                 || DwmExtendFrameIntoClientArea(h, &margins) < 0
                 || DwmSetWindowAttribute(
                     h,
@@ -122,6 +130,18 @@ fn backdrop_lifecycle() {
     }
     g.show(menu.hwnd, r, true);
     assert!(visible(g.window));
+    let mut dark = 0i32;
+    assert!(
+        unsafe {
+            DwmGetWindowAttribute(
+                g.window,
+                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                (&mut dark as *mut i32).cast(),
+                4,
+            )
+        } >= 0
+    );
+    assert_ne!(dark, 0);
     assert_eq!(bounds(g.window), Some(Rect::new(-11992, -11992, 124, 94)));
     g.show(menu.hwnd, r, false);
     assert!(!visible(g.window));

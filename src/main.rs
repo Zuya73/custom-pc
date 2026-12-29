@@ -18,11 +18,13 @@ mod osd;
 mod updates;
 
 mod notice;
+mod overflow;
 mod palette;
 mod search;
 mod settings_ui;
 mod shell;
 mod tray_guard;
+mod tray_icons;
 mod ui;
 mod visualizer;
 mod weather;

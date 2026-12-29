@@ -1,11 +1,7 @@
 //! Explorer raises the whole taskbar while creating XAML flyouts. Preserve the existing
 //! surface and repair z-order directly on shell events, before the next animation tick.
 use crate::layer::{bounds, find, visible};
-use std::{
-    cell::Cell,
-    ptr::null_mut,
-    time::{Duration, Instant},
-};
+use std::{cell::Cell, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::*,
     UI::{Accessibility::*, WindowsAndMessaging::*},
@@ -13,31 +9,6 @@ use windows_sys::Win32::{
 
 thread_local! {
  static WATCH:Cell<(HWND,HWND)>=const{Cell::new((null_mut(),null_mut()))};
- static PRIORITY:Cell<Option<Instant>>=const{Cell::new(None)};
-}
-pub fn arm(dock: HWND) {
-    PRIORITY.set(Some(Instant::now() + Duration::from_millis(650)));
-    let shell = find("Shell_TrayWnd");
-    if !shell.is_null() {
-        unsafe {
-            SetWindowPos(
-                dock,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
-            );
-        }
-        repair(dock, shell)
-    }
-}
-pub fn release() {
-    PRIORITY.set(None);
-}
-pub fn active() -> bool {
-    PRIORITY.get().is_some_and(|until| Instant::now() < until)
 }
 pub fn repair(dock: HWND, shell: HWND) {
     unsafe {
@@ -66,11 +37,7 @@ pub fn repair(dock: HWND, shell: HWND) {
         }
         SetWindowPos(
             dock,
-            if active() || z.is_null() {
-                HWND_TOPMOST
-            } else {
-                z
-            },
+            if z.is_null() { HWND_TOPMOST } else { z },
             0,
             0,
             0,
@@ -88,7 +55,7 @@ unsafe extern "system" fn shell_event(
     _: u32,
     _: u32,
 ) {
-    if object != 0 && !active() {
+    if object != 0 {
         return;
     }
     let (dock, shell) = WATCH.get();

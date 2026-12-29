@@ -442,7 +442,8 @@ impl Launcher {
     }
     pub fn draw(&mut self, fonts: &Fonts, apps: &[App], cursor: Option<(i32, i32)>) -> Pixmap {
         let mut b = Pixmap::new(W as u32, H as u32).unwrap();
-        let a = if self.acrylic { 203 } else { 253 };
+        // Limit the effect of a bright backdrop to 10 levels per channel.
+        let a = if self.acrylic { 245 } else { 253 };
         let body = round(4., 4., W as f32 - 8., H as f32 - 8., 23.);
         fill(
             &mut b,

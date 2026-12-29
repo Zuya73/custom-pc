@@ -1,7 +1,7 @@
 use chrono::{DateTime, Datelike, Duration, NaiveDateTime, Timelike};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::{ffi::c_void, fs, ptr::null};
+use std::{ffi::c_void, fs, path::Path, ptr::null, time::Instant};
 use windows_sys::{core::w, Win32::Networking::WinHttp::*};
 
 pub const MONTHS: [&str; 12] = [
@@ -25,6 +25,8 @@ pub fn now() -> NaiveDateTime {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Forecast {
+    #[serde(skip)]
+    pub from_cache: bool,
     pub at: NaiveDateTime,
     pub temp: i32,
     pub condition: String,
@@ -41,6 +43,8 @@ pub struct Details {
     pub humidity: Option<i32>,
     pub daylight: Option<(String, String)>,
     pub hours: Vec<(u8, i32, Option<u8>)>,
+    #[serde(default)]
+    pub hourly_conditions: Vec<String>,
     #[serde(default)]
     pub periods: [Vec<Period>; 3],
 }
@@ -82,25 +86,105 @@ impl Day {
     }
 }
 impl Forecast {
+    fn valid_at(&self, at: NaiveDateTime) -> bool {
+        let age = at - self.at;
+        self.at.date() == at.date()
+            && age >= Duration::zero()
+            && age < Duration::hours(6)
+            && !self.condition.trim().is_empty()
+            && (-75..=65).contains(&self.temp)
+            && self
+                .days
+                .iter()
+                .all(|d| d.low <= d.high && d.low >= -75 && d.high <= 65)
+    }
     pub fn valid(&self) -> bool {
-        self.at.date() == now().date() && (self.at - now()).num_minutes().abs() < 360
+        self.valid_at(now())
     }
     pub fn cached() -> Option<Self> {
-        serde_json::from_slice::<Self>(
-            &fs::read(crate::config::folder().join("weather.json")).ok()?,
-        )
-        .ok()
-        .filter(Self::valid)
+        Self::read_cache(&crate::config::folder())
     }
+    fn read_cache(dir: &Path) -> Option<Self> {
+        let mut f: Self = serde_json::from_slice(&fs::read(dir.join("weather.json")).ok()?).ok()?;
+        f.from_cache = true;
+        f.valid().then_some(f)
+    }
+    fn store(&self, dir: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(dir)?;
+        let tmp = dir.join(format!("weather-{}.tmp", std::process::id()));
+        let target = dir.join("weather.json");
+        let bytes = serde_json::to_vec(self)?;
+        let result = fs::write(&tmp, bytes).and_then(|_| fs::rename(&tmp, target));
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result
+    }
+    #[cfg(test)]
     pub fn fetch() -> Option<Self> {
-        let forecast = parse(&download()?, now())?;
-        let dir = crate::config::folder();
-        let _ = fs::create_dir_all(&dir);
-        let _ = fs::write(
-            dir.join("weather.json"),
-            serde_json::to_vec(&forecast).ok()?,
-        );
-        Some(forecast)
+        request().ok()
+    }
+    pub fn update() -> Result<Self, Failure> {
+        let forecast = request()?;
+        // A write failure must not discard a valid live reading.
+        let _ = forecast.store(&crate::config::folder());
+        Ok(forecast)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Network(u32),
+    Http(u32),
+    Format,
+}
+impl Failure {
+    fn last() -> Self {
+        Self::Network(unsafe { windows_sys::Win32::Foundation::GetLastError() })
+    }
+    pub fn transient(self) -> bool {
+        matches!(
+            self,
+            Self::Network(
+                ERROR_WINHTTP_NAME_NOT_RESOLVED
+                    | ERROR_WINHTTP_TIMEOUT
+                    | ERROR_WINHTTP_CANNOT_CONNECT
+                    | ERROR_WINHTTP_CONNECTION_ERROR
+                    | ERROR_WINHTTP_RESEND_REQUEST
+            )
+        )
+    }
+    pub fn label(self) -> String {
+        match self {
+            Self::Network(ERROR_WINHTTP_NAME_NOT_RESOLVED) => {
+                "Не удалось найти yandex.ru (DNS)".into()
+            }
+            Self::Network(ERROR_WINHTTP_TIMEOUT) => "Истекло время ожидания Яндекса".into(),
+            Self::Network(code) => format!("Ошибка сети · {code}"),
+            Self::Http(code) => format!("Яндекс · HTTP {code}"),
+            Self::Format => "Неполный ответ Яндекса".into(),
+        }
+    }
+}
+fn request() -> Result<Forecast, Failure> {
+    let body = retry(download, || {
+        std::thread::sleep(std::time::Duration::from_secs(2))
+    })?;
+    let at = now();
+    parse(&body, at)
+        .filter(|v| v.valid_at(at))
+        .ok_or(Failure::Format)
+}
+fn retry<T>(
+    mut fetch: impl FnMut() -> Result<T, Failure>,
+    pause: impl FnOnce(),
+) -> Result<T, Failure> {
+    match fetch() {
+        Err(e) if e.transient() => {
+            pause();
+            fetch()
+        }
+        other => other,
     }
 }
 
@@ -213,11 +297,14 @@ fn parse(page: &str, at: NaiveDateTime) -> Option<Forecast> {
         last = hour;
         let degrees=num(&cap[2])?;
         if details.hours.len()<6 && hour<24 && (day>0 || hour>=at.hour() as i32){
-            details.hours.push((hour as u8,degrees,cap.get(4).and_then(|s|s.as_str().parse().ok()).filter(|v|*v<=100)));
+            let chance=cap.get(4).and_then(|s|s.as_str().parse().ok()).filter(|v|*v<=100);
+            details.hours.push((hour as u8,degrees,chance));
+            details.hourly_conditions.push(cap[3].trim().to_owned());
         }
         days[day].include(degrees, &cap[3]);
     }
     Some(Forecast {
+        from_cache: false,
         at,
         temp,
         condition,
@@ -229,11 +316,11 @@ fn parse(page: &str, at: NaiveDateTime) -> Option<Forecast> {
 
 struct Request(*mut c_void);
 impl Request {
-    fn new(h: *mut c_void) -> Option<Self> {
+    fn new(h: *mut c_void) -> Result<Self, Failure> {
         if h.is_null() {
-            None
+            Err(Failure::last())
         } else {
-            Some(Self(h))
+            Ok(Self(h))
         }
     }
 }
@@ -244,17 +331,20 @@ impl Drop for Request {
         }
     }
 }
-fn download() -> Option<String> {
+fn download() -> Result<String, Failure> {
+    let started = Instant::now();
     // Synchronous WinHTTP runs only on the weather worker. Handles are closed in reverse order.
     unsafe {
         let session = Request::new(WinHttpOpen(
-            w!("NeonTokyo/0.1"),
+            w!("NeonTokyo/0.5"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             null(),
             null(),
             0,
         ))?;
-        WinHttpSetTimeouts(session.0, 8000, 8000, 8000, 9500);
+        if WinHttpSetTimeouts(session.0, 4500, 5000, 5000, 8500) == 0 {
+            return Err(Failure::last());
+        }
         let host = Request::new(WinHttpConnect(session.0, w!("yandex.ru"), 443, 0))?;
         let req = Request::new(WinHttpOpenRequest(
             host.0,
@@ -276,26 +366,129 @@ fn download() -> Option<String> {
         ) == 0
             || WinHttpReceiveResponse(req.0, std::ptr::null_mut()) == 0
         {
-            return None;
+            return Err(Failure::last());
+        }
+        let mut status = 0u32;
+        if WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&mut status as *mut u32).cast(),
+            &mut 4,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(Failure::last());
+        }
+        if status != 200 {
+            return Err(Failure::Http(status));
         }
         let mut buf = [0u8; 16384];
         let mut bytes = Vec::new();
         while bytes.len() < 6 * 1024 * 1024 {
+            if started.elapsed().as_secs() >= 20 {
+                return Err(Failure::Network(ERROR_WINHTTP_TIMEOUT));
+            }
             let mut count = 0;
             if WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut count) == 0 {
-                return None;
+                return Err(Failure::last());
             }
             if count == 0 {
-                return String::from_utf8(bytes).ok();
+                return String::from_utf8(bytes).map_err(|_| Failure::Format);
             }
             bytes.extend_from_slice(&buf[..count as usize]);
         }
-        None
+        Err(Failure::Format)
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retries_only_temporary_network_errors_once() {
+        let dns = Failure::Network(ERROR_WINHTTP_NAME_NOT_RESOLVED);
+        let mut attempts = 0;
+        let mut pauses = 0;
+        assert_eq!(
+            retry(
+                || {
+                    attempts += 1;
+                    if attempts == 1 {
+                        Err(dns)
+                    } else {
+                        Ok(42)
+                    }
+                },
+                || pauses += 1
+            ),
+            Ok(42)
+        );
+        assert_eq!((attempts, pauses), (2, 1));
+        attempts = 0;
+        assert_eq!(
+            retry::<()>(
+                || {
+                    attempts += 1;
+                    Err(dns)
+                },
+                || pauses += 1
+            ),
+            Err(dns)
+        );
+        assert_eq!((attempts, pauses), (2, 2));
+        for err in [
+            Failure::Http(429),
+            Failure::Http(403),
+            Failure::Format,
+            Failure::Network(ERROR_WINHTTP_SECURE_FAILURE),
+        ] {
+            assert_eq!(
+                retry::<()>(|| Err(err), || panic!("unexpected retry")),
+                Err(err)
+            );
+        }
+    }
+    #[test]
+    fn cache_replace_expiry_and_corruption() {
+        let dir = std::env::temp_dir().join(format!(
+            "neon-test-{}-{}",
+            std::process::id(),
+            now().and_utc().timestamp_micros()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let mut f = Forecast {
+            from_cache: false,
+            at: now(),
+            temp: -1,
+            condition: "Снег".into(),
+            night: false,
+            days: [Day {
+                low: -5,
+                high: 0,
+                rain: false,
+                snow: true,
+                storm: false,
+            }; 3],
+            details: Details::default(),
+        };
+        f.store(&dir).unwrap();
+        assert_eq!(Forecast::read_cache(&dir).unwrap().temp, -1);
+        f.temp = 0;
+        f.store(&dir).unwrap();
+        let loaded = Forecast::read_cache(&dir).unwrap();
+        assert_eq!(loaded.temp, 0);
+        assert!(loaded.from_cache);
+        assert!(!loaded.valid_at(f.at - Duration::seconds(1)));
+        assert!(!loaded.valid_at(f.at + Duration::hours(6)));
+        f.at -= Duration::days(1);
+        f.store(&dir).unwrap();
+        assert!(Forecast::read_cache(&dir).is_none());
+        let path = dir.join("weather.json");
+        fs::write(&path, b"{").unwrap();
+        assert!(Forecast::read_cache(&dir).is_none());
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
     #[test]
     fn no_partial_forecast() {
         assert!(parse("bad data", now()).is_none());
@@ -321,12 +514,14 @@ mod tests {
         }
         let enriched=page.replace("Ясно. Температура воздуха −4°","Слабый снег закончится ночью, около 2:40, Температура воздуха -8°, ощущается как −13°. Скорость ветра 3 м/с, южный. Давление 762 мм рт. ст.. Влажность 68%. Восход 09:07, Закат 16:28");
         let extra = parse(
-            &(enriched + "<p>21:00: -8°, снег, Ощущается как -13°. Вероятность осадков 90%</p>"),
+            &(enriched + "<p>21:00: -8°, снег, Ощущается как -13°. Вероятность осадков 90%</p><p>22:00: -6°, пасмурно, Ощущается как -9°.</p>"),
             at,
         )
         .unwrap();
         assert_eq!(extra.details.feels, Some(-13));
         assert_eq!(extra.details.hours[0], (21, -8, Some(90)));
+        assert_eq!(extra.details.hours[1], (22, -6, None));
+        assert_eq!(extra.details.hourly_conditions, ["снег", "пасмурно"]);
         assert_eq!(extra.details.pressure, Some(762));
         assert_eq!(extra.details.periods[2][1].feels, Some(-2));
         assert_eq!(extra.details.periods[1][0].temp, -5);

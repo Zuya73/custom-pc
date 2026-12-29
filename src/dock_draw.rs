@@ -235,7 +235,13 @@ pub fn dock(
     b
 }
 
-pub fn tray(fonts: &Fonts, hover: Option<usize>, progress: f32, language: &str) -> Pixmap {
+pub fn tray(
+    fonts: &Fonts,
+    hover: Option<usize>,
+    progress: f32,
+    language: &str,
+    expanded: bool,
+) -> Pixmap {
     let mut b = plate(254);
     let t = Transform::identity();
     fill(
@@ -245,7 +251,11 @@ pub fn tray(fonts: &Fonts, hover: Option<usize>, progress: f32, language: &str) 
         t,
     );
     for (i, x) in [20., 55., 90., 125., 214., 160.].into_iter().enumerate() {
-        let k = hover_value(hover, progress, i);
+        let k = if expanded && i == 0 {
+            1.
+        } else {
+            hover_value(hover, progress, i)
+        };
         highlight(&mut b, x, if i == 4 { 70. } else { 34. }, k);
         if i == 5 {
             text(
@@ -286,9 +296,10 @@ pub fn tray(fonts: &Fonts, hover: Option<usize>, progress: f32, language: &str) 
         let mut p = PathBuilder::new();
         match i {
             0 => {
-                p.move_to(-5., 2.);
-                p.line_to(0., -3.);
-                p.line_to(5., 2.);
+                let dir = if expanded { -1. } else { 1. };
+                p.move_to(-5., 2. * dir);
+                p.line_to(0., -3. * dir);
+                p.line_to(5., 2. * dir);
             }
             1 => {
                 line(&mut b, &round(-8., -7., 16., 11., 2.), &ink, 1.55, tr);
@@ -404,7 +415,7 @@ fn sky_icon(b: &mut Pixmap, condition: &str) {
 pub fn background(
     width: i32,
     fonts: &Fonts,
-    weather: Option<(i32, &str)>,
+    weather: Option<(i32, &str, bool)>,
     highlight: bool,
 ) -> Pixmap {
     let w = width.max(1) as u32;
@@ -467,8 +478,11 @@ pub fn background(
             1.2,
             t,
         );
-        sky_icon(&mut b, weather.map_or("", |(_, description)| description));
-        if let Some((temp, _)) = weather {
+        sky_icon(
+            &mut b,
+            weather.map_or("", |(_, description, _)| description),
+        );
+        if let Some((temp, _, cached)) = weather {
             let degrees = format!(
                 "{}{}°",
                 if temp < 0 { "−" } else { "" },
@@ -486,9 +500,13 @@ pub fn background(
             text(
                 &mut b,
                 &fonts.semibold,
-                "Ульяновск",
+                if cached {
+                    "Ульяновск · кэш"
+                } else {
+                    "Ульяновск"
+                },
                 (144., 24.),
-                14.,
+                if cached { 11. } else { 14. },
                 0.1,
                 PALE,
             );
@@ -545,34 +563,5 @@ pub fn tip(fonts: &Fonts, label: &str) -> Pixmap {
     );
     line(&mut b, &p, &edge(w, 36.), 1.2, t);
     text(&mut b, font, &title, (w * 0.5, 18.), size, 0., WHITE);
-    b
-}
-
-/// The middle is transparent to preserve Explorer's icon pixels and context menus.
-pub fn overflow(f: &Fonts, w: i32, h: i32, pad: i32, header: i32) -> Pixmap {
-    let mut b = Pixmap::new(w as u32, h as u32).unwrap();
-    let t = Transform::identity();
-    let p = pad as f32;
-    let width = w as f32 - 2. * p;
-    let body = round(p, p, width, h as f32 - 2. * p, 11.);
-    if header > 0 {
-        let cap = round(p, p, width, header as f32 + 5., 10.);
-        fill(
-            &mut b,
-            &cap,
-            &gradient(p, p, width, 0., &[[43, 24, 64, 255], [26, 15, 41, 255]]),
-            t,
-        );
-        text(
-            &mut b,
-            &f.semibold,
-            "Скрытые значки",
-            (w as f32 / 2., p + 15.),
-            12.,
-            0.,
-            PALE,
-        );
-    }
-    line(&mut b, &body, &edge(w as f32, h as f32), 1.7, t);
     b
 }

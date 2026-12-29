@@ -5,7 +5,7 @@ use crate::{
     layer::*,
     metrics::Metrics,
     shell::{desktop, Shell},
-    weather::{Forecast, URL},
+    weather::{Failure, Forecast, URL},
 };
 use std::{
     cell::RefCell,
@@ -39,11 +39,13 @@ enum Event {
     Launcher,
     Center,
     Down(HWND, POINT),
+    RightDown(HWND, POINT),
     Up,
     Move(POINT),
     Menu(HWND),
     Show,
     Taskbar,
+    Display,
     Devices,
 }
 thread_local! { static EVENTS:RefCell<Vec<Event>>=const{RefCell::new(Vec::new())};
@@ -85,6 +87,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             DragFinish(hd);
             Event::Files(h, pt, files)
         }
+        WM_DISPLAYCHANGE => Event::Display,
         WM_DEVICECHANGE if wp == 0x8000 || wp == 0x8004 || wp == 7 => Event::Devices,
         WM_MOUSEACTIVATE if GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_NOACTIVATE as isize == 0 => {
             return MA_ACTIVATE as isize
@@ -104,6 +107,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             PanelMode::Stock
         }),
         WM_LBUTTONDOWN => Event::Down(h, cursor()),
+        WM_RBUTTONDOWN => Event::RightDown(h, cursor()),
         WM_MOUSEMOVE => Event::Move(cursor()),
         WM_LBUTTONUP => {
             EVENTS.with(|q| {
@@ -142,9 +146,7 @@ impl Tray {
             entry.uCallbackMessage = TRAY;
             let tip = wide("Neon Tokyo · Показать виджеты");
             entry.szTip[..tip.len()].copy_from_slice(&tip);
-            let tray = Self(entry);
-            tray.add();
-            tray
+            Self(entry)
         }
     }
     fn add(&self) {
@@ -177,7 +179,7 @@ fn popup(
     owner: HWND,
     cfg: &Settings,
     panel: Option<usize>,
-    weather: Option<&Forecast>,
+    weather: &Weather,
     audio: audio::State,
     stats: crate::metrics::Snapshot,
 ) -> usize {
@@ -268,11 +270,19 @@ fn popup(
                 divider(menu);
             }
             if i == 2 {
-                if let Some(f) = weather {
+                if let Some(err) = weather.error {
+                    item(menu, 0, &err.label(), false);
+                }
+                if let Some(f) = &weather.value {
                     item(
                         menu,
                         0,
-                        &format!("{} · {}", f.condition, f.at.format("%H:%M")),
+                        &format!(
+                            "{} · {}{}",
+                            f.condition,
+                            if f.from_cache { "кэш " } else { "" },
+                            f.at.format("%H:%M")
+                        ),
                         false,
                     );
                     for (j, d) in f.days.iter().enumerate() {
@@ -349,9 +359,12 @@ fn popup(
 
 struct Weather {
     value: Option<Forecast>,
-    pending: Option<Receiver<Option<Forecast>>>,
+    pending: Option<Receiver<Result<Forecast, Failure>>>,
+    error: Option<Failure>,
+    manual: bool,
     deadline: Instant,
     offline: bool,
+    failures: usize,
 }
 impl Weather {
     fn new() -> Self {
@@ -360,6 +373,9 @@ impl Weather {
             pending: None,
             deadline: Instant::now(),
             offline: true,
+            error: None,
+            manual: false,
+            failures: 0,
         }
     }
     fn tick(&mut self) -> bool {
@@ -373,16 +389,37 @@ impl Weather {
             let packet = match receiver.try_recv() {
                 Ok(r) => r,
                 Err(mpsc::TryRecvError::Empty) => return changed,
-                Err(_) => None,
+                Err(_) => Err(Failure::Format),
             };
-            self.offline = packet.is_none();
-            if packet.is_some() {
-                self.value = packet
+            self.error = match packet {
+                Ok(f) if f.valid() => {
+                    self.value = Some(f);
+                    None
+                }
+                Ok(_) => Some(Failure::Format),
+                Err(e) => Some(e),
+            };
+            self.offline = self.error.is_some();
+            if let Some(f) = &mut self.value {
+                f.from_cache = self.offline;
             }
             self.pending = None;
             changed = true;
-            self.deadline =
-                Instant::now() + Duration::from_secs(if self.offline { 600 } else { 900 });
+            let delay = if std::mem::take(&mut self.manual) && self.offline {
+                0
+            } else if self.error.is_some_and(Failure::transient) {
+                self.failures = 0;
+                30
+            } else if self.offline {
+                const BACKOFF: [u64; 4] = [30, 90, 300, 600];
+                let seconds = BACKOFF[self.failures];
+                self.failures = (self.failures + 1).min(BACKOFF.len() - 1);
+                seconds
+            } else {
+                self.failures = 0;
+                900
+            };
+            self.deadline = Instant::now() + Duration::from_secs(delay);
         }
         if Instant::now() >= self.deadline {
             let (tx, rx) = mpsc::channel();
@@ -392,7 +429,7 @@ impl Weather {
                 changed = true;
             }
             thread::spawn(move || {
-                let _ = tx.send(Forecast::fetch());
+                let _ = tx.send(Forecast::update());
             });
         }
         changed
@@ -477,6 +514,11 @@ impl App {
         let cfg = Settings::load_desktop(area);
         ANIMATIONS.set(cfg.animations);
         crate::palette::select(&cfg, None, None);
+        let mut dock = crate::dock::Dock::new();
+        if cfg.panel_mode == PanelMode::Custom {
+            crate::dock_apps::notifications_enabled(cfg.notifications);
+            dock.prefetch();
+        }
         let metrics = Metrics::worker();
         let stats = Default::default();
         let audio = audio::start(cfg.audio, cfg.media_only);
@@ -506,7 +548,7 @@ impl App {
             others: Default::default(),
             osd: crate::osd::Osd::new(),
             updater: Default::default(),
-            dock: crate::dock::Dock::new(),
+            dock,
             audio,
             stats,
             drag: None,
@@ -627,7 +669,7 @@ impl App {
             self.widgets[0].hwnd,
             &self.cfg,
             i,
-            self.weather.value.as_ref(),
+            &self.weather,
             audio_state,
             self.stats,
         );
@@ -639,7 +681,10 @@ impl App {
                 }
             }
             2 => self.show(),
-            3 => self.weather.deadline = Instant::now(),
+            3 => {
+                self.weather.manual = self.weather.pending.is_some();
+                self.weather.deadline = Instant::now();
+            }
             4 | 8 => unsafe {
                 ShellExecuteW(
                     null_mut(),
@@ -838,7 +883,13 @@ impl App {
         }
     }
     fn handle(&mut self, e: Event) {
+        if let Event::Down(h, p) | Event::RightDown(h, p) = e {
+            let right = matches!(e, Event::RightDown(..));
+            self.dock.tray_press(h, p, right);
+            self.others.each(|d| d.tray_press(h, p, right));
+        }
         match e {
+            Event::RightDown(..) => {}
             Event::Files(h, p, f) => self.others.route(h, &mut self.dock).files(h, p, f),
             Event::Center => self.center.show(&self.cfg, &self.fonts),
             Event::Click(h, p) if self.center.owns(h) => {
@@ -886,11 +937,15 @@ impl App {
             Event::Mode(m) => self.mode(m),
             Event::Launcher => {
                 if self.cfg.panel_mode == PanelMode::Custom {
+                    self.others
+                        .each(|d| d.tray_press(null_mut(), cursor(), false));
                     self.dock.toggle(false, &self.fonts)
                 }
             }
             Event::Show => self.show(),
+            Event::Display => self.others.rescan(),
             Event::Taskbar => {
+                self.others.rescan();
                 self.tray.add();
                 self.guard.sync(null_mut());
                 self.panel_tick();
@@ -1001,10 +1056,11 @@ impl App {
             self.repaint();
         }
         let now = draw::local();
+        let weather_changed = self.weather.tick();
         self.center.diagnostics(
             [self.stats.cpu_c, self.stats.gpu_c, self.stats.ram_c],
             self.audio.lock().unwrap().ready,
-            self.weather.value.is_some(),
+            self.weather.value.is_some() && !self.weather.offline,
             !self.music.track.title.is_empty(),
         );
         self.dock.acrylic = self.cfg.acrylic;
@@ -1086,7 +1142,7 @@ impl App {
             self.others.each(|d| d.invalidate());
             self.dock.invalidate();
         }
-        if self.weather.tick()
+        if weather_changed
             || (self.cfg.animations
                 && !self.cfg.hidden[2]
                 && self.weather.value.is_some()
@@ -1138,6 +1194,10 @@ pub fn run(fonts: draw::Fonts, smoke: bool) -> bool {
             return false;
         }
         app.tick();
+        if !app.paused {
+            app.dock.animate(&app.fonts);
+        }
+        app.tray.add();
         if !smoke {
             crate::updates::healthy();
         }
@@ -1178,10 +1238,8 @@ pub fn run(fonts: draw::Fonts, smoke: bool) -> bool {
                                 app.cfg.notifications && app.cfg.panel_mode == PanelMode::Custom,
                             )
                             | app.center.tick(&app.cfg, &app.fonts)));
-                let next = if app.paused {
+                let next = if app.paused && !app.others.has_active() {
                     200
-                } else if crate::tray_guard::active() {
-                    10
                 } else if active || animating || app.shell.tracking() {
                     1000 / app.cfg.fps.clamp(30, 90)
                 } else {
@@ -1253,5 +1311,57 @@ pub(crate) fn power_action(action: usize) {
             .args([if action == 29 { "/r" } else { "/s" }, "/t", "0"])
             .creation_flags(0x08000000)
             .spawn();
+    }
+}
+
+#[test]
+fn weather_dns_recovers_without_long_backoff() {
+    let mut state = Weather::new();
+    state.value = None;
+    for _ in 0..6 {
+        let (tx, rx) = mpsc::channel();
+        tx.send(Err(Failure::Network(
+            windows_sys::Win32::Networking::WinHttp::ERROR_WINHTTP_NAME_NOT_RESOLVED,
+        )))
+        .unwrap();
+        state.pending = Some(rx);
+        let start = Instant::now();
+        assert!(state.tick());
+        assert!(state.offline);
+        assert!(state.error.unwrap().label().contains("DNS"));
+        assert!(state.deadline >= start + Duration::from_secs(30));
+        assert!(state.deadline <= Instant::now() + Duration::from_secs(30));
+    }
+}
+#[test]
+fn weather_backoff_keeps_last_reading() {
+    let mut state = Weather::new();
+    let day = serde_json::json!({"low":-4,"high":0,"rain":false,"snow":true,"storm":false});
+    let forecast:Forecast=serde_json::from_value(serde_json::json!({"at":crate::weather::now(),"temp":-1,"condition":"Snow","night":false,"days":[day,day,day]})).unwrap();
+    state.value = Some(forecast.clone());
+    let mut expected = -1;
+    for secs in [30u64, 90, 300, 600, 600, 900, 30] {
+        let (tx, rx) = mpsc::channel();
+        let success = secs == 900;
+        tx.send(if success {
+            let mut f = forecast.clone();
+            f.temp = 0;
+            expected = 0;
+            Ok(f)
+        } else {
+            Err(Failure::Format)
+        })
+        .unwrap();
+        state.pending = Some(rx);
+        let start = Instant::now();
+        assert!(state.tick());
+        assert_eq!(state.offline, !success);
+        assert_eq!(state.value.as_ref().unwrap().temp, expected);
+        assert_eq!(state.value.as_ref().unwrap().from_cache, !success);
+        assert_eq!(state.error.is_none(), success);
+        assert!(
+            state.deadline >= start + Duration::from_secs(secs)
+                && state.deadline <= Instant::now() + Duration::from_secs(secs)
+        );
     }
 }

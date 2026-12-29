@@ -485,12 +485,14 @@ impl Apps {
             list: Vec::new(),
         }
     }
-    pub fn tick(&mut self, limit: usize) -> bool {
+    pub fn request(&mut self, limit: usize) {
         if self.version != PREFS_VERSION.get() {
             self.version = PREFS_VERSION.get();
             self.prefs = Preferences::load();
         }
         let _ = self.request.try_send((limit, self.prefs.clone()));
+    }
+    pub fn receive(&mut self, limit: usize) -> bool {
         if let Ok(mut next) = self.ready.try_recv() {
             next.truncate(limit);
             self.prefs.sort(&mut next);

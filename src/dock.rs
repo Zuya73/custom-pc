@@ -112,7 +112,7 @@ fn menu_point(r: Rect, p: POINT) -> (i32, i32) {
 
 // Convert only dirty surfaces. Keep animation-only frames on the existing DIB
 // and transfer 100% images directly without allocating or resampling.
-fn fit_image(img: Pixmap, r: Rect) -> Pixmap {
+pub(crate) fn fit_image(img: Pixmap, r: Rect) -> Pixmap {
     if img.width() == r.w as u32 && img.height() == r.h as u32 {
         return img;
     }
@@ -200,7 +200,8 @@ pub struct Dock {
     glass: crate::glass::Glass,
     bar: Layer,
     menu: Layer,
-    overflow: Layer,
+    overflow: crate::overflow::Popup,
+    expanded: bool,
     tip: Layer,
     preview: preview::Preview,
     flyout: flyout::Flyout,
@@ -222,13 +223,16 @@ pub struct Dock {
     menu_mouse: Option<(i32, i32)>,
     opening: bool,
     closing: bool,
-    weather: Option<(i32, String)>,
+    weather: Option<(i32, String, bool)>,
     minute: chrono::NaiveDateTime,
     language: String,
     windows: Option<Vec<(usize, String)>>,
 }
 impl Dock {
     pub fn new() -> Self {
+        Self::for_monitor(false)
+    }
+    fn for_monitor(secondary: bool) -> Self {
         let now = Instant::now();
         let menu = Layer::new("Neon · Приложения", true);
         unsafe {
@@ -240,9 +244,10 @@ impl Dock {
             host: null_mut(),
             acrylic: true,
             glass: Default::default(),
-            bar: drop_bar(),
+            bar: drop_bar(secondary),
             menu,
-            overflow: Layer::new("Neon · Скрытые значки", false),
+            overflow: crate::overflow::Popup::new(),
+            expanded: false,
             tip: Layer::new("Neon · Метка", false),
             preview: preview::Preview::new(),
             flyout: flyout::Flyout::new(),
@@ -270,6 +275,12 @@ impl Dock {
             windows: None,
         }
     }
+    pub fn prefetch(&mut self) {
+        if let Some(bar) = bounds(find("Shell_TrayWnd")) {
+            self.apps.request(Layout::limit(Layout::width(bar)));
+            self.polled = Instant::now() + Duration::from_millis(240);
+        }
+    }
     pub fn speed(&mut self, rates: Option<(f64, f64)>) {
         self.flyout.speed(rates)
     }
@@ -292,7 +303,7 @@ impl Dock {
         self.closing = false;
         self.glass.hide();
         self.menu.hide();
-        crate::tray_guard::release();
+
         self.overflow.hide();
         self.bar.hide();
         self.preview.hide();
@@ -331,6 +342,7 @@ impl Dock {
             self.close();
             return;
         }
+        self.overflow.hide();
         self.flyout.hide();
         self.launcher.tick();
         self.launcher.show(search);
@@ -354,6 +366,10 @@ impl Dock {
         }
     }
     pub fn key(&mut self, h: HWND, key: u32) {
+        if self.overflow.owns(h) {
+            self.overflow.key(key);
+            return;
+        }
         if self.flyout.owns(h) && key == 27 {
             self.flyout.hide();
             return;
@@ -388,6 +404,15 @@ impl Dock {
             return self.launcher.pin(x, y);
         }
         None
+    }
+    pub fn tray_press(&mut self, h: HWND, p: POINT, right: bool) {
+        if self.overflow.owns(h) {
+            self.overflow.press(p, right)
+        } else if self.overflow.visible()
+            && !(self.is_bar(h) && self.layout.hit(p) == Some(Hit::Tray(0)))
+        {
+            self.overflow.hide();
+        }
     }
     pub fn down(&mut self, h: HWND, p: POINT) {
         if !self.enabled {
@@ -430,6 +455,13 @@ impl Dock {
         }
     }
     pub fn click(&mut self, h: HWND, p: POINT, fonts: &Fonts) {
+        if self.overflow.owns(h) {
+            self.overflow.click(p, false);
+            return;
+        }
+        if !self.is_bar(h) || self.layout.hit(p) != Some(Hit::Tray(0)) {
+            self.overflow.hide();
+        }
         if let Some((owner, i, moved)) = self.grab {
             if owner != h || moved || self.slot(h, p) != Some(i) {
                 return;
@@ -468,9 +500,7 @@ impl Dock {
                 }
             }
             Some(Hit::Tray(0)) => {
-                crate::tray_guard::arm(self.bar.hwnd);
-                let bar = self.bar.hwnd as usize;
-                std::thread::spawn(move || toggle_overflow(bar));
+                self.overflow.toggle();
                 self.preview.hide();
                 self.tip.hide();
                 self.shown_tip = false;
@@ -486,6 +516,11 @@ impl Dock {
         }
     }
     pub fn context(&mut self, h: HWND) -> bool {
+        if self.overflow.owns(h) {
+            self.overflow.click(cursor(), true);
+            return true;
+        }
+        self.overflow.hide();
         if self.is_menu(h) && self.open {
             let p = cursor();
             if let Some(r) = bounds(h) {
@@ -584,7 +619,7 @@ impl Dock {
         let mut bg = art::background(
             l.logical_width,
             fonts,
-            self.weather.as_ref().map(|(n, s)| (*n, s.as_str())),
+            self.weather.as_ref().map(|(n, s, c)| (*n, s.as_str(), *c)),
             self.hover == Some(Hit::Weather),
         );
         let d = art::dock(
@@ -606,6 +641,7 @@ impl Dock {
             },
             progress,
             &self.language,
+            self.overflow.visible(),
         );
         part(&mut bg, &t, l.tray);
         fit_image(bg, l.bar)
@@ -619,7 +655,7 @@ impl Dock {
             .map(|r| monitor_rect(r, true))
             .unwrap_or_else(screen);
         if unsafe { IsWindow(self.bar.hwnd) } == 0 {
-            self.bar = drop_bar();
+            self.bar = drop_bar(shell != find("Shell_TrayWnd"));
             self.dirty = true;
         }
         let active = unsafe { GetForegroundWindow() };
@@ -654,9 +690,16 @@ impl Dock {
             self.dirty = true;
             self.menu_dirty = true;
         }
-        if n >= self.polled {
-            self.polled = n + Duration::from_millis(240);
-            if self.grab.is_none() && self.apps.tick(Layout::limit(Layout::width(bar))) {
+        let due = n >= self.polled;
+        {
+            let limit = Layout::limit(Layout::width(bar));
+            if due {
+                self.polled = n + Duration::from_millis(240);
+                if self.grab.is_none() {
+                    self.apps.request(limit);
+                }
+            }
+            if self.grab.is_none() && self.apps.receive(limit) {
                 let windows: Vec<_> = self
                     .apps
                     .list()
@@ -681,12 +724,14 @@ impl Dock {
                 self.preview.hide();
                 self.tip.hide()
             }
+        }
+        if due || reset {
             let lang = language();
             if lang != self.language {
                 self.language = lang;
                 self.dirty = true;
             }
-            let weather = forecast.map(|f| (f.temp, f.condition.clone()));
+            let weather = forecast.map(|f| (f.temp, f.condition.clone(), f.from_cache));
             let minute = draw::local();
             if weather != self.weather || minute != self.minute {
                 self.dirty = true;
@@ -767,6 +812,11 @@ impl Dock {
         let k = (self.hov_time.elapsed().as_secs_f32() / 0.14).min(1.);
         let moving = h.is_some() && k < 1. && crate::ui::animations_enabled();
         let r = self.layout.bar;
+        let tray_fading = self.overflow.animate(fonts, r, h == Some(Hit::Tray(0)));
+        if self.expanded != self.overflow.visible() {
+            self.expanded = self.overflow.visible();
+            self.dirty = true
+        }
         if self.dirty || moving {
             let b = self.paint_bar(fonts, if moving { 1. - (1. - k).powi(3) } else { 1. });
             if !self.bar.upload(r, &b, 255) {
@@ -776,21 +826,8 @@ impl Dock {
             self.dirty = moving;
         }
         let host = self.host;
-        if host == find("Shell_TrayWnd") {
-            let popup = find("TopLevelWindowForOverflowXamlIsland");
-            if let Some(b) = bounds(popup)
-                .filter(|b| visible(popup) && b.w >= 60 && b.w < 1600 && b.h >= 50 && b.h < 1500)
-            {
-                let pad = (r.h / 4).max(10);
-                let header = if b.w >= 145 { 30 } else { 0 };
-                let rect = Rect::new(b.x, b.y - header, b.w, b.h + header);
-                self.overflow.reveal_above(popup, rect, || {
-                    art::overflow(fonts, rect.w, rect.h, pad, header)
-                });
-                self.overflow.fade();
-            } else {
-                self.overflow.hide()
-            }
+        if self.overflow.failed() {
+            self.notify("Значок недоступен · открой трей повторно");
         }
         if !host.is_null() {
             self.bar.above_taskbar(host, r);
@@ -801,6 +838,7 @@ impl Dock {
         let animating = self.flyout.animate(fonts, r);
         if !self.open
             && self.grab.is_none()
+            && !self.overflow.visible()
             && !self.flyout.visible()
             && !self.shown_tip
             && self.hov_time.elapsed().as_millis() > 440
@@ -828,7 +866,7 @@ impl Dock {
                 self.shown_tip = true;
             }
         }
-        animating || moving || self.slide.is_some() || self.opening || self.closing
+        tray_fading || animating || moving || self.slide.is_some() || self.opening || self.closing
     }
 }
 
@@ -953,7 +991,8 @@ fn render_local_panel() {
     let mut launcher = Launcher::new();
     launcher.show(false);
     for _ in 0..20 {
-        apps.tick(38);
+        apps.request(38);
+        apps.receive(38);
         launcher.tick();
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -965,9 +1004,13 @@ fn render_local_panel() {
     );
     assert!(!list.is_empty());
     let l = Layout::new(Rect::new(0, 1392, 2560, 48), list.len());
-    let mut bg = art::background(2560, &fonts, Some((-7, "Облачно")), false);
+    let mut bg = art::background(2560, &fonts, Some((-7, "Облачно", false)), false);
     part(&mut bg, &art::dock(&fonts, list, None, 1., true), l.dock);
-    part(&mut bg, &art::tray(&fonts, None, 1., &language()), l.tray);
+    part(
+        &mut bg,
+        &art::tray(&fonts, None, 1., &language(), false),
+        l.tray,
+    );
     assert!(bg.data().as_chunks::<4>().0.iter().all(|px| px[3] == 255));
     let start = launcher.draw(&fonts, list, None);
     for c in "chrome".chars() {
@@ -1019,6 +1062,7 @@ fn live_dock() {
     assert!(!d.open && !visible(d.menu.hwnd));
     let mut guard = crate::tray_guard::Guard::default();
     guard.sync(d.handle());
+
     let mut misses = 0;
     let mut samples = 0;
     for open in [true, false, true, false, true, false] {
@@ -1058,77 +1102,83 @@ fn live_dock() {
                     overflow()
                 );
             }
-            if start.elapsed() >= Duration::from_millis(450) && overflow() == open {
+            assert!(!overflow(), "Explorer popup appeared");
+            if start.elapsed() >= Duration::from_millis(450) && d.overflow.visible() == open {
                 break;
             }
             std::thread::sleep(Duration::from_millis(3));
         }
-        assert_eq!(overflow(), open);
+        assert_eq!(d.overflow.visible(), open);
+        assert_eq!(d.overflow.on_screen(), open);
     }
+    for _ in 0..20 {
+        d.click(d.bar.hwnd, point(l.tray + 26), &fonts);
+        d.animate(&fonts);
+        assert!(!visible(find("TopLevelWindowForOverflowXamlIsland")));
+    }
+    assert!(!d.overflow.visible() && !d.overflow.on_screen());
+    // Switch between real taskbars and exercise outside clicks and Escape.
+    let mut other = Others::default();
+    other.sync(true, true, None);
+    let mut tested = 0;
+    for d2 in &other.bars {
+        println!(
+            "secondary host {:?} bounds {:?} visible {} enabled {}",
+            d2.host,
+            bounds(d2.host),
+            visible(d2.host),
+            d2.enabled
+        );
+    }
+    if !other.has_active() {
+        println!("No active secondary Windows taskbar, testing off-screen at 150% DPI");
+        let mut test = Dock::for_monitor(true);
+        test.enabled = true;
+        test.layout = Layout::new(Rect::new(-12000, -12000, 1920, 72), 0);
+        other.bars.push(test);
+    }
+    for secondary in other.bars.iter_mut().filter(|v| v.enabled) {
+        secondary.animate(&fonts);
+        let l2 = secondary.layout;
+        let arrow = POINT {
+            x: l2.bar.x + l2.px(l2.tray + 20),
+            y: l2.bar.y + l2.px(24),
+        };
+        assert_eq!(l2.hit(arrow), Some(Hit::Tray(0)));
+        d.click(d.bar.hwnd, point(l.tray + 26), &fonts);
+        d.animate(&fonts);
+        assert!(d.overflow.visible());
+        d.tray_press(secondary.handle(), arrow, false);
+        secondary.tray_press(secondary.handle(), arrow, false);
+        secondary.click(secondary.handle(), arrow, &fonts);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(330) {
+            secondary.animate(&fonts);
+            assert!(!visible(find("TopLevelWindowForOverflowXamlIsland")));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!d.overflow.on_screen() && !d.overflow.visible());
+        assert!(secondary.overflow.on_screen());
+        secondary.overflow.key(27);
+        assert!(!secondary.overflow.on_screen());
+        tested += 1;
+    }
+    println!("secondary docks checked: {tested}");
     println!("overlap samples: {misses}/{samples}");
     assert_eq!(misses, 0);
     d.hide();
     assert!(!visible(d.bar.hwnd));
 }
 
-fn toggle_overflow(bar: usize) {
-    use windows::Win32::{System::Com::*, UI::Accessibility::*};
-    unsafe {
-        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
-            return;
-        }
-        let run = || -> windows::core::Result<()> {
-            let u: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-            let root =
-                u.ElementFromHandle(windows::Win32::Foundation::HWND(find("Shell_TrayWnd")))?;
-            let items = root.FindAll(TreeScope_Descendants, &u.CreateTrueCondition()?)?;
-            for i in 0..items.Length()? {
-                let e = items.GetElement(i)?;
-                let id = e
-                    .CurrentAutomationId()
-                    .unwrap_or_default()
-                    .to_string()
-                    .to_lowercase();
-                if id != "systemtrayicon" && !id.ends_with("chevron") {
-                    continue;
-                }
-                let name = e
-                    .CurrentName()
-                    .unwrap_or_default()
-                    .to_string()
-                    .to_lowercase();
-                if id.ends_with("chevron")
-                    || name.contains("скрытые значки")
-                    || name.contains("скрытых значков")
-                    || name == "show hidden icons"
-                {
-                    if let Ok(button) =
-                        e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                    {
-                        let result = button.Invoke();
-                        // Explorer raises the host during Invoke, before foreground events reach our queue.
-                        let dock = bar as HWND;
-                        let shell = find("Shell_TrayWnd");
-                        if GetWindow(shell, GW_HWNDPREV) != dock
-                            && bounds(dock) == bounds(shell)
-                            && visible(dock)
-                            && GetWindowThreadProcessId(dock, null_mut()) != 0
-                        {
-                            crate::tray_guard::repair(dock, shell);
-                        }
-                        return result;
-                    }
-                }
-            }
-            Ok(())
-        };
-        let _ = run();
-        CoUninitialize();
-    }
-}
-
-fn drop_bar() -> Layer {
-    let b = Layer::new("Neon · Док", true);
+fn drop_bar(secondary: bool) -> Layer {
+    let b = Layer::new(
+        if secondary {
+            "Neon · Дополнительный док"
+        } else {
+            "Neon · Док"
+        },
+        true,
+    );
     unsafe {
         windows_sys::Win32::UI::Shell::DragAcceptFiles(b.hwnd, 1);
     }
@@ -1155,7 +1205,10 @@ impl Others {
             self.check = None;
             return;
         }
-        if self.check.is_none_or(|t| t.elapsed().as_secs_f32() > 1.) {
+        if self
+            .check
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(300))
+        {
             self.check = Some(Instant::now());
             let mut hosts = vec![];
             let mut h = null_mut();
@@ -1166,22 +1219,40 @@ impl Others {
                 }
                 hosts.push(h);
                 if !self.bars.iter().any(|d| d.host == h) {
-                    let mut d = Dock::new();
+                    let mut d = Dock::for_monitor(true);
                     d.host = h;
                     self.bars.push(d)
                 }
             }
-            self.bars.retain(|d| hosts.contains(&d.host));
+            // Creating windows may reorder the top-level list during enumeration.
+            self.bars.retain(|d| {
+                hosts.contains(&d.host)
+                    || unsafe {
+                        let mut name = [0u16; 64];
+                        let n = GetClassNameW(d.host, name.as_mut_ptr(), 64);
+                        n > 0
+                            && name[..n as usize]
+                                .iter()
+                                .copied()
+                                .eq("Shell_SecondaryTrayWnd".encode_utf16())
+                    }
+            });
         }
         for d in &mut self.bars {
             d.acrylic = acrylic;
             d.tick_on(d.host, weather);
         }
     }
+    pub fn rescan(&mut self) {
+        self.check = None;
+    }
+    pub fn has_active(&self) -> bool {
+        self.bars.iter().any(|d| d.enabled)
+    }
     pub fn route<'a>(&'a mut self, h: HWND, primary: &'a mut Dock) -> &'a mut Dock {
         self.bars
             .iter_mut()
-            .find(|d| d.is_bar(h) || d.is_menu(h) || d.flyout.owns(h))
+            .find(|d| d.is_bar(h) || d.is_menu(h) || d.flyout.owns(h) || d.overflow.owns(h))
             .unwrap_or(primary)
     }
     pub fn each(&mut self, mut f: impl FnMut(&mut Dock)) {

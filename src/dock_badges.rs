@@ -188,7 +188,8 @@ impl Badges {
 fn verified_badges() {
     let mut apps = Apps::new();
     for _ in 0..20 {
-        if apps.tick(40) && !apps.list().is_empty() {
+        apps.request(40);
+        if apps.receive(40) && !apps.list().is_empty() {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
