@@ -14,6 +14,10 @@ use windows_sys::Win32::{
 struct Entry {
     window: HWND,
     title: String,
+    pid: u32,
+    icon: Option<Pixmap>,
+    requested: bool,
+    finished: bool,
 }
 unsafe extern "system" fn collect(h: HWND, data: LPARAM) -> BOOL {
     if IsWindowVisible(h) == 0 || h == GetShellWindow() {
@@ -34,7 +38,13 @@ unsafe extern "system" fn collect(h: HWND, data: LPARAM) -> BOOL {
     let n = GetWindowTextW(h, title.as_mut_ptr(), title.len() as i32);
     if n > 0 {
         let entries = &mut *(data as *mut Vec<Entry>);
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, &mut pid);
         entries.push(Entry {
+            pid,
+            icon: None,
+            requested: false,
+            finished: false,
             window: h,
             title: String::from_utf16_lossy(&title[..n as usize]),
         });
@@ -51,10 +61,64 @@ fn advance(index: usize, count: usize, back: bool) -> usize {
         (index + 1) % count
     }
 }
+// WM_GETICON is a synchronous cross-process call. One slow window must not
+// block keyboard navigation. The reply channel lives for one gesture only.
+type Icons = std::sync::mpsc::Receiver<(usize, Option<Pixmap>)>;
+type Requests = std::sync::mpsc::Sender<(usize, usize, u32)>;
+fn icon_worker() -> Option<(Requests, Icons)> {
+    let (request, rx) = std::sync::mpsc::channel::<(usize, usize, u32)>();
+    let (tx, results) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("Neon window icons".into())
+        .spawn(move || {
+            while let Ok((i, h, pid)) = rx.recv() {
+                let hwnd = h as HWND;
+                let icon = if same_window(hwnd, pid) {
+                    crate::dock_apps::window_icon(hwnd)
+                } else {
+                    None
+                };
+                if tx.send((i, icon)).is_err() {
+                    break;
+                }
+            }
+        })
+        .ok()?;
+    Some((request, results))
+}
+fn same_window(h: HWND, pid: u32) -> bool {
+    let mut current = 0;
+    unsafe {
+        GetWindowThreadProcessId(h, &mut current);
+    }
+    current != 0 && current == pid
+}
+fn first_choice(front: Option<usize>, count: usize, back: bool) -> usize {
+    front.map_or_else(
+        || if back { count.saturating_sub(1) } else { 0 },
+        |i| advance(i, count, back),
+    )
+}
+struct Slide {
+    from: f32,
+    to: f32,
+    start: Instant,
+}
+impl Slide {
+    fn at(&self) -> f32 {
+        let t = (self.start.elapsed().as_secs_f32() / 0.088).min(1.);
+        self.to + (self.from - self.to) * (1. - t).powi(3)
+    }
+}
 pub struct Switcher {
     view: Option<Layer>,
     rows: Vec<Entry>,
     selected: usize,
+    icons: Option<(Requests, Icons)>,
+    background: Option<Pixmap>,
+    viewport: Option<(Rect, usize, usize)>,
+    slide: Option<Slide>,
+    opening: Option<Instant>,
     last: Instant,
 }
 impl Switcher {
@@ -63,6 +127,11 @@ impl Switcher {
             view: None,
             rows: Vec::new(),
             selected: 0,
+            icons: None,
+            background: None,
+            viewport: None,
+            slide: None,
+            opening: None,
             last: Instant::now(),
         }
     }
@@ -71,8 +140,13 @@ impl Switcher {
             view.hide();
         }
         self.rows.clear();
+        self.icons = None;
+        self.viewport = None;
+        self.slide = None;
+        self.opening = None;
+        self.background = None;
     }
-    pub fn tick(&mut self) {
+    pub fn tick(&mut self, f: &Fonts) -> bool {
         if !self.rows.is_empty()
             && (self.last.elapsed() > Duration::from_secs(30)
                 || (self.last.elapsed() > Duration::from_millis(300)
@@ -80,10 +154,51 @@ impl Switcher {
         {
             self.cancel();
         }
+        if self.rows.is_empty() {
+            return false;
+        }
+        let dirty = self.collect_icons();
+        if dirty || self.slide.is_some() {
+            self.paint(f, false);
+        } else if let (Some((rect, _, _)), Some(_)) = (self.viewport, self.opening) {
+            let alpha = self.alpha();
+            if let Some(view) = &mut self.view {
+                view.present(rect, alpha);
+            }
+        }
+        self.opening.is_some() || self.slide.is_some() || self.rows.iter().any(|e| e.requested)
+    }
+    fn alpha(&mut self) -> u8 {
+        let Some(start) = self.opening else {
+            return 255;
+        };
+        let u = (start.elapsed().as_secs_f32() / 0.095).min(1.);
+        let alpha = (255. - 163. * (1. - u).powi(3)).round() as u8;
+        if alpha == 255 {
+            self.opening = None;
+        }
+        alpha
+    }
+    fn collect_icons(&mut self) -> bool {
+        let mut dirty = false;
+        if let Some((_, rx)) = &self.icons {
+            while let Ok((i, icon)) = rx.try_recv() {
+                let r = &mut self.rows[i];
+                r.requested = false;
+                r.finished = true;
+                dirty |= icon.is_some();
+                r.icon = icon;
+            }
+        }
+        dirty
     }
     pub fn input(&mut self, cmd: usize, f: &Fonts) {
         if cmd != 1 && cmd != 2 {
-            let chosen = self.rows.get(self.selected).map(|row| row.window);
+            let chosen = self
+                .rows
+                .get(self.selected)
+                .filter(|row| same_window(row.window, row.pid))
+                .map(|row| row.window);
             self.cancel();
             if let (3, Some(h)) = (cmd, chosen) {
                 unsafe {
@@ -103,18 +218,20 @@ impl Switcher {
             unsafe {
                 EnumWindows(Some(collect), (&mut self.rows as *mut Vec<Entry>) as isize);
                 let front = GetForegroundWindow();
-                if let Some(i) = self.rows.iter().position(|row| row.window == front) {
-                    self.rows.swap(0, i);
-                } else if !self.rows.is_empty() {
-                    self.rows.rotate_right(1);
+                if self.rows.is_empty() {
+                    return;
                 }
+                let position = self.rows.iter().position(|row| row.window == front);
+                if let Some(i) = position {
+                    self.rows[..=i].rotate_right(1);
+                }
+                self.selected = first_choice(position.map(|_| 0), self.rows.len(), cmd == 2);
             }
-            self.selected = 0;
+            self.icons = icon_worker();
+        } else {
+            self.selected = advance(self.selected, self.rows.len(), cmd == 2);
         }
-        if self.rows.is_empty() {
-            return;
-        }
-        self.selected = advance(self.selected, self.rows.len(), cmd == 2);
+        let _ = self.collect_icons();
         let p = layer::cursor();
         let work = layer::work_for(Rect::new(p.x, p.y, 1, 1));
         let count = self
@@ -134,32 +251,75 @@ impl Switcher {
             height,
         )
         .fit(work);
-        let mut b = Pixmap::new(width as u32, height as u32).unwrap();
+        if let Some((tx, _)) = &self.icons {
+            for (i, r) in self.rows.iter_mut().enumerate().skip(start).take(count) {
+                if !r.requested && !r.finished {
+                    r.requested = tx.send((i, r.window as usize, r.pid)).is_ok();
+                }
+            }
+        }
+        let to = 80. + (self.selected - start) as f32 * 54.;
+        let from = self.slide.as_ref().map_or_else(
+            || {
+                self.viewport
+                    .map_or(to, |(_, _, previous)| 80. + previous as f32 * 54.)
+            },
+            Slide::at,
+        );
+        self.slide = (crate::ui::animations_enabled()
+            && (to - from).abs() > 0.05
+            && (to - from).abs() <= 108.)
+            .then(|| Slide {
+                from,
+                to,
+                start: Instant::now(),
+            });
+        self.viewport = Some((rect, start, self.selected - start));
+        self.paint(f, first);
+    }
+    fn paint(&mut self, f: &Fonts, first: bool) {
+        let Some((rect, start, index)) = self.viewport else {
+            return;
+        };
+        let width = rect.w;
+        let height = rect.h;
+        let count = ((height - 96) / 54) as usize;
         let w = width as f32;
         let t = Transform::identity();
-        let bg = draw::round(2., 2., w - 4., height as f32 - 4., 22.);
-        draw::fill(
-            &mut b,
-            &bg,
-            &draw::gradient(
+        let mut b = if let Some(bg) = self
+            .background
+            .as_ref()
+            .filter(|img| img.width() == width as u32 && img.height() == height as u32)
+        {
+            bg.clone()
+        } else {
+            let mut b = Pixmap::new(width as u32, height as u32).unwrap();
+            let bg = draw::round(2., 2., w - 4., height as f32 - 4., 22.);
+            draw::fill(
+                &mut b,
+                &bg,
+                &draw::gradient(
+                    0.,
+                    0.,
+                    w,
+                    height as f32,
+                    &[[45, 27, 64, 252], [17, 13, 31, 255]],
+                ),
+                t,
+            );
+            draw::line(&mut b, &bg, &draw::edge(w, height as f32), 1.5, t);
+            draw::text(
+                &mut b,
+                &f.semibold,
+                "Открытые окна",
+                (95., 29.),
+                17.,
                 0.,
-                0.,
-                w,
-                height as f32,
-                &[[45, 27, 64, 252], [17, 13, 31, 255]],
-            ),
-            t,
-        );
-        draw::line(&mut b, &bg, &draw::edge(w, height as f32), 1.5, t);
-        draw::text(
-            &mut b,
-            &f.semibold,
-            "Открытые окна",
-            (95., 29.),
-            17.,
-            0.,
-            WHITE,
-        );
+                WHITE,
+            );
+            self.background = Some(b.clone());
+            b
+        };
         draw::text(
             &mut b,
             &f.semibold,
@@ -169,25 +329,30 @@ impl Switcher {
             0.,
             LILAC,
         );
+        let target = 80. + index as f32 * 54.;
+        let y = self.slide.as_ref().map_or(target, Slide::at);
+        if (y - target).abs() < 0.05 {
+            self.slide = None;
+        }
+        {
+            let plate = draw::round(16., y - 25., w - 32., 50., 13.);
+            draw::fill(
+                &mut b,
+                &plate,
+                &draw::gradient(16., 0., w, 0., &[[115, 77, 168, 158], [168, 74, 156, 78]]),
+                t,
+            );
+            draw::fill(
+                &mut b,
+                &draw::round(17., y - 12., 3., 24., 1.5),
+                &draw::solid(PINK),
+                t,
+            );
+        }
         for (i, row) in self.rows.iter().skip(start).take(count).enumerate() {
             let y = 80 + i as i32 * 54;
             let on = start + i == self.selected;
-            if on {
-                let plate = draw::round(16., y as f32 - 25., w - 32., 50., 13.);
-                draw::fill(
-                    &mut b,
-                    &plate,
-                    &draw::gradient(16., 0., w, 0., &[[115, 77, 168, 158], [168, 74, 156, 78]]),
-                    t,
-                );
-                draw::fill(
-                    &mut b,
-                    &draw::round(17., y as f32 - 12., 3., 24., 1.5),
-                    &draw::solid(PINK),
-                    t,
-                );
-            }
-            if let Some(pic) = crate::dock_apps::window_icon(row.window) {
+            if let Some(pic) = &row.icon {
                 b.draw_pixmap(
                     0,
                     0,
@@ -218,10 +383,14 @@ impl Switcher {
             0.,
             PALE,
         );
+        if first && crate::ui::animations_enabled() {
+            self.opening = Some(Instant::now());
+        }
+        let alpha = self.alpha();
         let view = self
             .view
             .get_or_insert_with(|| Layer::new("Neon · Открытые окна", false));
-        if view.upload(rect, &b, 255) {
+        if view.upload(rect, &b, alpha) {
             view.place(rect, HWND_TOPMOST);
         }
     }
@@ -232,6 +401,9 @@ fn cycles_both_directions() {
     assert_eq!(advance(0, 1, true), 0);
     assert_eq!(advance(0, 12, true), 11);
     assert_eq!(advance(11, 12, false), 0);
+    assert_eq!(first_choice(None, 5, true), 4);
+    assert_eq!(first_choice(None, 5, false), 0);
+    assert_eq!(first_choice(Some(0), 5, true), 4);
 }
 
 #[test]
@@ -248,8 +420,46 @@ fn live_switcher_preview() {
     let h = s.view.as_ref().unwrap().hwnd;
     assert!(layer::visible(h));
     let pos = s.selected;
+    let mut last_alpha = 0;
+    for _ in 0..22 {
+        let _ = s.tick(&f);
+        let alpha = s.alpha();
+        assert!(alpha >= last_alpha);
+        last_alpha = alpha;
+        std::thread::sleep(Duration::from_millis(6));
+    }
+    assert_eq!(last_alpha, 255);
+    assert!(s.rows.iter().any(|e| e.finished));
     s.input(2, &f);
     assert_eq!(advance(s.selected, s.rows.len(), false), pos);
     s.input(4, &f);
     assert!(s.rows.is_empty() && !layer::visible(h));
+    assert!(s.icons.is_none() && s.slide.is_none() && s.viewport.is_none());
+    assert!(!s.tick(&f));
+}
+
+#[test]
+#[ignore = "measure repeated switcher navigation without activating other apps"]
+fn live_navigation_latency() {
+    if std::env::var_os("NEON_TEST_OVERFLOW").is_none() {
+        return;
+    }
+    let _ = layer::register(Some(DefWindowProcW));
+    let f = Fonts::load().unwrap();
+    let mut s = Switcher::new();
+    let mut elapsed = Vec::new();
+    for i in 0..40 {
+        let start = Instant::now();
+        s.input(if i % 2 == 0 { 1 } else { 2 }, &f);
+        elapsed.push(start.elapsed().as_micros());
+    }
+    let count = s.rows.len();
+    s.input(4, &f);
+    assert!(count > 0);
+    let first = elapsed.remove(0);
+    elapsed.sort();
+    println!(
+        "windows={count} first={first}us median={}us p95={}us max={}us",
+        elapsed[19], elapsed[37], elapsed[38]
+    );
 }

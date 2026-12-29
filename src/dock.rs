@@ -194,6 +194,49 @@ fn part(dst: &mut Pixmap, src: &Pixmap, x: i32) {
         None,
     )
 }
+// Keep the transparent tray separate from the opaque wallpaper strip. A hover
+// must never composite over the previous frame or rebuild the weather bitmap.
+struct Backdrop {
+    base: Pixmap,
+    tray: Option<(Option<usize>, bool, Pixmap)>,
+}
+impl Backdrop {
+    fn compose(
+        &mut self,
+        x: i32,
+        fonts: &Fonts,
+        hit: Option<Hit>,
+        progress: f32,
+        language: &str,
+        expanded: bool,
+    ) -> Pixmap {
+        let mut frame = self.base.clone();
+        let hover = match hit {
+            Some(Hit::Tray(i)) => Some(i),
+            _ => None,
+        };
+        if hover.is_some() && progress < 1. {
+            let tray = art::tray(fonts, hover, progress, language, expanded);
+            part(&mut frame, &tray, x);
+        } else {
+            if self
+                .tray
+                .as_ref()
+                .is_none_or(|(last, open, _)| *last != hover || *open != expanded)
+            {
+                self.tray = Some((
+                    hover,
+                    expanded,
+                    art::tray(fonts, hover, 1., language, expanded),
+                ));
+            }
+            if let Some((_, _, tray)) = &self.tray {
+                part(&mut frame, tray, x);
+            }
+        }
+        frame
+    }
+}
 pub struct Dock {
     host: HWND,
     pub acrylic: bool,
@@ -215,7 +258,7 @@ pub struct Dock {
     open: bool,
     initial_focus: HWND,
     menu_dirty: bool,
-    backdrop: Option<Pixmap>,
+    backdrop: Option<Backdrop>,
     motion: art::Motion,
     hover: Option<Hit>,
     hov_time: Instant,
@@ -627,33 +670,23 @@ impl Dock {
     }
     fn paint_bar(&mut self, fonts: &Fonts, progress: f32) -> Pixmap {
         let l = self.layout;
-        // The entire unhovered tray and weather layer stays fixed during icon animation.
-        let mut bg = if let Some(cached) = &self.backdrop {
-            cached.clone()
-        } else {
-            let mut bg = art::background(
+        let backdrop = self.backdrop.get_or_insert_with(|| Backdrop {
+            base: art::background(
                 l.logical_width,
                 fonts,
                 self.weather.as_ref().map(|(n, s, c)| (*n, s.as_str(), *c)),
                 self.hover == Some(Hit::Weather),
-            );
-
-            let t = art::tray(
-                fonts,
-                match self.hover {
-                    Some(Hit::Tray(i)) => Some(i),
-                    _ => None,
-                },
-                progress,
-                &self.language,
-                self.overflow.visible(),
-            );
-            part(&mut bg, &t, l.tray);
-            if !matches!(self.hover, Some(Hit::Tray(_))) {
-                self.backdrop = Some(bg.clone());
-            }
-            bg
-        };
+            ),
+            tray: None,
+        });
+        let mut bg = backdrop.compose(
+            l.tray,
+            fonts,
+            self.hover,
+            progress,
+            &self.language,
+            self.expanded,
+        );
         let d = art::dock(
             fonts,
             &self.apps.list()[..l.count],
@@ -814,7 +847,7 @@ impl Dock {
         let p = cursor();
         let h = self.layout.hit(p);
         if h != self.hover {
-            if matches!(h, Some(Hit::Weather | Hit::Tray(_))) || self.hover == Some(Hit::Weather) {
+            if (h == Some(Hit::Weather)) != (self.hover == Some(Hit::Weather)) {
                 self.backdrop = None;
             }
             self.hover = h;
@@ -847,7 +880,6 @@ impl Dock {
         let r = self.layout.bar;
         let tray_fading = self.overflow.animate(fonts, r, h == Some(Hit::Tray(0)));
         if self.expanded != self.overflow.visible() {
-            self.backdrop = None;
             self.expanded = self.overflow.visible();
             self.dirty = true
         }
@@ -907,6 +939,36 @@ impl Dock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tray_hover_keeps_base_and_replaces_open_state() {
+        let fonts = Fonts::load().unwrap();
+        let base = art::background(1280, &fonts, Some((-7, "Снег", false)), false);
+        let mut cache = Backdrop {
+            base: base.clone(),
+            tray: None,
+        };
+        let paint = |cache: &mut Backdrop, hover: Option<usize>, k: f32, open: bool| {
+            cache.compose(1020, &fonts, hover.map(Hit::Tray), k, "РУС", open)
+        };
+        let idle = paint(&mut cache, None, 1., false);
+        let hot = paint(&mut cache, Some(1), 1., false);
+        assert_ne!(idle.data(), hot.data());
+        let next = paint(&mut cache, Some(2), 0.45, false);
+        assert_ne!(next.data(), hot.data());
+        assert_eq!(paint(&mut cache, None, 1., false).data(), idle.data());
+        assert_ne!(paint(&mut cache, None, 1., true).data(), idle.data());
+        assert_eq!(paint(&mut cache, None, 1., false).data(), idle.data());
+        assert_eq!(base.data(), cache.base.data());
+        for (src, dst) in base
+            .data()
+            .as_chunks::<5120>()
+            .0
+            .iter()
+            .zip(next.data().as_chunks::<5120>().0)
+        {
+            assert_eq!(&src[..1020 * 4], &dst[..1020 * 4]);
+        }
+    }
     #[test]
     fn physical_targets_at_each_windows_scale() {
         for width in [1920, 2560, 3840] {

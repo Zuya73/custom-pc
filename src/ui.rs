@@ -61,7 +61,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         return 1;
     }
     let event = match msg {
-        WM_SETCURSOR if lp as u16 == HTCLIENT as u16 && crate::palette::set_cursor() => return 1,
+        WM_SETCURSOR if lp as u16 == HTCLIENT as u16 && crate::palette::set_cursor(h) => return 1,
         crate::winkey::SWITCH => Event::Switch(wp),
         WM_DROPFILES => {
             use std::os::windows::ffi::OsStringExt;
@@ -1262,6 +1262,7 @@ pub fn run(fonts: draw::Fonts, smoke: bool) -> bool {
         let mut app = App::new(fonts);
         let started = Instant::now();
         let mut last = None;
+        let mut pending_move = None;
         let mut clock = crate::pacing::Clock::new();
         let owner = app.widgets[0].hwnd;
         app.panel_keys();
@@ -1302,7 +1303,16 @@ pub fn run(fonts: draw::Fonts, smoke: bool) -> bool {
                     clock.input();
                 }
                 for event in events {
-                    app.handle(event);
+                    // Coalesce mouse motion only. Flush before button transitions so
+                    // the last drag position is always applied before saving it.
+                    if let Event::Move(p) = event {
+                        pending_move = Some(p);
+                    } else {
+                        if let Some(p) = pending_move.take() {
+                            app.handle(Event::Move(p));
+                        }
+                        app.handle(event);
+                    }
                 }
                 if !posted || clock.due() {
                     break;
@@ -1310,6 +1320,9 @@ pub fn run(fonts: draw::Fonts, smoke: bool) -> bool {
             }
             if clock.due() {
                 let frame_start = Instant::now();
+                if let Some(p) = pending_move.take() {
+                    app.handle(Event::Move(p));
+                }
                 if last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(40)) {
                     app.tick();
                     last = Some(Instant::now());
@@ -1328,7 +1341,7 @@ pub fn run(fonts: draw::Fonts, smoke: bool) -> bool {
                 {
                     app.render(3);
                 }
-                app.switcher.tick();
+                let switching = app.switcher.tick(&app.fonts);
                 let active = app
                     .shell
                     .animate(&levels, &app.cfg, started.elapsed().as_secs_f32());
@@ -1352,7 +1365,7 @@ pub fn run(fonts: draw::Fonts, smoke: bool) -> bool {
                     } else {
                         80
                     }))
-                } else if active || animating || app.shell.tracking() {
+                } else if switching || active || animating || app.shell.tracking() {
                     None
                 } else {
                     Some(Duration::from_millis(45))

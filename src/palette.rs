@@ -364,8 +364,7 @@ fn all_themes_keep_text_legible() {
 // including menus owned by Windows. Never replace a system cursor.
 struct Pointer {
     handle: windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR,
-    colors: [Ink; 3],
-    size: i32,
+    key: PointerKey,
 }
 impl Drop for Pointer {
     fn drop(&mut self) {
@@ -404,7 +403,8 @@ fn pointer_image(size: i32) -> Option<tiny_skia::Pixmap> {
     Some(image)
 }
 impl Pointer {
-    fn new(colors: [Ink; 3], size: i32) -> Option<Self> {
+    fn new(key: PointerKey) -> Option<Self> {
+        let size = key.size;
         use windows_sys::Win32::{Graphics::Gdi::DeleteObject, UI::WindowsAndMessaging::*};
         let image = pointer_image(size)?;
         unsafe {
@@ -419,47 +419,164 @@ impl Pointer {
                 return None;
             }
             info.fIcon = 0;
-            info.xHotspot = (2 * size / 32) as u32;
+            info.xHotspot = ((size + 8) / 16) as u32;
             info.yHotspot = info.xHotspot;
             let handle = CreateIconIndirect(&info);
             DeleteObject(info.hbmMask);
             DeleteObject(info.hbmColor);
-            (!handle.is_null()).then(|| Self {
-                handle,
-                colors,
-                size,
-            })
+            (!handle.is_null()).then(|| Self { handle, key })
         }
     }
 }
-pub fn set_cursor() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    thread_local! {static POINTER:std::cell::RefCell<Option<Pointer>>=const{std::cell::RefCell::new(None)};}
+// Keep the most recent pointer first. Moving back and forth between
+// differently scaled monitors must not repeatedly allocate GDI resources.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PointerKey {
+    theme: u8,
+    color: Option<[u8; 3]>,
+    step: u8,
+    size: i32,
+}
+impl PointerKey {
+    fn current(size: i32) -> Self {
+        let style = THEME.get();
+        Self {
+            theme: style.index,
+            color: style.color,
+            step: style.step,
+            size,
+        }
+    }
+}
+#[derive(Default)]
+struct PointerCache(Vec<Pointer>);
+impl PointerCache {
+    fn fetch(&mut self, size: i32) -> Option<&Pointer> {
+        let key = PointerKey::current(size);
+        // Keep the existing cursor while the cover or wallpaper is fading.
+        // Creating 10 native cursor handles per fade would stall mouse input.
+        if let Some(i) = self.0.iter().position(|p| {
+            p.key == key || (key.step < STEPS && p.key.size == size && p.key.theme == key.theme)
+        }) {
+            if i > 0 {
+                self.0[..=i].rotate_right(1);
+            }
+        } else {
+            let pointer = Pointer::new(key)?;
+            self.0.insert(0, pointer);
+            self.0.truncate(4);
+        }
+        self.0.first()
+    }
+}
+fn pointer_size(base: i32, dpi: u32) -> i32 {
+    let dpi = if dpi == 0 { 96 } else { dpi.clamp(72, 480) };
+    let base = if base <= 0 { 32 } else { base.min(128) };
+    ((base * dpi as i32 + 48) / 96).clamp(24, 128)
+}
+pub fn set_cursor(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::UI::{
+        HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+        WindowsAndMessaging::*,
+    };
+    thread_local! {static POINTER:std::cell::RefCell<PointerCache>=const{std::cell::RefCell::new(PointerCache(Vec::new()))};}
     if !THEME.get().cursor {
         return false;
     }
-    let colors = [crate::draw::ICE, crate::draw::LILAC, crate::draw::PINK].map(map);
-    let size = unsafe { GetSystemMetrics(SM_CXCURSOR) }.clamp(24, 128);
+    let size = unsafe {
+        pointer_size(
+            GetSystemMetricsForDpi(SM_CXCURSOR, 96),
+            GetDpiForWindow(hwnd),
+        )
+    };
     POINTER.with(|cache| {
-        let mut current = cache.borrow_mut();
-        if current
-            .as_ref()
-            .is_none_or(|p| p.colors != colors || p.size != size)
-        {
-            let Some(pointer) = Pointer::new(colors, size) else {
-                return false;
-            };
-            unsafe {
-                SetCursor(pointer.handle);
-            }
-            *current = Some(pointer);
-        } else if let Some(p) = current.as_ref() {
-            unsafe {
+        let Ok(mut cache) = cache.try_borrow_mut() else {
+            return false;
+        };
+        let Some(p) = cache.fetch(size) else {
+            return false;
+        };
+        unsafe {
+            if GetCursor() != p.handle {
                 SetCursor(p.handle);
             }
         }
         true
     })
+}
+#[test]
+fn pointer_scales_with_monitor_and_preserves_hotspot() {
+    use windows_sys::Win32::{
+        Graphics::Gdi::{DeleteObject, GetObjectW, BITMAP},
+        UI::WindowsAndMessaging::*,
+    };
+    for (dpi, size) in [
+        (0, 32),
+        (96, 32),
+        (120, 40),
+        (144, 48),
+        (168, 56),
+        (192, 64),
+        (480, 128),
+    ] {
+        assert_eq!(pointer_size(32, dpi), size);
+        let cursor = Pointer::new(PointerKey::current(size)).unwrap();
+        unsafe {
+            let mut info: ICONINFO = std::mem::zeroed();
+            assert_ne!(GetIconInfo(cursor.handle, &mut info), 0);
+            let mut bitmap: BITMAP = std::mem::zeroed();
+            let read = GetObjectW(
+                info.hbmColor,
+                std::mem::size_of::<BITMAP>() as i32,
+                (&raw mut bitmap).cast(),
+            );
+            DeleteObject(info.hbmColor);
+            DeleteObject(info.hbmMask);
+            assert_ne!(read, 0);
+            assert_eq!(info.fIcon, 0);
+            assert_eq!((bitmap.bmWidth, bitmap.bmHeight), (size, size));
+            assert_eq!(info.xHotspot, info.yHotspot);
+            assert_eq!(info.xHotspot, (size as f32 / 16.).round() as u32);
+        }
+    }
+}
+#[test]
+fn pointer_reuses_handles_and_bounds_cache_without_setting_cursor() {
+    let original = THEME.get();
+    let mut cache = PointerCache::default();
+    let a = cache.fetch(32).unwrap().handle;
+    let b = cache.fetch(48).unwrap().handle;
+    assert_ne!(a, b);
+    for _ in 0..1000 {
+        assert_eq!(cache.fetch(32).unwrap().handle, a);
+        assert_eq!(cache.fetch(48).unwrap().handle, b);
+    }
+    assert_eq!(cache.0.len(), 2);
+    THEME.set(Style {
+        index: 3,
+        color: Some([10, 220, 40]),
+        ..original
+    });
+    let c = cache.fetch(32).unwrap().handle;
+    assert_ne!(a, c);
+    for step in 0..STEPS {
+        THEME.set(Style {
+            step,
+            color: Some([255, 80, 40]),
+            ..THEME.get()
+        });
+        assert_eq!(cache.fetch(32).unwrap().handle, c);
+    }
+    THEME.set(Style {
+        step: STEPS,
+        ..THEME.get()
+    });
+    assert_ne!(cache.fetch(32).unwrap().handle, c);
+    for size in [40, 56, 64, 96, 128] {
+        cache.fetch(size).unwrap();
+    }
+    assert_eq!(cache.0.len(), 4);
+    THEME.set(original);
 }
 #[test]
 fn desktop_hue_resists_gray_and_complementary_lights() {

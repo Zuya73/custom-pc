@@ -22,7 +22,7 @@ impl Keys {
 }
 thread_local! {
  static KEYS:Cell<Keys>=const{Cell::new(Keys{start:false,volume:false,switcher:false})};
- static SWITCHING:Cell<bool>=const{Cell::new(false)};
+ static SWITCHING:Cell<SwitchGesture>=const{Cell::new(SwitchGesture{active:false,tab:false,escape:false})};
  static OWNER:Cell<HWND>=const{Cell::new(null_mut())};
  static STATE:Cell<Tap>=const{Cell::new(Tap{held:0,pending:false})};
 }
@@ -58,6 +58,77 @@ impl Tap {
         launch
     }
 }
+#[derive(Default, Copy, Clone)]
+struct SwitchGesture {
+    active: bool,
+    tab: bool,
+    escape: bool,
+}
+impl SwitchGesture {
+    // The low-level callback runs before the async key state changes. Never
+    // swallow Alt itself: Windows needs the release for foreground activation.
+    fn step(
+        &mut self,
+        key: u16,
+        down: bool,
+        alt: bool,
+        held: impl Fn(u16) -> bool,
+        mut post: impl FnMut(usize) -> bool,
+    ) -> bool {
+        if !down {
+            return match key {
+                VK_TAB => std::mem::take(&mut self.tab),
+                VK_ESCAPE => std::mem::take(&mut self.escape),
+                VK_LMENU | VK_MENU if self.active => {
+                    self.active = false;
+                    post(3);
+                    false
+                }
+                _ => false,
+            };
+        }
+        if matches!(key, VK_MENU | VK_LMENU) && !self.active {
+            self.escape = false;
+        }
+        if key == VK_TAB {
+            self.tab = false;
+            if alt
+                && ![VK_CONTROL, VK_LWIN, VK_RWIN, VK_RMENU]
+                    .into_iter()
+                    .any(&held)
+                && post(if held(VK_SHIFT) { 2 } else { 1 })
+            {
+                self.active = true;
+                self.tab = true;
+                return true;
+            }
+        }
+        if key == VK_ESCAPE && self.escape && alt {
+            return true;
+        }
+        if key == VK_ESCAPE {
+            self.escape = false;
+        }
+        if self.active
+            && !(alt && matches!(key, VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_MENU | VK_LMENU))
+        {
+            self.active = false;
+            post(4);
+            if key == VK_ESCAPE && alt {
+                self.escape = true;
+                return true;
+            }
+        }
+        false
+    }
+    fn reconcile(&mut self, alt: bool) -> bool {
+        if !alt && self.active {
+            self.active = false;
+            return true;
+        }
+        false
+    }
+}
 unsafe extern "system" fn shortcut(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let event = &*(lp as *const KBDLLHOOKSTRUCT);
@@ -74,39 +145,14 @@ unsafe extern "system" fn shortcut(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
             }
         }
         if keys.switcher && event.flags & LLKHF_INJECTED == 0 {
+            let mut gesture = SWITCHING.get();
             let owner = OWNER.get();
-            let active = SWITCHING.get();
-            if key == VK_TAB
-                && (active
-                    || (down
-                        && event.flags & LLKHF_ALTDOWN != 0
-                        && ![VK_CONTROL, VK_LWIN, VK_RWIN, VK_RMENU]
-                            .into_iter()
-                            .any(held)))
-            {
-                if !down {
-                    return 1;
-                }
-                if PostMessageW(owner, SWITCH, if held(VK_SHIFT) { 2 } else { 1 }, 0) != 0 {
-                    SWITCHING.set(true);
-                    return 1;
-                }
-            } else if active {
-                if !down && matches!(key, VK_MENU | VK_LMENU | VK_RMENU) {
-                    SWITCHING.set(false);
-                    PostMessageW(owner, SWITCH, 3, 0);
-                } else if down
-                    && !matches!(
-                        key,
-                        VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_MENU | VK_LMENU | VK_RMENU
-                    )
-                {
-                    SWITCHING.set(false);
-                    PostMessageW(owner, SWITCH, 4, 0);
-                    if key == VK_ESCAPE {
-                        return 1;
-                    }
-                }
+            let consume = gesture.step(key, down, event.flags & LLKHF_ALTDOWN != 0, held, |cmd| {
+                !owner.is_null() && PostMessageW(owner, SWITCH, cmd, 0) != 0
+            });
+            SWITCHING.set(gesture);
+            if consume {
+                return 1;
             }
         }
         if keys.start && event.flags & LLKHF_INJECTED == 0 {
@@ -162,7 +208,19 @@ impl Binding {
             }
         }
         if !keys.switcher {
-            SWITCHING.set(false);
+            SWITCHING.set(SwitchGesture::default());
+        } else {
+            // A secure desktop switch or lost release must not steal a later plain Tab.
+            let mut gesture = SWITCHING.get();
+            if gesture.active && gesture.reconcile(unsafe { GetAsyncKeyState(VK_LMENU as i32) < 0 })
+            {
+                SWITCHING.set(gesture);
+                if !owner.is_null() {
+                    unsafe {
+                        PostMessageW(owner, SWITCH, 4, 0);
+                    }
+                }
+            }
         }
         if enable != self.hook.is_null() {
             if !enable {
@@ -202,6 +260,99 @@ impl Binding {
 impl Drop for Binding {
     fn drop(&mut self) {
         self.sync(Keys::off(), null_mut());
+    }
+}
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+    #[test]
+    fn both_directions_and_early_alt_release() {
+        let mut gesture = SwitchGesture::default();
+        let mut sent = Vec::new();
+        let mut post = |cmd| {
+            sent.push(cmd);
+            true
+        };
+        let none = |_| false;
+        assert!(!gesture.step(VK_LMENU, true, false, none, &mut post));
+        assert!(gesture.step(VK_TAB, true, true, none, &mut post));
+        assert!(gesture.step(VK_TAB, false, true, none, &mut post));
+        assert!(!gesture.step(VK_LSHIFT, true, true, none, &mut post));
+        assert!(gesture.step(VK_TAB, true, true, |k| k == VK_SHIFT, &mut post));
+        assert!(!gesture.step(VK_LSHIFT, false, true, none, &mut post));
+        assert!(!gesture.step(VK_LMENU, false, false, none, &mut post));
+        assert!(gesture.step(VK_TAB, false, false, none, &mut post));
+        assert!(!gesture.step(VK_TAB, true, false, none, &mut post));
+        assert!(!gesture.step(VK_TAB, false, false, none, &mut post));
+        assert_eq!(sent, [1, 2, 3]);
+    }
+    #[test]
+    fn escape_cancels_once_even_on_repeat() {
+        let mut gesture = SwitchGesture::default();
+        let mut sent = Vec::new();
+        let mut step = |key, down| {
+            gesture.step(
+                key,
+                down,
+                true,
+                |_| false,
+                |cmd| {
+                    sent.push(cmd);
+                    true
+                },
+            )
+        };
+        assert!(step(VK_TAB, true));
+        assert!(step(VK_ESCAPE, true));
+        assert!(step(VK_ESCAPE, true));
+        assert!(step(VK_TAB, false));
+        assert!(step(VK_ESCAPE, false));
+        assert!(!step(VK_LMENU, false));
+        assert_eq!(sent, [1, 4]);
+    }
+    #[test]
+    fn lost_release_does_not_capture_plain_tab() {
+        for poll in [true, false] {
+            let mut gesture = SwitchGesture::default();
+            assert!(gesture.step(VK_TAB, true, true, |_| false, |_| true));
+            assert!(!gesture.reconcile(true));
+            if poll {
+                assert!(gesture.reconcile(false));
+            }
+            assert!(!gesture.step(
+                VK_TAB,
+                true,
+                false,
+                |_| false,
+                |cmd| {
+                    assert_eq!(cmd, 4);
+                    true
+                }
+            ));
+            assert!(!gesture.step(VK_TAB, false, false, |_| false, |_| unreachable!()));
+            assert!(!gesture.active);
+        }
+    }
+    #[test]
+    fn modified_tab_and_failed_post_are_passed_through() {
+        for modifier in [VK_CONTROL, VK_RMENU, VK_LWIN, VK_RWIN] {
+            let mut gesture = SwitchGesture::default();
+            assert!(!gesture.step(VK_TAB, true, true, |k| k == modifier, |_| unreachable!()));
+            assert!(!gesture.step(VK_TAB, true, true, |_| false, |_| false));
+            assert!(!gesture.step(VK_TAB, false, true, |_| false, |_| unreachable!()));
+            assert!(gesture.step(VK_TAB, true, true, |_| false, |_| true));
+            assert!(!gesture.step(
+                modifier,
+                true,
+                true,
+                |_| false,
+                |cmd| {
+                    assert_eq!(cmd, 4);
+                    true
+                }
+            ));
+            assert!(!gesture.active);
+        }
     }
 }
 #[test]
