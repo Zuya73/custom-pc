@@ -883,6 +883,16 @@ pub fn tray(
     language: &str,
     expanded: bool,
 ) -> Pixmap {
+    tray_at(fonts, hover, progress, language, expanded, local())
+}
+pub(crate) fn tray_at(
+    fonts: &Fonts,
+    hover: Option<usize>,
+    progress: f32,
+    language: &str,
+    expanded: bool,
+    now: chrono::NaiveDateTime,
+) -> Pixmap {
     let mut b = plate(254, 48.);
     let t = Transform::identity();
     fill(
@@ -911,7 +921,6 @@ pub fn tray(
             continue;
         }
         if i == 4 {
-            let now = local();
             text(
                 &mut b,
                 &fonts.semibold,

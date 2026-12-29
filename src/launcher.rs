@@ -5,6 +5,9 @@ mod calc;
 mod collections;
 #[path = "dock_commands.rs"]
 mod commands;
+#[cfg(test)]
+#[path = "dock_showcase.rs"]
+mod showcase;
 use crate::{
     dock_apps::{self, App},
     draw::{
@@ -381,6 +384,9 @@ impl Launcher {
         self.dirty = true;
     }
     pub fn new() -> Self {
+        Self::with_index(index())
+    }
+    fn with_index(updates: Receiver<Update>) -> Self {
         Self {
             backdrop: None,
             owner: null_mut(),
@@ -395,7 +401,7 @@ impl Launcher {
             acrylic: false,
             entries: Vec::new(),
             icons: HashMap::new(),
-            updates: index(),
+            updates,
             scanned: Instant::now(),
             results: Vec::new(),
             query: String::new(),
