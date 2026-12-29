@@ -71,6 +71,7 @@ pub fn gradient_inks(inks: &[Ink]) -> &[Ink] {
     use crate::draw::{ICE, LILAC, PINK, WHITE};
     const FOIL: [Ink; 9] = [ICE, WHITE, LILAC, PINK, WHITE, ICE, LILAC, PINK, ICE];
     if THEME.get().index == 29
+        && THEME.get().custom.is_none()
         && inks.len() >= 2
         && inks.iter().all(|i| {
             matches!(
@@ -99,6 +100,10 @@ fn rgb(v: u32) -> [u8; 3] {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Style {
+    custom: Option<Colors>,
+    edge: bool,
+    flow: bool,
+    shadow: u8,
     index: u8,
     cursor: bool,
     live: bool,
@@ -109,7 +114,7 @@ struct Style {
     alpha: u8,
     limits: [i32; 3],
 }
-thread_local! {static THEME:Cell<Style>=const{Cell::new(Style{index:0,cursor:false,live:true,color:None,previous:None,step:STEPS,radius:17,alpha:100,limits:[90,85,70]})};}
+thread_local! {static THEME:Cell<Style>=const{Cell::new(Style{custom:None,edge:true,flow:false,shadow:0,index:0,cursor:false,live:true,color:None,previous:None,step:STEPS,radius:17,alpha:100,limits:[90,85,70]})};}
 // Quantize only the costly full-shell repaints. Unchanged palettes never read the clock.
 const STEPS: u8 = 10;
 thread_local! { static START:Cell<Option<std::time::Instant>>=const{Cell::new(None)}; }
@@ -169,6 +174,10 @@ pub fn select(cfg: &Settings, cover: Option<[u8; 3]>, wall: Option<[u8; 3]>) -> 
         }
     }
     let next = Style {
+        custom: cfg.theme_override.then(|| Colors::from_settings(cfg)),
+        edge: cfg.theme_edge,
+        flow: cfg.theme_flow && cfg.theme_edge && cfg.animations,
+        shadow: cfg.theme_shadow,
         previous,
         step,
         index,
@@ -216,7 +225,14 @@ pub fn map(mut c: Ink) -> Ink {
     // Only the two base stops of the desktop cards use variable opacity.
     // Explorer must never show through the taskbar.
     if matches!(c, [40, 22, 57, 236] | [16, 11, 30, 242]) {
-        c[3] = ((c[3] as u16 * theme.alpha as u16 + 50) / 100) as u8;
+        if crate::efficiency::boost() {
+            c[3] = 252;
+        } else {
+            c[3] = ((c[3] as u16 * theme.alpha as u16 + 50) / 100) as u8;
+        }
+    }
+    if let Some(colors) = theme.custom {
+        return colors.map(c);
     }
     if theme.index != 0 && !(3..=5).contains(&theme.index) {
         if let Some(stops) = STOPS.get(theme.index as usize) {
@@ -348,7 +364,7 @@ impl Tint {
         (combined[0] >= 100).then(|| std::array::from_fn(|j| (combined[1 + j] / combined[0]) as u8))
     }
 }
-fn desktop_host(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+pub(crate) fn desktop_host(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     if hwnd.is_null() {
         return false;
     }
@@ -524,6 +540,7 @@ impl Pointer {
 // differently scaled monitors must not repeatedly allocate GDI resources.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PointerKey {
+    custom: Option<Colors>,
     theme: u8,
     color: Option<[u8; 3]>,
     step: u8,
@@ -534,6 +551,7 @@ impl PointerKey {
         let style = THEME.get();
         Self {
             theme: style.index,
+            custom: style.custom,
             color: style.color,
             step: style.step,
             size,
@@ -687,4 +705,92 @@ fn desktop_hue_resists_gray_and_complementary_lights() {
     let cursor = pointer_image(48).unwrap();
     assert!(cursor.pixel(6, 9).unwrap().alpha() > 200);
     assert_eq!(cursor.pixel(46, 45).unwrap().alpha(), 0);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Colors {
+    stops: [[u8; 3]; 3],
+    bg: [u8; 3],
+    fg: [u8; 3],
+}
+impl Colors {
+    fn from_settings(s: &Settings) -> Self {
+        // Neon uses a dark surface. Constrain luminance, keeping the chosen
+        // hue, so a light sample from the desktop cannot erase light labels.
+        let mut bg = s.theme_surface;
+        let luma = |[r, g, b]: [u8; 3]| (54. * r as f32 + 183. * g as f32 + 19. * b as f32) / 256.;
+        let l = luma(bg);
+        if l > 65. {
+            bg = bg.map(|v| (v as f32 * 65. / l).round() as u8);
+        }
+        let mut fg = s.theme_text;
+        let l = luma(fg);
+        if l < 195. {
+            fg = fg.map(|v| (255. - (255. - v as f32) * 60. / (255. - l)).round() as u8);
+        }
+        Self {
+            bg,
+            fg,
+            stops: s.theme_colors,
+        }
+    }
+    fn map(self, [r, g, b, a]: Ink) -> Ink {
+        use crate::draw::{ICE, LILAC, PALE, PINK, WHITE};
+        let raw = [r, g, b, 255];
+        let mix = |x: [u8; 3], y: [u8; 3], k: f32| {
+            std::array::from_fn(|j| (x[j] as f32 * (1. - k) + y[j] as f32 * k).round() as u8)
+        };
+        let rgb = match raw {
+            WHITE => self.fg,
+            PALE => mix(self.fg, self.stops[1], 0.19),
+            ICE => self.stops[0],
+            LILAC => self.stops[1],
+            PINK => self.stops[2],
+            [134, 105, 203, _] => mix(self.stops[0], self.stops[1], 0.65),
+            [226, 104, 202, _] => mix(self.stops[1], self.stops[2], 0.72),
+            _ if b > g.saturating_add(4) && b >= r / 2 => {
+                let hi = b.max(r);
+                if hi < 132 {
+                    if hi <= 36 {
+                        self.bg.map(|v| (v as f32 * hi as f32 / 36.).round() as u8)
+                    } else {
+                        mix(self.bg, self.stops[1], (hi - 36) as f32 / 246.)
+                    }
+                } else if g > 150 {
+                    mix(self.fg, self.stops[1], 0.23)
+                } else {
+                    mix(
+                        self.stops[1],
+                        self.stops[2],
+                        ((r as f32 - b as f32 + 75.) / 144.).clamp(0., 1.),
+                    )
+                }
+            }
+            _ => [r, g, b],
+        };
+        [rgb[0], rgb[1], rgb[2], a]
+    }
+}
+pub(crate) fn frame_style() -> (bool, u8, bool) {
+    let s = THEME.get();
+    (s.edge, s.shadow, s.flow)
+}
+#[test]
+fn custom_theme_is_scoped_and_preserves_legibility() {
+    use crate::draw::{ICE, LILAC, PINK, WHITE};
+    let mut s = Settings::new(Default::default());
+    s.theme_override = true;
+    s.theme_colors = [[255, 191, 0], [78, 60, 55], [2, 4, 5]];
+    s.theme_text = [0; 3];
+    s.theme_surface = [255; 3];
+    let old = THEME.get();
+    preview(&s, || {
+        for (c, rgb) in [ICE, LILAC, PINK].into_iter().zip(s.theme_colors) {
+            assert_eq!(map(c)[..3], rgb);
+        }
+        assert!(map(WHITE)[0] >= 195);
+        assert!(map([16, 11, 30, 242])[0] <= 65);
+        assert_eq!(map([16, 11, 30, 242])[3], 242);
+    });
+    assert!(old == THEME.get());
 }

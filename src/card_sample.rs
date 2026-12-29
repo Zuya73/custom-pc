@@ -223,11 +223,11 @@ pub(crate) fn card_sample(f: &Fonts, cfg: &Settings, i: usize) -> Pixmap {
             0..=2 => {
                 let mut b = fonts.card_frame(i, r, s, Some(forecast()), false, Some(forecast().at));
                 if i == 1 {
-                    draw::usage_bars(&mut b, s.usage.map(|v| v.unwrap_or_default() as f32));
+                    fonts.sample_bars(&mut b, &s);
                 }
                 b
             }
-            3 => fonts.player(r, &player()),
+            3 => crate::draw::preview_player(|| fonts.player(r, &player())),
             _ => extra(fonts, r, i - 4, &s),
         }
     });
@@ -237,6 +237,66 @@ pub(crate) fn card_sample(f: &Fonts, cfg: &Settings, i: usize) -> Pixmap {
     };
     result.draw_pixmap(0, -2, image.as_ref(), &paint, Transform::identity(), None);
     result
+}
+
+#[test]
+#[ignore = "render synthetic telemetry and joined column in memory"]
+fn rx7_and_history_preview() {
+    let fonts = Fonts::load().unwrap();
+    let area = Rect::new(0, 0, 1920, 1080);
+    let r = Rect::new(0, 0, 412, 154);
+    let mut cfg = Settings::new(area);
+    let mut gallery = Pixmap::new(824, 462).unwrap();
+    let mut put = |pic: &Pixmap, col: i32, row: i32| {
+        gallery.draw_pixmap(
+            col * 412,
+            row * 154,
+            pic.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        )
+    };
+    let base = card_sample(&fonts, &cfg, 1);
+    put(&base, 1, 0);
+    cfg.gauge = true;
+    let rx = card_sample(&fonts, &cfg, 1);
+    assert_ne!(base.data(), rx.data());
+    put(&rx, 1, 1);
+    cfg.metric_order = 3;
+    assert_ne!(card_sample(&fonts, &cfg, 1).data(), rx.data());
+    let mut s = stats();
+    s.history = std::array::from_fn(|i| {
+        std::array::from_fn(|j| Some((50. + 37. * (i as f32 * 0.52 + j as f32 * 1.6).sin()) as u8))
+    });
+    draw::cycle_card(1);
+    put(&fonts.for_card(&cfg, 1).card(1, r, s, None, false), 1, 2);
+    for _ in 0..4 {
+        draw::cycle_card(1)
+    }
+    cfg.column[..3].fill(true);
+    cfg.arrange_cards(area);
+    for i in 0..3 {
+        let img = stack::decorated(&cfg, i, &fonts, |f| {
+            let mut image = f.card_frame(i, r, s, Some(forecast()), false, Some(forecast().at));
+            if i == 1 {
+                f.sample_bars(&mut image, &s)
+            }
+            image
+        });
+        if i > 0 {
+            assert!(img.pixel(206, 0).unwrap().alpha() > 180);
+        }
+        if i < 2 {
+            assert!(img.pixel(206, 153).unwrap().alpha() > 180);
+        }
+        put(&img, 0, i as i32);
+    }
+    if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
+        gallery
+            .save_png(std::path::PathBuf::from(dir).join("rx7-preview.png"))
+            .unwrap();
+    }
 }
 
 #[cfg(test)]

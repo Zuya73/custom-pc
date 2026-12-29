@@ -26,12 +26,18 @@ use windows_sys::{
 pub(crate) const START_MOVED: u32 = WM_APP + 11;
 pub(crate) const SWITCH_PANEL: u32 = WM_APP + 12;
 pub(crate) const OPEN_CENTER: u32 = WM_APP + 13;
+pub(crate) fn set_dock_group(group: usize) {
+    if group <= 4 {
+        EVENTS.with(|q| q.borrow_mut().push(Event::DockGroup(group as u8)));
+    }
+}
 pub fn open_center() {
     EVENTS.with(|q| q.borrow_mut().push(Event::Center));
 }
 const TRAY: u32 = WM_APP + 10;
 enum Event {
     Shelf(bool),
+    DockGroup(u8),
     Switch(usize),
     Files(HWND, POINT, Vec<std::path::PathBuf>),
     Click(HWND, POINT),
@@ -503,6 +509,9 @@ pub(crate) fn animations_enabled() -> bool {
     enabled != 0
 }
 struct App {
+    schedule: crate::efficiency::Schedule,
+    player: crate::player::Expanded,
+    edge_tick: Instant,
     workspace: crate::workspace::Workspace,
     files: crate::file_bar::FileBar,
     normal_session: bool,
@@ -561,13 +570,16 @@ impl App {
         crate::palette::select(&cfg, None, None);
         let mut dock = crate::dock::Dock::new();
         if cfg.panel_mode == PanelMode::Custom {
-            crate::dock_apps::notifications_enabled(cfg.notifications);
+            crate::dock_apps::notifications_enabled(cfg.notifications && cfg.dock_badges);
             dock.prefetch();
         }
         let metrics = Metrics::worker();
         let stats = Default::default();
         let audio = audio::start(cfg.audio, cfg.media_only);
         let mut app = Self {
+            schedule: Default::default(),
+            player: Default::default(),
+            edge_tick: Instant::now(),
             workspace: Default::default(),
             files: Default::default(),
             normal_session: false,
@@ -670,7 +682,7 @@ impl App {
         if i == 1 {
             self.usage = target;
             let mut frame = image.clone();
-            draw::meters(&mut frame, target);
+            draw::meters(&mut frame, target, &self.cfg, self.stats.vram);
             self.widgets[i].upload(r, &frame, draw::alpha(&self.cfg, i));
         } else if i == 3 {
             self.hover.upload(
@@ -687,7 +699,7 @@ impl App {
     fn animate_cards(&mut self) -> bool {
         let now = Instant::now();
         let mut active = false;
-        if !self.extras.hidden(&self.cfg, 3) {
+        if !self.extras.hidden(&self.cfg, 3) && !self.schedule.covered[3] {
             let r = self.cfg.panels[3];
             let mask = self.music.track.mask;
             let p = cursor();
@@ -718,13 +730,21 @@ impl App {
             active = self.hover.moving();
         }
         for i in 0..4 {
+            if self.schedule.covered[i] {
+                self.fades[i] = None;
+                continue;
+            }
             let Some(f) = self.fades[i].as_mut() else {
                 continue;
             };
             let elapsed = now.duration_since(f.start).as_secs_f32();
-            let length = if i == 1 { 0.32 } else { 0.18 };
+            let length = match i {
+                1 => 0.32,
+                3 => 0.26,
+                _ => 0.18,
+            };
             let image = self.images[i].as_ref().unwrap();
-            let mix = (ease(elapsed / 0.18) * 256.).round() as u16;
+            let mix = (ease(elapsed / if i == 3 { length } else { 0.18 }) * 256.).round() as u16;
             if mix == 256 {
                 f.frame.data_mut().copy_from_slice(image.data());
             } else {
@@ -744,7 +764,7 @@ impl App {
                     self.usage[j] =
                         f.old_usage[j] + (v.unwrap_or_default() as f32 - f.old_usage[j]) * progress;
                 }
-                draw::meters(&mut f.frame, self.usage);
+                draw::meters(&mut f.frame, self.usage, &self.cfg, self.stats.vram);
             }
             if i == 3 {
                 self.hover.paint(&mut f.frame, self.music.track.mask, false);
@@ -759,6 +779,7 @@ impl App {
         active
     }
     fn repaint(&mut self) {
+        self.extras.sync(&mut self.cfg, self.area);
         self.extras.repaint();
         for i in 0..4 {
             self.render(i)
@@ -955,6 +976,8 @@ impl App {
         }
     }
     fn apply_settings(&mut self) {
+        self.schedule.invalidate();
+        self.player.invalidate();
         if !self.cfg.notifications {
             self.toast.hide()
         }
@@ -969,6 +992,7 @@ impl App {
         } else {
             self.others.each(|d| d.invalidate());
             self.dock.invalidate();
+            self.dock.configure(&self.cfg);
             self.dock.notify("Настройки обновлены");
         }
         self.images = Default::default();
@@ -987,7 +1011,11 @@ impl App {
         self.panel_tick();
     }
     fn panel_tick(&mut self) {
-        crate::dock_apps::notifications_enabled(self.cfg.notifications);
+        crate::dock_apps::notifications_enabled(
+            self.cfg.panel_mode == PanelMode::Custom
+                && self.cfg.notifications
+                && self.cfg.dock_badges,
+        );
         if self.cfg.panel_mode != PanelMode::Custom {
             self.win
                 .sync(crate::winkey::Keys::off(), self.widgets[0].hwnd);
@@ -1094,7 +1122,15 @@ impl App {
             Event::Click(h, p) if self.extras.click(h, p) => {}
             Event::RightDown(..) => {}
             Event::Files(h, p, f) => self.others.route(h, &mut self.dock).files(h, p, f),
+            Event::DockGroup(group) => {
+                self.cfg.dock_set = group;
+                self.dock.invalidate();
+                self.others.each(|d| d.invalidate());
+                self.save();
+            }
             Event::Center => self.center.show(&self.cfg, &self.fonts),
+            Event::Char(h, c) if self.center.owns(h) => self.center.character(c as u32),
+            Event::Down(h, p) if self.center.owns(h) => self.center.down(p, &self.cfg),
             Event::Click(h, p) if self.center.owns(h) => {
                 if self.center.click(p, &mut self.cfg, &self.fonts) {
                     self.apply_settings()
@@ -1105,13 +1141,29 @@ impl App {
                     self.apply_settings()
                 }
             }
-            Event::Down(h, _) | Event::Menu(h) if self.center.owns(h) => {}
+            Event::Menu(h) if self.center.owns(h) => {}
+            Event::Down(h, _) if self.player.owns(h) => {}
+            Event::Click(h, p) if self.player.owns(h) => {
+                if self.player.click(p, &mut self.music, &mut self.cfg) {
+                    self.apply_settings();
+                }
+            }
+            Event::Menu(h) if self.player.owns(h) => self.player.hide(),
             Event::Click(h, p) if self.pressed.is_some() => {
                 if let Some((i, start)) = self.pressed.take() {
                     if self.widgets[i].hwnd == h
                         && (p.x - start.x).abs() <= 3
                         && (p.y - start.y).abs() <= 3
                     {
+                        if i == 3 {
+                            self.player.toggle(
+                                self.cfg.panels[3],
+                                &self.fonts,
+                                &self.music.track,
+                                &self.cfg,
+                            );
+                            return;
+                        }
                         if i == 2 {
                             let r = self.cfg.panels[i];
                             draw::weather_click(
@@ -1206,6 +1258,12 @@ impl App {
                             return;
                         }
                     }
+                    if i == 3
+                        && self.cfg.expand_player
+                        && (p.y - self.cfg.panels[i].y) * 154 < self.cfg.panels[i].h * 75
+                    {
+                        self.pressed = Some((3, p));
+                    }
                     if !self.cfg.locked[i] {
                         let r = self.cfg.panels[i];
                         self.drag = Some((i, p.x - r.x, p.y - r.y));
@@ -1239,6 +1297,7 @@ impl App {
                 if let Some((i, dx, dy)) = self.drag {
                     if i >= 4 {
                         self.extras.drag(i - 4, p, dx, dy, &mut self.cfg);
+                        self.extras.place_group(&self.cfg, i, &mut self.widgets);
                         self.guides.update(&self.cfg, i);
                         return;
                     }
@@ -1252,7 +1311,7 @@ impl App {
                         self.cfg.panels[i] = r;
                         self.extras.moved(&mut self.cfg, i);
                         self.guides.update(&self.cfg, i);
-                        self.widgets[i].place(r, HWND_TOP);
+                        self.extras.place_group(&self.cfg, i, &mut self.widgets);
                     }
                 }
             }
@@ -1366,6 +1425,8 @@ impl App {
             sound.enabled = self.cfg.audio && !suspend && self.cfg.panel_mode != PanelMode::Stock;
         }
         if paused {
+            self.extras.hide_details();
+            self.player.hide();
             if !suspend || self.extras.game_hud(&self.cfg) || self.cfg.extra[14] {
                 if !suspend {
                     let _ = self.music.tick();
@@ -1394,13 +1455,16 @@ impl App {
             self.paused = false;
             self.repaint();
         }
+        if self.schedule.check(&self.cfg, &self.widgets) {
+            self.repaint();
+        }
         let (refresh, events) = draw::events::tick();
         for message in events {
             self.notify(&message);
         }
         if self.minute != now || refresh {
             self.minute = now;
-            self.render(0)
+            self.schedule.mark(0);
         }
         if let Ok(stats) = self.metrics.try_recv() {
             for (index, (name, value, level)) in [
@@ -1422,9 +1486,12 @@ impl App {
                 }
             }
             self.dock.speed(stats.network);
+            self.dock.temperatures(stats.cpu_c, stats.gpu_c);
+            self.others
+                .each(|d| d.temperatures(stats.cpu_c, stats.gpu_c));
             self.extras.metrics();
             self.stats = stats;
-            self.render(1);
+            self.schedule.mark(1);
         }
         let track = self.music.track.key.clone();
         let changed = self.music.tick();
@@ -1437,7 +1504,11 @@ impl App {
                     self.toast.track(&self.fonts, &self.music.track);
                 }
             }
-            self.render(3)
+            if self.music.track.key != track && !self.schedule.covered[3] {
+                self.render(3);
+            } else {
+                self.schedule.mark(3);
+            }
         }
         if self.cfg.accent == 4 && Instant::now() >= self.poll_wall {
             self.poll_wall = Instant::now() + crate::palette::wallpaper_interval();
@@ -1456,9 +1527,34 @@ impl App {
                 && self.weather.value.is_some()
                 && draw::weather_animate(self.widgets[2].hwnd))
         {
-            self.render(2)
+            self.schedule.mark(2);
+        }
+        for i in 0..4 {
+            if self.schedule.ready(&self.cfg, i) {
+                self.render(i);
+            }
+        }
+        if self.extras.hidden(&self.cfg, 3)
+            || (self.drag.is_some() && self.pressed.is_none())
+            || !self.cfg.expand_player
+        {
+            self.player.hide();
+        } else {
+            self.player.update(
+                self.cfg.panels[3],
+                &self.fonts,
+                &self.music.track,
+                &self.cfg,
+            );
         }
         let front = desktop(unsafe { GetForegroundWindow() }) || self.front > Instant::now();
+        self.extras.details(
+            &self.cfg,
+            &self.fonts,
+            &self.stats,
+            &self.widgets,
+            self.drag.is_some(),
+        );
         self.extras.tick(
             &mut self.cfg,
             &self.fonts,
@@ -1578,6 +1674,8 @@ pub fn run(smoke: bool) -> bool {
                 if !app.paused
                     && app.cfg.animations
                     && app.cfg.audio
+                    && app.cfg.player_bars
+                    && !app.schedule.covered[3]
                     && !app.extras.hidden(&app.cfg, 3)
                     && app.music.track.playing
                     && app.music.track.lines.is_none()
@@ -1586,6 +1684,21 @@ pub fn run(smoke: bool) -> bool {
                     && draw::player_levels(&levels)
                 {
                     app.draw_card(3, false);
+                }
+                if !app.paused
+                    && app.cfg.animations
+                    && app.cfg.theme_flow
+                    && app.cfg.theme_edge
+                    && app.edge_tick.elapsed() >= Duration::from_millis(32)
+                {
+                    app.edge_tick = Instant::now();
+                    let t = started.elapsed().as_secs_f32() / 6.;
+                    for (i, w) in app.widgets.iter_mut().enumerate() {
+                        if !app.schedule.covered[i] && !app.extras.hidden(&app.cfg, i) {
+                            w.flow(t, app.cfg.column_edges(i));
+                        }
+                    }
+                    app.extras.flow(&app.cfg, t);
                 }
                 let switching = app.switcher.tick(&app.fonts);
                 let active = app
@@ -1603,6 +1716,7 @@ pub fn run(smoke: bool) -> bool {
                             | app.indicators.animate()
                             | app.desktop.animate()
                             | app.workspace.animate()
+                            | app.player.animate()
                             | app.animate_cards()
                             | app.dock.animate(&app.fonts)
                             | app.osd.tick(

@@ -152,6 +152,9 @@ struct Transition {
 }
 pub struct Motion {
     effects: bool,
+    pub zoom: bool,
+    pressed: Option<usize>,
+    compression: Vec<f32>,
     transition: Option<Transition>,
     colors: Vec<[u8; 3]>,
     cursor: Option<f32>,
@@ -175,6 +178,9 @@ impl Motion {
             height: 48.,
             plate: None,
             effects: true,
+            zoom: true,
+            pressed: None,
+            compression: Vec::new(),
             target: None,
             levels: Vec::new(),
             last: std::time::Instant::now(),
@@ -262,6 +268,19 @@ impl Motion {
         }
         moving
     }
+    pub fn press(&mut self, slot: Option<usize>) {
+        self.pressed = slot;
+    }
+    fn pressure(&self, i: usize) -> f32 {
+        self.compression.get(i).copied().unwrap_or_default()
+    }
+    fn zoom_level(&self, i: usize) -> f32 {
+        if self.effects && self.zoom {
+            self.level(i)
+        } else {
+            0.
+        }
+    }
     pub fn launch(&mut self, slot: usize) {
         if self.effects && crate::ui::animations_enabled() {
             self.pulse = Some((slot, std::time::Instant::now()));
@@ -277,6 +296,22 @@ impl Motion {
         self.last = now;
         self.levels.resize(count + 2, 0.);
         let mut moving = false;
+        self.compression.resize(count + 2, 0.);
+        for (i, v) in self.compression.iter_mut().enumerate() {
+            let goal = if animate && self.pressed == Some(i) && hover == Some(i) {
+                1.
+            } else {
+                0.
+            };
+            if *v != goal {
+                *v = if !animate || (*v - goal).abs() < 0.01 {
+                    goal
+                } else {
+                    *v + (goal - *v) * (1. - (-dt * 39.).exp())
+                };
+                moving = true;
+            }
+        }
         for (i, v) in self.levels.iter_mut().enumerate() {
             let goal = match hover {
                 Some(j) if j == i => 1.,
@@ -352,6 +387,21 @@ fn dock_motion_respects_reduced_motion() {
     assert_eq!((m.level(2), m.level(3)), (1., 0.));
 }
 pub fn dock(fonts: &Fonts, apps: &[App], motion: &mut Motion, open: bool) -> Pixmap {
+    paint_dock(
+        fonts,
+        apps,
+        motion,
+        open,
+        crate::dock_apps::badges_enabled(),
+    )
+}
+fn paint_dock(
+    fonts: &Fonts,
+    apps: &[App],
+    motion: &mut Motion,
+    open: bool,
+    show_badges: bool,
+) -> Pixmap {
     let width = 108 + motion.pitch as u32 * apps.len() as u32;
     if motion.colors.len() != apps.len() {
         motion.colors = apps.iter().map(|a| accent(a.icon.as_ref())).collect();
@@ -367,7 +417,7 @@ pub fn dock(fonts: &Fonts, apps: &[App], motion: &mut Motion, open: bool) -> Pix
     let t = Transform::identity();
     let k = motion.level(0);
     highlight(&mut b, 32., 38., if open { 1. } else { k });
-    let zoom = if motion.effects { 0.12 * k } else { 0. };
+    let zoom = 0.14 * motion.zoom_level(0) - 0.16 * motion.pressure(0);
     let win = Transform::from_scale(1. + zoom, 1. + zoom).post_translate(-32. * zoom, -38. * zoom);
     let paint = gradient(
         20.,
@@ -384,7 +434,7 @@ pub fn dock(fonts: &Fonts, apps: &[App], motion: &mut Motion, open: bool) -> Pix
 
     let k = motion.level(1);
     highlight(&mut b, 76., 38., k);
-    let zoom = if motion.effects { 0.12 * k } else { 0. };
+    let zoom = 0.14 * motion.zoom_level(1) - 0.16 * motion.pressure(1);
     let lift = Transform::from_scale(1. + zoom, 1. + zoom).post_translate(-76. * zoom, -38. * zoom);
     let ink = solid(PALE);
     line(
@@ -433,14 +483,17 @@ pub fn dock(fonts: &Fonts, apps: &[App], motion: &mut Motion, open: bool) -> Pix
         let k = motion.level(i + 2);
         let pulse = motion.bounce(i + 2);
         highlight(&mut b, x, 38., if app.active { 0.63 + 0.37 * k } else { k });
-        let zoom = if motion.effects { k } else { 0. };
-        let y = 23. - 1.8 * zoom - 1.6 * pulse;
+        let zoom = motion.zoom_level(i + 2);
+        let press = motion.pressure(i + 2);
+        let y = 23. - 1.8 * zoom - 1.2 * pulse + 1.6 * press;
         let intensity = if app.active { 0.58 + 0.42 * k } else { k };
         if intensity > 0.01 {
             glow(&mut b, x, y, motion.colors[i], intensity);
         }
         if let Some(icon) = &app.icon {
-            let size = (32. + zoom * 4. + pulse * 3.5).min(motion.pitch - 1.)
+            let size = (32. + zoom * 5. + pulse * 3.5 - press * 5.)
+                .min(motion.pitch - 1.)
+                .min(38.)
                 - inset
                 - 8. * (1. - opacity);
             let scale = Transform::from_scale(size / 32., size / 32.)
@@ -500,7 +553,7 @@ pub fn dock(fonts: &Fonts, apps: &[App], motion: &mut Motion, open: bool) -> Pix
             indicator(&mut b, x, false, inset, 1.);
         }
         // A neutral lavender count represents grouped windows, not unread items.
-        let alert = app.notifications > 0;
+        let alert = show_badges && app.notifications > 0;
         let count = if alert {
             app.notifications as usize
         } else {
@@ -540,6 +593,117 @@ pub fn dock(fonts: &Fonts, apps: &[App], motion: &mut Motion, open: bool) -> Pix
     b
 }
 
+#[test]
+fn dock_preview_effects() {
+    let f = Fonts::load().unwrap();
+    let mut apps: Vec<_> = (0..4).map(crate::dock_apps::test_pin).collect();
+    for (i, a) in apps.iter_mut().enumerate() {
+        let mut p = Pixmap::new(32, 32).unwrap();
+        fill(
+            &mut p,
+            &round(1., 1., 30., 30., 8.),
+            &gradient(
+                0.,
+                0.,
+                32.,
+                32.,
+                &[[ICE, LILAC, PINK, ICE][i], [76, 43, 122, 255]],
+            ),
+            Transform::identity(),
+        );
+        text(
+            &mut p,
+            &f.semibold,
+            ["A", "B", "C", "D"][i],
+            (16., 16.),
+            18.,
+            0.,
+            WHITE,
+        );
+        a.icon = Some(p);
+    }
+    apps[0].active = true;
+    apps[2].notifications = 13;
+    let mut m = Motion::new();
+    m.activity(&apps, false, false);
+    let mut out = Pixmap::new(378, 144).unwrap();
+    let mut previous = None;
+    for i in 0..3 {
+        m.advance(None, apps.len(), false);
+        if i > 0 {
+            m.levels[3] = 1.;
+        }
+        if i == 2 {
+            m.compression[3] = 1.;
+        }
+        let frame = paint_dock(&f, &apps, &mut m, false, true);
+        let without = paint_dock(&f, &apps, &mut m, false, false);
+        assert!(frame.data() != without.data());
+        assert!(previous
+            .as_ref()
+            .is_none_or(|p: &Pixmap| p.data() != frame.data()));
+        let temp = thermal(
+            &f,
+            if i == 0 {
+                [None, None]
+            } else {
+                [Some(57), Some(64)]
+            },
+        );
+        out.draw_pixmap(
+            0,
+            i * 48,
+            frame.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+        out.draw_pixmap(
+            292,
+            i * 48,
+            temp.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+        previous = Some(frame);
+    }
+    if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
+        out.save_png(std::path::PathBuf::from(dir).join("dock-effects.png"))
+            .unwrap();
+    }
+}
+pub fn thermal(fonts: &Fonts, values: [Option<i32>; 2]) -> Pixmap {
+    let mut b = plate(82, 46.);
+    for (i, value) in values.into_iter().enumerate() {
+        let y = 16. + i as f32 * 16.;
+        text(
+            &mut b,
+            &fonts.semibold,
+            ["CPU", "GPU"][i],
+            (22., y),
+            11.,
+            0.,
+            [ICE, LILAC][i],
+        );
+        let s = value.map_or_else(|| "—".to_owned(), |v| format!("{v}°"));
+        text(&mut b, &fonts.semibold, &s, (57., y), 13., 0., WHITE);
+    }
+    b
+}
+#[test]
+fn pressure_is_local_and_released() {
+    let mut m = Motion::new();
+    m.press(Some(2));
+    m.last -= std::time::Duration::from_millis(12);
+    assert!(m.advance(Some(2), 2, true));
+    assert!(m.pressure(2) > 0. && m.pressure(3) == 0.);
+    m.zoom = false;
+    assert_eq!(m.zoom_level(2), 0.);
+    m.press(None);
+    m.advance(None, 2, false);
+    assert_eq!(m.pressure(2), 0.);
+}
 pub fn tray(
     fonts: &Fonts,
     hover: Option<usize>,

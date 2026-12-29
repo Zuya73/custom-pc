@@ -227,3 +227,182 @@ pub(super) fn rain(fonts: &Fonts, b: &mut Pixmap, f: &Forecast, offline: bool) {
         }
     }
 }
+
+const LABELS: [&str; 4] = ["CPU", "GPU", "RAM", "VRAM"];
+const TINT: [Ink; 4] = [ICE, LILAC, PINK, [237, 173, 255, 255]];
+fn tick(b: &mut Pixmap, t: Transform, x: f32, ratio: f32, start: f32, ink: Ink) {
+    let a = (144. + 252. * ratio).to_radians();
+    let (dy, dx) = a.sin_cos();
+    let mut p = PathBuilder::new();
+    p.move_to(x + start * dx, 66. + start * dy);
+    p.line_to(x + 40. * dx, 66. + 40. * dy);
+    line(
+        b,
+        &p.finish().unwrap(),
+        &solid(ink),
+        if start < 34. { 2.4 } else { 1.5 },
+        t,
+    );
+}
+fn metric(n: usize, order: u8) -> usize {
+    (n + usize::from(order)) % 4
+}
+
+pub(super) fn overview(f: &Fonts, b: &mut Pixmap, s: &crate::metrics::Snapshot) {
+    use crate::metrics::gb;
+    let z = b.width() as f32 / 412.;
+    let t = Transform::from_scale(z, b.height() as f32 / 154.);
+    let label = |b: &mut Pixmap, txt: &str, x: f32, y: f32, size: f32, c| {
+        text(b, &f.semibold, txt, (x * z, y * z), size * z, 0., c)
+    };
+    let load = s.loads();
+    let memo = |m: crate::metrics::Memory| format!("{} / {} ГБ", gb(m.used), gb(m.total));
+    let detail = [
+        s.ghz.map(|v| format!("{v:.2} ГГц").replace('.', ",")),
+        s.gpu_clock.map(|v| format!("{v} МГц")),
+        s.ram.map(memo),
+        s.vram.map(memo),
+    ];
+    let temps = [s.cpu_c, s.gpu_c, s.ram_c, None];
+    for n in 0..4 {
+        let j = metric(n, f.options.metric_order);
+        let value = load[j].map_or_else(|| "—".into(), |v| format!("{v}%"));
+        let temp = temps[j].map(|v| format!("{v} °C"));
+        let info = detail[j].as_deref().unwrap_or("—");
+        let ink = TINT[j];
+        if f.options.gauge {
+            let x = 65. + 94. * n as f32;
+            circle(b, x, 66., 42., [10, 7, 23, 165], t);
+            circle(b, x, 66., 32., [125, 94, 194, 44], t);
+            for k in 0..=30 {
+                tick(
+                    b,
+                    t,
+                    x,
+                    k as f32 / 30.,
+                    if k % 5 == 0 { 32. } else { 36. },
+                    if k >= 26 {
+                        [255, 92, 134, 165]
+                    } else {
+                        [191, 158, 246, 95]
+                    },
+                );
+            }
+            label(b, LABELS[j], x, 52., 12., ink);
+            label(
+                b,
+                &value,
+                x,
+                75.,
+                if value.len() > 3 { 20. } else { 24. },
+                WHITE,
+            );
+            label(
+                b,
+                temp.as_deref().unwrap_or(info),
+                x,
+                121.,
+                if temp.is_some() { 16. } else { 12. },
+                PALE,
+            );
+        } else {
+            let y = 25. + 32. * n as f32;
+            circle(b, 29., y + 4., 3.2, ink, t);
+            label(b, LABELS[j], 66., y + 4., 16., WHITE);
+            label(
+                b,
+                info,
+                if j == 3 { 209. } else { 172. },
+                y,
+                if info.chars().count() > 14 { 12. } else { 14. },
+                PALE,
+            );
+            if j < 3 {
+                label(b, temp.as_deref().unwrap_or("—"), 278., y, 14., ink)
+            }
+            label(b, &value, 352., y + 4., 18., WHITE);
+            fill(
+                b,
+                &round(108., y + 10., 201., 4., 2.),
+                &solid([159, 126, 187, 72]),
+                t,
+            );
+        }
+    }
+}
+pub(super) fn bars(b: &mut Pixmap, values: [f32; 4], order: u8, gauge: bool) {
+    let t = Transform::from_scale(b.width() as f32 / 412., b.height() as f32 / 154.);
+    for n in 0..4 {
+        let j = metric(n, order);
+        let value = values[j].clamp(0., 100.);
+        if value <= 0. {
+            continue;
+        }
+        let ink = TINT[j];
+        if gauge {
+            let x = 65. + 94. * n as f32;
+            for k in 0..=(value * 0.3).round() as usize {
+                tick(
+                    b,
+                    t,
+                    x,
+                    k as f32 / 30.,
+                    if k % 5 == 0 { 32. } else { 36. },
+                    if k >= 26 { [255, 69, 105, 255] } else { ink },
+                );
+            }
+            tick(b, t, x, value / 100., 30., WHITE);
+        } else {
+            let mut dim = ink;
+            dim[3] = 145;
+            let w = (2.01 * value).max(4.);
+            fill(
+                b,
+                &round(108., 35. + 32. * n as f32, w, 4., 2.),
+                &gradient(108., 0., w, 0., &[dim, ink]),
+                t,
+            );
+        }
+    }
+}
+pub(super) fn loads(f: &Fonts, b: &mut Pixmap, s: &crate::metrics::Snapshot) {
+    let z = b.width() as f32 / 412.;
+    let t = Transform::from_scale(z, b.height() as f32 / 154.);
+    let label = |b: &mut Pixmap, txt: &str, x: f32, y: f32, size: f32, c| {
+        text(b, &f.semibold, txt, (x * z, y * z), size * z, 0., c)
+    };
+    label(b, "Загрузка", 64., 21., 13., PALE);
+    label(b, "Последние 60 с", 203., 21., 13., LILAC);
+    label(b, "Сейчас", 354., 21., 13., PALE);
+    let loads = s.loads();
+    for n in 0..4 {
+        let j = metric(n, f.options.metric_order);
+        let y = 45. + 27. * n as f32;
+        label(b, LABELS[j], 59., y, 14., TINT[j]);
+        label(
+            b,
+            &loads[j].map_or_else(|| "—".into(), |v| format!("{v}%")),
+            354.,
+            y,
+            15.,
+            WHITE,
+        );
+        fill(
+            b,
+            &round(101., y - 11., 208., 22., 6.),
+            &solid([100, 75, 129, 55]),
+            t,
+        );
+        for (p, sample) in s.history.iter().enumerate() {
+            if let Some(v) = sample[j] {
+                let h = 2. + 0.15 * v as f32;
+                fill(
+                    b,
+                    &round(106. + 6.7 * p as f32, y + 8. - h, 4.2, h, 2.),
+                    &solid(TINT[j]),
+                    t,
+                );
+            }
+        }
+    }
+}

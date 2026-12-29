@@ -255,6 +255,7 @@ pub struct Launcher {
     selected: usize,
     pins: usize,
     group: usize,
+    pub dock_group: usize,
     dragging: bool,
     magnification: [f32; 6],
     frame: Instant,
@@ -373,6 +374,7 @@ impl Launcher {
             selected: 0,
             pins: 0,
             group: 0,
+            dock_group: 0,
             dragging: false,
             magnification: [0.; 6],
             frame: Instant::now(),
@@ -690,7 +692,15 @@ impl Launcher {
             mouse.and_then(|(x, y)| self.pin(x, y).map(|_| ((x - 30).max(0) / 108) as usize));
         let mut changed = false;
         for (i, v) in self.magnification.iter_mut().enumerate() {
-            let goal = if enabled && slot == Some(i) { 1. } else { 0. };
+            let goal = if enabled && slot == Some(i) {
+                if self.dragging {
+                    -0.45
+                } else {
+                    1.
+                }
+            } else {
+                0.
+            };
             if *v != goal {
                 *v = if !enabled || (*v - goal).abs() < 0.008 {
                     goal
@@ -918,7 +928,15 @@ impl Launcher {
             stroke(&mut b, &[(645., 52.), (655., 42.)], c);
         }
         let top = if self.query.is_empty() && !apps.is_empty() {
-            label(&mut b, fonts, "На панели", (32, 106, 140), 16., WHITE);
+            label(&mut b, fonts, "Закрепления", (32, 96, 142), 15., WHITE);
+            label(
+                &mut b,
+                fonts,
+                "ПКМ: группа на панель",
+                (32, 115, 145),
+                11.,
+                PALE,
+            );
 
             let members: Vec<_> = apps
                 .iter()
@@ -965,6 +983,14 @@ impl Launcher {
                         T,
                     );
                 }
+                if self.dock_group == i {
+                    fill(
+                        &mut b,
+                        &round(x as f32 + 46., 243., 32., 2., 1.),
+                        &gradient(x as f32 + 46., 243., 32., 0., &[LILAC, PINK]),
+                        T,
+                    );
+                }
                 let caption = if self.dragging && i == 0 {
                     "Без группы"
                 } else {
@@ -1001,7 +1027,7 @@ impl Launcher {
                 let hot = hit(Hit::Pin(j), [x, 128, 104, 81]);
                 tile(&mut b, [x, 128, 104, 81], hot, false);
                 let zoom = self.magnification[slot];
-                if let Some(img) = a.icon.as_ref().filter(|_| zoom > 0.) {
+                if let Some(img) = a.icon.as_ref().filter(|_| zoom.abs() > 0.001) {
                     let size = 32. + zoom * 7.;
                     let transform = Transform::from_scale(
                         size / img.width() as f32,

@@ -30,6 +30,7 @@ use windows::{
 };
 use windows_sys::{core::w, Win32::UI::WindowsAndMessaging::*};
 struct Frame {
+    geometry: crate::visualizer::Geometry,
     levels: Levels,
     palette: [Ink; 5],
     gain: f32,
@@ -41,6 +42,7 @@ struct Frame {
 impl Frame {
     fn new(levels: &Levels, c: &Settings, phase: f32, alpha: u8) -> Self {
         Self {
+            geometry: crate::visualizer::Geometry::new(c),
             levels: *levels,
             palette: crate::visualizer::stops(c, phase, levels),
             gain: c.sensitivity.clamp(50, 200) as f32 / 100.,
@@ -55,8 +57,7 @@ impl Frame {
         let blank = D2D1_COLOR_F::default();
         ctx.Clear(Some(&blank));
         let brush = ctx.CreateSolidColorBrush(&blank, None)?;
-        let half = (width / 12).max(1);
-        let margin = (width - half * 12) / 2;
+        let (half, margin, step, radius) = self.geometry.layout(width);
         let count = if self.mode == 2 { half * 2 } else { half };
         let last = self.levels.len() - 1;
         let sample = |i: usize| {
@@ -91,7 +92,7 @@ impl Frame {
                 b: color(2),
                 a: self.alpha,
             };
-            let x = margin + (if self.mode == 2 { i } else { half + i }) * 6 + 3;
+            let x = margin + (if self.mode == 2 { i } else { half + i }) * step + step / 2;
             let draw = |center: i32, y: f32, h: f32, r: f32, opacity: f32| {
                 let x = (offset.x + center) as f32;
                 let y = offset.y as f32 + y;
@@ -163,8 +164,21 @@ impl Frame {
                         draw(side, 51. - height * p, 0., 1.45, 1. - 0.68 * p);
                     }
                 } else {
-                    draw(side, 51. - height, height, 2.55, 0.12);
-                    draw(side, 51. - height, height, 1.58, 0.94);
+                    let shift = (radius - 2.).max(0.).min(height * 0.5);
+                    draw(
+                        side,
+                        51. - height + shift,
+                        height - 2. * shift,
+                        radius + 1.,
+                        0.12,
+                    );
+                    draw(
+                        side,
+                        51. - height + shift,
+                        height - 2. * shift,
+                        radius,
+                        0.94,
+                    );
                 }
             }
             previous = height;

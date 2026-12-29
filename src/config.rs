@@ -1,4 +1,15 @@
 use serde::{Deserialize, Serialize};
+#[path = "cards_layout.rs"]
+mod cards_layout;
+fn base_colors() -> [[u8; 3]; 3] {
+    [[149, 173, 255], [179, 142, 255], [255, 87, 187]]
+}
+fn base_surface() -> [u8; 3] {
+    [25, 15, 37]
+}
+fn base_text() -> [u8; 3] {
+    [255; 3]
+}
 use std::fs;
 use std::path::PathBuf;
 
@@ -122,6 +133,68 @@ fn game_key(path: &str) -> String {
 }
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Settings {
+    #[serde(default)]
+    pub favorites: Vec<String>,
+    #[serde(default = "enabled")]
+    pub dock_zoom: bool,
+    #[serde(default)]
+    pub dock_temps: bool,
+    #[serde(default = "enabled")]
+    pub dock_badges: bool,
+    #[serde(default)]
+    pub dock_set: u8,
+    #[serde(default = "full")]
+    pub start_scale: u8,
+    #[serde(default)]
+    pub start_side: u8,
+    #[serde(default)]
+    pub widget_scale: [u8; 19],
+    #[serde(default)]
+    pub column: [bool; 19],
+    #[serde(default)]
+    pub widget_details: bool,
+    #[serde(default)]
+    pub gauge: bool,
+    #[serde(default)]
+    pub metric_order: u8,
+    #[serde(default)]
+    pub widget_interval: [u8; 19],
+    #[serde(default = "enabled")]
+    pub pause_covered: bool,
+    #[serde(default)]
+    pub adaptive_contrast: bool,
+    #[serde(default = "base_colors")]
+    pub theme_colors: [[u8; 3]; 3],
+    #[serde(default)]
+    pub theme_override: bool,
+    #[serde(default)]
+    pub theme_target: u8,
+    #[serde(default = "base_surface")]
+    pub theme_surface: [u8; 3],
+    #[serde(default = "base_text")]
+    pub theme_text: [u8; 3],
+    #[serde(default)]
+    pub theme_shadow: u8,
+    #[serde(default = "enabled")]
+    pub theme_edge: bool,
+    #[serde(default)]
+    pub theme_flow: bool,
+    #[serde(default)]
+    pub spectrum_count: u16,
+    #[serde(default)]
+    pub spectrum_width: u8,
+    #[serde(default)]
+    pub spectrum_gap: u8,
+    #[serde(default)]
+    pub spectrum_color: bool,
+    #[serde(default = "default_color")]
+    pub spectrum_rgb: [u8; 3],
+    #[serde(default)]
+    pub cover_blur: bool,
+    #[serde(default = "enabled")]
+    pub player_bars: bool,
+    #[serde(default = "enabled")]
+    pub expand_player: bool,
     #[serde(default)]
     pub clock_12h: bool,
     #[serde(default)]
@@ -263,6 +336,37 @@ pub struct Settings {
 impl Settings {
     pub fn new(area: Rect) -> Self {
         let mut s = Settings {
+            favorites: Vec::new(),
+            dock_zoom: true,
+            dock_temps: false,
+            dock_badges: true,
+            dock_set: 0,
+            start_scale: 100,
+            start_side: 0,
+            widget_scale: [0; 19],
+            column: [false; 19],
+            widget_details: false,
+            gauge: false,
+            metric_order: 0,
+            widget_interval: [0; 19],
+            pause_covered: true,
+            adaptive_contrast: false,
+            theme_colors: base_colors(),
+            theme_override: false,
+            theme_target: 0,
+            theme_surface: base_surface(),
+            theme_text: [255; 3],
+            theme_shadow: 0,
+            theme_edge: true,
+            theme_flow: false,
+            spectrum_count: 0,
+            spectrum_width: 0,
+            spectrum_gap: 0,
+            spectrum_color: false,
+            spectrum_rgb: default_color(),
+            cover_blur: false,
+            player_bars: true,
+            expand_player: true,
             clock_12h: false,
             short_date: false,
             relative_days: false,
@@ -397,6 +501,22 @@ impl Settings {
         Some(s)
     }
     fn normalize(&mut self, area: Rect) {
+        self.favorites.truncate(64);
+        self.dock_set = self.dock_set.min(4);
+        self.start_side = self.start_side.min(2);
+        self.start_scale = self.start_scale.clamp(80, 120);
+        self.metric_order = self.metric_order.min(3);
+        self.theme_target = self.theme_target.min(4);
+        self.theme_shadow = self.theme_shadow.min(100);
+        self.spectrum_count = self.spectrum_count.min(512);
+        self.spectrum_width = self.spectrum_width.min(12);
+        self.spectrum_gap = self.spectrum_gap.min(20);
+        for i in 0..19 {
+            if self.widget_scale[i] != 0 {
+                self.widget_scale[i] = self.widget_scale[i].clamp(65, 150);
+            }
+            self.widget_interval[i] = self.widget_interval[i].min(60);
+        }
         self.sound_volume = self.sound_volume.min(100);
         for i in 0..19 {
             self.stacks[i] = self.stacks[i].min(4);
@@ -475,6 +595,7 @@ impl Settings {
             let gap = (self.scale * 3 + 50) / 100;
             for (i, p) in main.chain(extra) {
                 if i == index
+                    || (self.column[i] && self.column.get(index) == Some(&true))
                     || (self.stacks[i] != 0 && self.stacks.get(index) == Some(&self.stacks[i]))
                     || p.x >= work.right()
                     || p.y >= work.bottom()
@@ -597,7 +718,8 @@ impl Settings {
                 }
             })
         };
-        self.resize_in(scale, areas, align)
+        self.resize_in(scale, areas, align);
+        self.arrange_cards(area);
     }
     fn resize_in(&mut self, scale: i32, areas: [Rect; 4], align: bool) {
         let area = areas[0];

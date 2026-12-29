@@ -1,0 +1,462 @@
+//! Expanded view of the existing local player session. Controls still go
+//! through Music::press, including its feature mask and track-bound seek.
+use crate::{
+    config::{Rect, Settings},
+    draw::{self, Fonts, ICE, LILAC, PALE, PINK, WHITE},
+    layer::{self, Layer},
+    music::{Music, Track},
+};
+use std::time::Instant;
+use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
+use windows_sys::Win32::{
+    Foundation::{HWND, POINT},
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+const HEIGHT: i32 = 283;
+const OFFSET: i32 = 124;
+
+// A tiny box-filtered image with bilinear reconstruction keeps the blur cost
+// independent of the screen resolution. Clip to the inset of the real card.
+pub(crate) fn backdrop(b: &mut Pixmap, album: &Pixmap, radius: f32) {
+    let mut tiny = Pixmap::new(10, 6).unwrap();
+    let w = album.width();
+    let h = album.height();
+    for y in 0..6 {
+        for x in 0..10 {
+            let mut s = [0u32; 3];
+            for v in 0..5 {
+                for u in 0..5 {
+                    let c = album
+                        .pixel(
+                            ((x * 5 + u) * w / 50).min(w - 1),
+                            ((y * 5 + v) * h / 30).min(h - 1),
+                        )
+                        .unwrap();
+                    s[0] += c.red() as u32;
+                    s[1] += c.green() as u32;
+                    s[2] += c.blue() as u32;
+                }
+            }
+            let rgb = s.map(|n| ((n + 12) / 25) as u8);
+            tiny.pixels_mut()[(y * 10 + x) as usize] =
+                tiny_skia::PremultipliedColorU8::from_rgba(rgb[0], rgb[1], rgb[2], 255).unwrap();
+        }
+    }
+    let sx = b.width() as f32 / 412.;
+    let sy = b.height() as f32;
+    let mut mask = tiny_skia::Mask::new(b.width(), b.height()).unwrap();
+    let inset = 6. * sx;
+    let path = draw::round(
+        inset,
+        inset,
+        b.width() as f32 - 2. * inset,
+        sy - 2. * inset,
+        radius * sx,
+    );
+    mask.fill_path(
+        &path,
+        tiny_skia::FillRule::Winding,
+        true,
+        Transform::identity(),
+    );
+    b.draw_pixmap(
+        0,
+        0,
+        tiny.as_ref(),
+        &PixmapPaint {
+            opacity: 0.23,
+            quality: FilterQuality::Bilinear,
+            ..Default::default()
+        },
+        Transform::from_scale(b.width() as f32 / 10., sy / 6.),
+        Some(&mask),
+    );
+}
+fn paint(f: &Fonts, m: &Track, s: &Settings, hot: Option<usize>) -> Pixmap {
+    let mut b = Pixmap::new(412, HEIGHT as u32).unwrap();
+    let t = Transform::identity();
+    let card = draw::round(4., 4., 404., (HEIGHT - 8) as f32, 18.);
+    draw::fill(
+        &mut b,
+        &card,
+        &draw::gradient(0., 0., 412., 280., &[[43, 25, 61, 255], [14, 10, 26, 255]]),
+        t,
+    );
+    if s.cover_blur && !s.hide_cover {
+        if let Some(album) = &m.cover {
+            backdrop(&mut b, album, 17.);
+        }
+    }
+    draw::line(&mut b, &card, &draw::edge(412., 280.), 1.5, t);
+    let with_cover = !s.hide_cover && m.cover.is_some();
+    if let Some(art) = m.cover.as_ref().filter(|_| with_cover) {
+        let zoom = 132. / art.width() as f32;
+        let mut mask = tiny_skia::Mask::new(412, HEIGHT as u32).unwrap();
+        mask.fill_path(
+            &draw::round(22., 27., 132., 132., 12.),
+            tiny_skia::FillRule::Winding,
+            true,
+            t,
+        );
+        b.draw_pixmap(
+            0,
+            0,
+            art.as_ref().as_ref(),
+            &PixmapPaint {
+                quality: FilterQuality::Bicubic,
+                ..Default::default()
+            },
+            Transform::from_translate(22., 27.).pre_scale(zoom, zoom),
+            Some(&mask),
+        );
+    }
+    let center = if with_cover { 275. } else { 206. };
+    let width = if with_cover { 206. } else { 324. };
+    let label = |b: &mut Pixmap, txt: &str, y: f32, size: f32, color| {
+        let mut value = String::new();
+        let mut left = width;
+        for c in txt.chars().filter(|c| !c.is_control()) {
+            left -= draw::advance(&f.semibold, c, size);
+            if left < size {
+                value.push('…');
+                break;
+            }
+            value.push(c)
+        }
+        draw::text(b, &f.semibold, &value, (center, y), size, 0., color)
+    };
+    label(&mut b, "Я Н Д Е К С   М У З Ы К А", 31., 10., PINK);
+    label(
+        &mut b,
+        if m.title.is_empty() {
+            "Яндекс Музыка"
+        } else {
+            &m.title
+        },
+        65.,
+        21.,
+        WHITE,
+    );
+    label(
+        &mut b,
+        if m.mask == 0 {
+            "Открой вкладку в Chrome"
+        } else if m.artist.is_empty() {
+            "Моя волна"
+        } else {
+            &m.artist
+        },
+        94.,
+        14.,
+        PALE,
+    );
+    if m.accent.is_some() {
+        draw::fill(
+            &mut b,
+            &draw::round(center - 96., 119., 192., 34., 12.),
+            &draw::solid(if hot == Some(6) {
+                [114, 82, 160, 230]
+            } else {
+                [74, 50, 100, 206]
+            }),
+            t,
+        );
+        let pinned = m.accent == Some(s.custom_color) && s.accent == 5 && !s.theme_override;
+        label(
+            &mut b,
+            if pinned {
+                "Цвет закреплён"
+            } else {
+                "Закрепить цвет"
+            },
+            136.,
+            14.,
+            if pinned { ICE } else { LILAC },
+        );
+    }
+    draw::text(
+        &mut b,
+        &f.semibold,
+        "×",
+        (386., 24.),
+        22.,
+        0.,
+        if hot == Some(7) { PINK } else { PALE },
+    );
+    if let Some(n) = m.progress {
+        let w = 340. * n.min(1000) as f32 / 1000.;
+        draw::fill(
+            &mut b,
+            &draw::round(36., 183., 340., 5., 2.5),
+            &draw::solid([143, 117, 181, 96]),
+            t,
+        );
+        if w > 0. {
+            draw::fill(
+                &mut b,
+                &draw::round(36., 183., w.max(5.), 5., 2.5),
+                &draw::gradient(36., 0., 340., 0., &[ICE, LILAC, PINK]),
+                t,
+            );
+        }
+        draw::circle(&mut b, 36. + w, 185.5, 4., WHITE, t);
+    }
+    if let Some(i) = hot.filter(|&i| i < 6 && m.mask & (1 << i) != 0) {
+        draw::circle(
+            &mut b,
+            crate::music::BUTTON_X[i] as f32,
+            241.,
+            26.,
+            [178, 138, 244, 105],
+            t,
+        );
+    }
+    draw::player_buttons(
+        &mut b,
+        m,
+        Transform::from_translate(0., OFFSET as f32),
+        false,
+    );
+    b
+}
+fn placement(anchor: Rect, area: Rect) -> Rect {
+    let x = if anchor.x - 424 >= area.x {
+        anchor.x - 424
+    } else {
+        anchor.right() + 12
+    };
+    let r = if x + 412 <= area.right() {
+        Rect::new(x, anchor.y, 412, HEIGHT)
+    } else {
+        Rect::new(
+            anchor.x,
+            if anchor.y - HEIGHT - 8 >= area.y {
+                anchor.y - HEIGHT - 8
+            } else {
+                anchor.bottom() + 8
+            },
+            412,
+            HEIGHT,
+        )
+    };
+    r.fit(area)
+}
+fn contains(r: Rect, p: POINT) -> bool {
+    (r.x..r.right()).contains(&p.x) && (r.y..r.bottom()).contains(&p.y)
+}
+fn hit(x: i32, y: i32, has_cover: bool) -> Option<usize> {
+    let center = if has_cover { 275 } else { 206 };
+    if (370..405).contains(&x) && (7..43).contains(&y) {
+        Some(7)
+    } else if (x - center).abs() <= 96 && (119..153).contains(&y) {
+        Some(6)
+    } else {
+        crate::music::button_at(x, y - OFFSET)
+    }
+}
+#[derive(Default)]
+pub(crate) struct Expanded {
+    layer: Option<Layer>,
+    at: Rect,
+    anchor: Option<Rect>,
+    hot: Option<usize>,
+    last: Option<Track>,
+    colors: Option<([u8; 4], bool, bool, bool)>,
+    image: Option<Pixmap>,
+    fade: Option<(Instant, Pixmap)>,
+}
+impl Expanded {
+    pub fn invalidate(&mut self) {
+        self.anchor = None;
+    }
+    pub fn hide(&mut self) {
+        *self = Self::default();
+    }
+    pub fn owns(&self, h: HWND) -> bool {
+        self.layer.as_ref().is_some_and(|l| l.hwnd == h)
+    }
+    pub fn toggle(&mut self, r: Rect, f: &Fonts, m: &Track, s: &Settings) {
+        if self.layer.is_some() {
+            self.hide();
+            return;
+        }
+        self.layer = Some(Layer::new("Neon · Яндекс Музыка", true));
+        self.update(r, f, m, s)
+    }
+    pub fn click(&mut self, p: POINT, m: &mut Music, s: &mut Settings) -> bool {
+        let x = p.x - self.at.x;
+        let y = p.y - self.at.y;
+        match hit(x, y, !s.hide_cover && m.track.cover.is_some()) {
+            Some(7) => self.hide(),
+            Some(6) => {
+                if let Some(rgb) = m.track.accent {
+                    s.custom_color = rgb;
+                    s.accent = 5;
+                    s.theme_override = false;
+                    self.last = None;
+                    return true;
+                }
+            }
+            _ if (175..=199).contains(&y) => {
+                m.press(x, 85);
+            }
+            _ => {
+                m.press(x, y - OFFSET);
+            }
+        }
+        false
+    }
+    pub fn update(&mut self, anchor: Rect, f: &Fonts, m: &Track, s: &Settings) {
+        if self.layer.is_none() {
+            return;
+        }
+        let p = layer::cursor();
+        if self.last.is_some()
+            && !contains(anchor, p)
+            && !contains(self.at, p)
+            && unsafe {
+                GetAsyncKeyState(VK_LBUTTON as i32) < 0 || GetAsyncKeyState(VK_RBUTTON as i32) < 0
+            }
+        {
+            self.hide();
+            return;
+        }
+        let hot = if contains(self.at, p) && self.owns(unsafe { WindowFromPoint(p) }) {
+            hit(
+                p.x - self.at.x,
+                p.y - self.at.y,
+                !s.hide_cover && m.cover.is_some(),
+            )
+        } else {
+            None
+        };
+        let colors = Some((
+            crate::palette::map(PINK),
+            s.hide_cover,
+            s.cover_blur,
+            s.accent == 5 && m.accent == Some(s.custom_color),
+        ));
+        if self.anchor == Some(anchor)
+            && self.last.as_ref() == Some(m)
+            && hot == self.hot
+            && colors == self.colors
+        {
+            return;
+        }
+        self.anchor = Some(anchor);
+        self.at = placement(anchor, layer::work_for(anchor));
+        self.colors = colors;
+        self.hot = hot;
+        let b = paint(f, m, s, hot);
+        let new_track = self
+            .last
+            .as_ref()
+            .is_some_and(|v| v.key != m.key || v.cover_id != m.cover_id);
+        let opening = self.last.is_none() && s.animations;
+        if new_track && s.animations {
+            self.fade = self.image.take().map(|old| (Instant::now(), old));
+        }
+        let layer = self.layer.as_mut().unwrap();
+        if self.fade.is_none() {
+            layer.upload(self.at, &b, if opening { 24 } else { 255 });
+        }
+        layer.place(self.at, HWND_TOPMOST);
+        if opening {
+            layer.start_fade();
+        }
+        self.last = Some(m.clone());
+        self.image = Some(b);
+    }
+    pub fn animate(&mut self) -> bool {
+        let Some(layer) = self.layer.as_mut() else {
+            return false;
+        };
+        let Some((at, old)) = &self.fade else {
+            return layer.fade();
+        };
+        let Some(b) = &self.image else { return false };
+        let t = (at.elapsed().as_secs_f32() / 0.26).min(1.);
+        let opacity = t * t * (3. - 2. * t);
+        let mut frame = old.clone();
+        frame.draw_pixmap(
+            0,
+            0,
+            b.as_ref(),
+            &PixmapPaint {
+                opacity,
+                ..Default::default()
+            },
+            Transform::identity(),
+            None,
+        );
+        layer.upload(self.at, &frame, 255);
+        if t >= 1. {
+            self.fade = None;
+            return false;
+        }
+        true
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn player_controls_are_aligned() {
+        for (i, x) in crate::music::BUTTON_X.into_iter().enumerate() {
+            assert_eq!(hit(x, 241, true), Some(i));
+        }
+        assert_eq!(hit(386, 22, true), Some(7));
+        assert_eq!(hit(255, 136, true), Some(6));
+        let area = Rect::new(-1920, 0, 1920, 1032);
+        let p = placement(Rect::new(-420, 300, 412, 154), area);
+        assert_eq!(p, p.fit(area));
+        assert!(p.right() <= -420)
+    }
+    #[test]
+    #[ignore = "render a synthetic player"]
+    fn player_image() {
+        let mut cfg = Settings::new(Rect::default());
+        cfg.cover_blur = true;
+        let f = Fonts::load().unwrap();
+        let mut art = Pixmap::new(132, 132).unwrap();
+        draw::fill(
+            &mut art,
+            &draw::round(0., 0., 132., 132., 3.),
+            &draw::gradient(0., 0., 75., 125., &[LILAC, PINK, [27, 8, 66, 255]]),
+            Transform::identity(),
+        );
+        draw::circle(
+            &mut art,
+            66.,
+            59.,
+            36.,
+            [255, 180, 118, 255],
+            Transform::identity(),
+        );
+        for i in 0..10 {
+            let h = ((i * 631) % 47 + 14) as f32;
+            draw::fill(
+                &mut art,
+                &draw::round(i as f32 * 14., 132. - h, 12., h, 0.),
+                &draw::solid([23, 10, 47, 255]),
+                Transform::identity(),
+            );
+        }
+        let m = Track {
+            title: "Ночной экспресс".into(),
+            artist: "Neon Avenue".into(),
+            mask: 127,
+            liked: true,
+            playing: true,
+            accent: Some([214, 94, 153]),
+            cover: Some(std::rc::Rc::new(art)),
+            progress: Some(435),
+            ..Default::default()
+        };
+        let img = paint(&f, &m, &cfg, Some(1));
+        if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
+            img.save_png(std::path::PathBuf::from(dir).join("expanded.png"))
+                .unwrap();
+        }
+    }
+}

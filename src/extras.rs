@@ -29,6 +29,8 @@ mod actions;
 #[path = "card_sample.rs"]
 mod samples;
 pub(crate) use samples::card_sample;
+#[path = "extras_details.rs"]
+mod details;
 #[path = "extras_game.rs"]
 mod game;
 #[path = "extras_monitor.rs"]
@@ -60,15 +62,21 @@ pub struct Extras {
     gaming: game::Gaming,
     press: Option<(usize, POINT, i32, i32)>,
     state: State,
-    fast: Instant,
+    tip: details::Tip,
+    probe_due: Instant,
+    covered: [bool; 15],
+    sample_due: [Instant; 15],
+    waiting: [bool; 15],
+    intervals: [u8; 19],
+    rendered: [Option<Instant>; 15],
+    periodic: [bool; 15],
     placement: Instant,
     front: bool,
     cards: [Option<Layer>; 15],
     dirty: [bool; 15],
     sample: Sample,
     pending: Option<Receiver<Sample>>,
-    next: Instant,
-    local_next: Instant,
+
     enabled: [bool; 15],
     area: Rect,
     low: std::collections::BTreeSet<String>,
@@ -81,15 +89,21 @@ impl Extras {
             gaming: Default::default(),
             press: None,
             state: State::default(),
-            fast: Instant::now(),
+            tip: Default::default(),
+            probe_due: Instant::now(),
+            covered: [false; 15],
+            sample_due: [Instant::now(); 15],
+            waiting: [true; 15],
+            intervals: [0; 19],
+            rendered: [None; 15],
+            periodic: [false; 15],
             placement: Instant::now(),
             front: false,
             cards: std::array::from_fn(|_| None),
             dirty: [true; 15],
             sample: Sample::default(),
             pending: None,
-            next: Instant::now(),
-            local_next: Instant::now(),
+
             enabled: [false; 15],
             area: Rect::default(),
             low: Default::default(),
@@ -101,12 +115,13 @@ impl Extras {
     }
     pub fn repaint(&mut self) {
         self.dirty = [true; 15];
+        self.rendered = [None; 15];
+        self.probe_due = Instant::now();
     }
     pub fn metrics(&mut self) {
-        self.dirty[0] = true;
-        self.dirty[1] = true;
-        self.dirty[4] = true;
-        self.dirty[13] = true;
+        for i in [0, 1, 4, 13] {
+            self.periodic[i] = true
+        }
         self.gaming.sampled = true;
     }
     pub fn down(&mut self, h: HWND, p: POINT, cfg: &Settings) -> Option<(usize, i32, i32)> {
@@ -136,86 +151,82 @@ impl Extras {
             if r != old {
                 cfg.extra_pos[i] = Some(r);
                 self.moved(cfg, i + 4);
-                if let Some(card) = self.cards[i].as_mut() {
-                    card.place(r, HWND_TOP)
-                }
+
                 self.placement = Instant::now();
             }
         }
     }
-    fn poll(&mut self) {
+    fn poll(&mut self, cfg: &Settings) {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(data) => {
-                    self.dirty[12] |= self.sample.processes.rows != data.processes.rows;
-                    self.dirty[0] |= self.sample.ping != data.ping;
-                    self.dirty[6] |= self.sample.games != data.games;
-                    self.dirty[7] |= self.sample.discord != data.discord;
-                    self.dirty[11] |= self.sample.bin != data.bin;
-                    self.dirty[2] |= self.sample.batteries != data.batteries;
+                    self.periodic[12] |= self.sample.processes.rows != data.processes.rows;
+                    self.periodic[0] |= self.sample.ping != data.ping;
+                    self.periodic[6] |= self.sample.games != data.games;
+                    self.periodic[7] |= self.sample.discord != data.discord;
+                    self.periodic[11] |= self.sample.bin != data.bin;
+                    self.periodic[2] |= self.sample.batteries != data.batteries;
                     if self.enabled[2] {
                         update_battery_alerts(&mut self.low, &data.batteries, &mut self.messages);
                     }
-                    self.dirty[3] |= self.sample.downloads != data.downloads;
-                    self.dirty[5] |= self.sample.notes != data.notes;
+                    self.periodic[3] |= self.sample.downloads != data.downloads;
+                    self.periodic[5] |= self.sample.notes != data.notes;
                     self.sample = data;
+                    for i in [0, 2, 3, 5, 6, 7, 11, 12] {
+                        if self.waiting[i] && self.periodic[i] {
+                            self.waiting[i] = false;
+                            self.dirty[i] = true;
+                        }
+                    }
                     self.pending = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => self.pending = None,
                 Err(mpsc::TryRecvError::Empty) => return,
             }
         }
-        let [network, _, battery, downloads, _, notes, steam, discord, _, _, _, bin, processes, _, _] =
-            self.enabled;
         let now = Instant::now();
-        let fast = (network || discord || processes) && now >= self.fast;
-        let local = (downloads || notes || bin) && now >= self.local_next;
-        let remote = (steam || battery) && now >= self.next;
-        if !local && !remote && !fast {
+        let mut due = [false; 15];
+        for i in [0, 2, 3, 5, 6, 7, 11, 12] {
+            if self.enabled[i] && !self.covered[i] && now >= self.sample_due[i] {
+                due[i] = true;
+                let seconds = match cfg.widget_interval[i + 4] {
+                    0 if i == 2 || i == 6 => 30,
+                    0 => 4,
+                    n => n,
+                };
+                self.sample_due[i] = now + Duration::from_secs(u64::from(seconds));
+            }
+        }
+        if !due.contains(&true) {
             return;
-        }
-        if fast {
-            self.fast = now + Duration::from_secs(4);
-        }
-        if remote {
-            self.next = now + Duration::from_secs(30);
-        }
-        if local {
-            self.local_next = now + Duration::from_secs(4);
         }
         let mut sample = self.sample.clone();
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         std::thread::spawn(move || {
-            if remote {
-                if steam {
-                    sample.games = sources::games();
-                }
-                if battery {
-                    sample.batteries = crate::connections::batteries();
-                }
+            if due[6] {
+                sample.games = sources::games();
             }
-            if fast {
-                if processes {
-                    sample.processes.update();
-                }
-                if network {
-                    sample.ping.record(crate::connections::probe());
-                }
-                if discord {
-                    sample.discord = sources::discord();
-                }
+            if due[2] {
+                sample.batteries = crate::connections::batteries();
             }
-            if local {
-                if bin {
-                    sample.bin = sources::bin();
-                }
-                if downloads {
-                    sample.downloads = downloads_folder().and_then(|path| latest(&path));
-                }
-                if notes {
-                    sample.notes = read_notes(&notes_path());
-                }
+            if due[12] {
+                sample.processes.update();
+            }
+            if due[0] {
+                sample.ping.record(crate::connections::probe());
+            }
+            if due[7] {
+                sample.discord = sources::discord();
+            }
+            if due[11] {
+                sample.bin = sources::bin();
+            }
+            if due[3] {
+                sample.downloads = downloads_folder().and_then(|path| latest(&path));
+            }
+            if due[5] {
+                sample.notes = read_notes(&notes_path());
             }
             let _ = tx.send(sample);
         });
@@ -235,11 +246,11 @@ impl Extras {
             self.enabled = shown;
             self.area = area;
             self.repaint();
-            self.next = Instant::now();
-            self.local_next = Instant::now();
-            self.fast = Instant::now();
+            self.sample_due = [Instant::now(); 15];
+            self.waiting = [true; 15];
+            self.covered = [false; 15];
         }
-        self.dirty[8] |= self.state.timer.tick(Instant::now(), &mut self.messages);
+        self.periodic[8] |= self.state.timer.tick(Instant::now(), &mut self.messages);
         if self.enabled == [false; 15] {
             if updated {
                 for card in &mut self.cards {
@@ -248,9 +259,31 @@ impl Extras {
             }
             return;
         }
-        self.poll();
-        // Keep Explorer recovery checks off the per-frame animation path.
         let now = Instant::now();
+        if now >= self.probe_due {
+            self.probe_due = now + Duration::from_millis(250);
+            for (i, w) in self.cards.iter().enumerate() {
+                let next = cfg.pause_covered
+                    && self.enabled[i]
+                    && w.as_ref()
+                        .is_some_and(|layer| crate::efficiency::covered(layer.hwnd));
+                if self.covered[i] && !next {
+                    self.dirty[i] = true;
+                    self.sample_due[i] = now;
+                }
+                self.covered[i] = next;
+            }
+        }
+        if self.intervals != cfg.widget_interval {
+            for i in 0..15 {
+                if self.intervals[i + 4] != cfg.widget_interval[i + 4] {
+                    self.sample_due[i] = now;
+                }
+            }
+            self.intervals = cfg.widget_interval;
+        }
+        self.poll(cfg);
+        // Keep Explorer recovery checks off the per-frame animation path.
         let check = updated || self.front != front || now >= self.placement;
         if check {
             self.front = front;
@@ -266,13 +299,22 @@ impl Extras {
             if drag == Some(i + 4) {
                 continue;
             }
+            if self.covered[i] && !self.dirty[i] {
+                continue;
+            }
+            let delay = Duration::from_secs(u64::from(cfg.widget_interval[i + 4]));
+            if self.periodic[i]
+                && self.rendered[i].is_none_or(|t| now.saturating_duration_since(t) >= delay)
+            {
+                self.dirty[i] = true;
+            }
             if !check && !self.dirty[i] && cfg.extra_pos[i].is_some() {
                 continue;
             }
             if self.dirty[i] || cfg.extra_pos[i].is_none() {
                 let old = cfg.extra_pos[i];
                 let r = match old {
-                    Some(p) if p.w == cfg.panels[0].w && p.h == cfg.panels[0].h => {
+                    Some(p) if (p.w, p.h) == cfg.card_size(i + 4) => {
                         if updated {
                             p.fit(work_for(p))
                         } else {
@@ -285,6 +327,8 @@ impl Extras {
                 let image = stack::decorated(cfg, i + 4, fonts, |fonts| {
                     render(fonts, r, i, &stats, &self.sample, &self.state)
                 });
+                self.rendered[i] = Some(now);
+                self.periodic[i] = false;
                 self.dirty[i] = !card.upload(r, &image, crate::draw::alpha(cfg, i + 4));
             }
             if let Some(r) = cfg.extra_pos[i] {
@@ -296,13 +340,14 @@ impl Extras {
 
 pub(crate) fn layout(cfg: &Settings, area: Rect) -> [Rect; 15] {
     let mut copy = cfg.clone();
+    copy.arrange_cards(area);
     for enabled in [true, false] {
         for i in 0..15 {
             if cfg.extra[i] != enabled {
                 continue;
             }
-            let r = match cfg.extra_pos[i] {
-                Some(p) if p.w == cfg.panels[0].w && p.h == cfg.panels[0].h => p.fit(work_for(p)),
+            let r = match copy.extra_pos[i] {
+                Some(p) if (p.w, p.h) == cfg.card_size(i + 4) => p.fit(work_for(p)),
                 _ => free_slot(&copy, area, i),
             };
             copy.extra_pos[i] = Some(r);
@@ -312,8 +357,9 @@ pub(crate) fn layout(cfg: &Settings, area: Rect) -> [Rect; 15] {
     copy.extra_pos.map(Option::unwrap_or_default)
 }
 fn free_slot(cfg: &Settings, area: Rect, index: usize) -> Rect {
-    let base = cfg.panels[0];
-    let step = base.h - (cfg.scale * 3 + 50) / 100;
+    let (w, h) = cfg.card_size(index + 4);
+    let base = Rect::new(0, 0, w, h);
+    let step = base.h - (cfg.card_scale(index + 4) * 3 + 50) / 100;
     let available = |r: Rect| {
         let touches = |p: Rect| {
             r.right() > p.x

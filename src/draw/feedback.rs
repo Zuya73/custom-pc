@@ -8,6 +8,7 @@ thread_local! {
 }
 pub(crate) fn alpha(cfg: &Settings, i: usize) -> u8 {
     let base = (u16::from(cfg.widget_alpha[i].clamp(40, 100)) * 255 + 50) / 100;
+    let base = base.max(crate::efficiency::minimum(i) as u16);
     let attenuation = BASS.get().1;
     ((base * (255 - u16::from(attenuation)) + 127) / 255) as u8
 }
@@ -50,6 +51,10 @@ impl Fonts {
                 short_date: cfg.short_date,
                 relative_days: cfg.relative_days,
                 hide_cover: cfg.hide_cover,
+                cover_blur: cfg.cover_blur,
+                player_bars: cfg.player_bars,
+                gauge: cfg.gauge,
+                metric_order: cfg.metric_order,
             },
             light: if choice == 1 {
                 self.semibold.clone()

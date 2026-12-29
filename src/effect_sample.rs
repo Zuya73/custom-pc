@@ -95,7 +95,7 @@ impl Canvas<'_> {
             self.tile([x, y + 8., 38., 22.], 4., [255, 214, 105, 255]);
         }
     }
-    fn spectrum(&mut self, cfg: &Settings) {
+    fn spectrum(&mut self, cfg: &Settings, phase: f32) {
         let title =
             ["Зеркало", "Волна", "Спектр", "Частицы", "Сияние"][cfg.spectrum_style.min(4) as usize];
         self.status(
@@ -110,10 +110,10 @@ impl Canvas<'_> {
             cfg.audio,
         );
         let levels: [f32; 72] = std::array::from_fn(|i| {
-            let x = i as f32;
+            let x = i as f32 + phase * 13.;
             0.1 + 0.42 * (x * 0.15 + 1.).sin().powi(2) + 0.4 * (x * 0.57).sin().powi(6)
         });
-        let sample = crate::visualizer::spectrum(372, &levels, cfg, 1.3);
+        let sample = crate::visualizer::spectrum(372, &levels, cfg, 1.3 + phase);
         self.image.draw_pixmap(
             20,
             46,
@@ -612,6 +612,9 @@ impl Canvas<'_> {
 }
 
 pub(super) fn paint(f: &Fonts, cfg: &Settings, kind: usize) -> Pixmap {
+    animate(f, cfg, kind, 0.)
+}
+pub(super) fn animate(f: &Fonts, cfg: &Settings, kind: usize, phase: f32) -> Pixmap {
     let mut c = Canvas {
         image: Pixmap::new(412, 150).unwrap(),
         fonts: f,
@@ -625,7 +628,7 @@ pub(super) fn paint(f: &Fonts, cfg: &Settings, kind: usize) -> Pixmap {
     );
     line(&mut c.image, &shape, &edge(412., 150.), 1.3, T);
     match kind {
-        0 => c.spectrum(cfg),
+        0 => c.spectrum(cfg, phase),
         1 => c.cursors(cfg),
         2 => c.swatches(cfg),
         3 => c.explorer(cfg),

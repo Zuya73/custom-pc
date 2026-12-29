@@ -22,6 +22,8 @@ const MAX_BYTES: u64 = 16_384;
 #[serde(deny_unknown_fields)]
 pub(super) struct Theme {
     version: u8,
+    #[serde(default)]
+    advanced: Option<Advanced>,
     accent: u8,
     custom_color: [u8; 3],
     radius: u8,
@@ -31,10 +33,40 @@ pub(super) struct Theme {
     spectrum_height: u8,
     spectrum_opacity: u8,
 }
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+struct Advanced {
+    theme_colors: [[u8; 3]; 3],
+    theme_override: bool,
+    theme_surface: [u8; 3],
+    theme_text: [u8; 3],
+    theme_shadow: u8,
+    theme_edge: bool,
+    theme_flow: bool,
+    spectrum_count: u16,
+    spectrum_width: u8,
+    spectrum_gap: u8,
+    spectrum_color: bool,
+    spectrum_rgb: [u8; 3],
+}
 impl Theme {
     fn from_settings(s: &Settings) -> Self {
         Self {
-            version: 1,
+            version: 2,
+            advanced: Some(Advanced {
+                theme_colors: s.theme_colors,
+                theme_override: s.theme_override,
+                theme_surface: s.theme_surface,
+                theme_text: s.theme_text,
+                theme_shadow: s.theme_shadow,
+                theme_edge: s.theme_edge,
+                theme_flow: s.theme_flow,
+                spectrum_count: s.spectrum_count,
+                spectrum_width: s.spectrum_width,
+                spectrum_gap: s.spectrum_gap,
+                spectrum_color: s.spectrum_color,
+                spectrum_rgb: s.spectrum_rgb,
+            }),
             accent: s.accent,
             custom_color: s.custom_color,
             radius: s.radius,
@@ -52,7 +84,17 @@ impl Theme {
             return None;
         }
         let t: Self = serde_json::from_slice(&bytes).ok()?;
-        (t.version == 1
+        let valid = match (t.version, t.advanced) {
+            (1, None) => true,
+            (2, Some(a)) => {
+                a.theme_shadow <= 100
+                    && a.spectrum_count <= 512
+                    && a.spectrum_width <= 12
+                    && a.spectrum_gap <= 20
+            }
+            _ => false,
+        };
+        (valid
             && (t.accent as usize) < crate::palette::THEMES.len()
             && t.radius <= 32
             && (40..=100).contains(&t.card_opacity)
@@ -62,6 +104,23 @@ impl Theme {
         .then_some(t)
     }
     pub(super) fn apply(self, s: &mut Settings) {
+        if let Some(a) = self.advanced {
+            s.theme_colors = a.theme_colors;
+            s.theme_override = a.theme_override;
+            s.theme_surface = a.theme_surface;
+            s.theme_text = a.theme_text;
+            s.theme_shadow = a.theme_shadow;
+            s.theme_edge = a.theme_edge;
+            s.theme_flow = a.theme_flow;
+            s.spectrum_count = a.spectrum_count;
+            s.spectrum_width = a.spectrum_width;
+            s.spectrum_gap = a.spectrum_gap;
+            s.spectrum_color = a.spectrum_color;
+            s.spectrum_rgb = a.spectrum_rgb;
+        } else {
+            s.theme_override = false;
+            s.spectrum_color = false;
+        }
         s.accent = self.accent;
         s.custom_color = self.custom_color;
         s.radius = self.radius;
@@ -73,6 +132,7 @@ impl Theme {
     }
 }
 pub(super) enum Reply {
+    Paint(u8, [u8; 3]),
     Bind(String),
     Game(String, Option<crate::config::GameOptions>),
     Color([u8; 3]),
@@ -87,7 +147,7 @@ pub(super) enum Request {
     Import,
 }
 
-fn choose_color(owner: HWND, [r, g, b]: [u8; 3]) -> Reply {
+pub(super) fn choose_color(owner: HWND, [r, g, b]: [u8; 3]) -> Reply {
     let mut custom = [0x00ffffffu32; 16];
     let mut dialog = CHOOSECOLORW {
         lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
@@ -270,6 +330,13 @@ mod tests {
         assert_eq!(cfg.radius, t.radius);
         assert_eq!(cfg.game_profiles.len(), 1);
         assert!(!cfg.auto_update);
+        let mut legacy = json.clone();
+        legacy["version"] = 1.into();
+        legacy.as_object_mut().unwrap().remove("advanced");
+        assert!(parse(&legacy).is_some());
+        let mut invalid = json.clone();
+        invalid["advanced"]["spectrum_count"] = 513.into();
+        assert!(parse(&invalid).is_none());
         json["auto_update"] = true.into();
         assert!(parse(&json).is_none());
         json.as_object_mut().unwrap().remove("auto_update");

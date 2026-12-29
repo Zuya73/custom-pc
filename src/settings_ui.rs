@@ -22,10 +22,17 @@ mod effect_sample;
 mod inspector;
 #[path = "layout_editor.rs"]
 mod layout_editor;
+#[path = "new_settings.rs"]
+mod new_settings;
 #[path = "panel_sample.rs"]
 mod panel_sample;
 #[path = "theme_file.rs"]
 mod theme_file;
+#[path = "settings_tools.rs"]
+mod tools;
+#[cfg(test)]
+use tools::TOTAL;
+use tools::{ORDER, PER_PAGE};
 const W: i32 = 1190;
 const H: i32 = 602;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,10 +42,10 @@ pub enum Command {
     LockArt,
     FolderThemes,
 }
-const ORDER: [usize; 20] = [
+const BASE_ORDER: [usize; 20] = [
     0, 4, 17, 12, 1, 18, 2, 10, 13, 16, 15, 5, 3, 14, 11, 19, 6, 7, 8, 9,
 ];
-const NAV: i32 = 23;
+const NAV: i32 = 32;
 const TABS: [&str; 20] = [
     "Оформление",
     "Панель задач",
@@ -93,6 +100,7 @@ const MUTED: Ink = [184, 170, 208, 255];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
+    New(usize),
     SyncRefresh,
     PickCard,
     Lock(usize),
@@ -199,6 +207,9 @@ fn rows_for(tab: usize, s: &Settings, slot: usize, card: usize) -> Vec<Row> {
     use Action::*;
     use Control::*;
     let mut list = Vec::new();
+    if tab >= TABS.len() {
+        return new_settings::rows(tab - TABS.len(), s, card);
+    }
     match tab {
         0 => list.extend([
             (
@@ -529,6 +540,7 @@ fn cycle<T: Copy + PartialEq>(choices: &[T], value: T, dir: i32) -> T {
 }
 
 struct Session {
+    history: std::collections::VecDeque<Settings>,
     command: Option<Command>,
     card: usize,
     editor: layout_editor::Editor,
@@ -544,6 +556,7 @@ impl Session {
     fn new(cfg: &Settings) -> Self {
         Self {
             card: 0,
+            history: Default::default(),
             command: None,
             editor: Default::default(),
             owner: std::ptr::null_mut(),
@@ -579,6 +592,7 @@ impl Session {
             (n as i32 + dir * amount).clamp(min, max) as u8
         };
         match action {
+            New(id) => new_settings::change(self, s, id, dir, area),
             Invoke(cmd) => self.command = Some(cmd),
             SyncRefresh => s.sync_refresh = !s.sync_refresh,
             DockEffects => s.dock_effects = !s.dock_effects,
@@ -602,7 +616,12 @@ impl Session {
             }
             Glow => s.widget_glow[self.card] = step(s.widget_glow[self.card], 5, 0, 100),
             Alpha => s.widget_alpha[self.card] = step(s.widget_alpha[self.card], 5, 40, 100),
-            Group => s.stacks[self.card] = (s.stacks[self.card] as i32 + dir).rem_euclid(5) as u8,
+            Group => {
+                s.stacks[self.card] = (s.stacks[self.card] as i32 + dir).rem_euclid(5) as u8;
+                if s.stacks[self.card] != 0 {
+                    s.column[self.card] = false;
+                }
+            }
             ResetCard => {
                 s.widget_alpha[self.card] = 100;
                 s.widget_font[self.card] = 0;
@@ -643,7 +662,10 @@ impl Session {
                 self.message = "Выберите программу без запуска";
             }
             EditorCard => self.editor.cycle(s, dir),
-            Accent => s.accent = (s.accent as i32 + dir).rem_euclid(THEMES.len() as i32) as u8,
+            Accent => {
+                s.theme_override = false;
+                s.accent = (s.accent as i32 + dir).rem_euclid(THEMES.len() as i32) as u8;
+            }
             Notifications => s.notifications = !s.notifications,
             Radius => s.radius = step(s.radius, 1, 0, 32),
             Background => s.card_opacity = step(s.card_opacity, 5, 40, 100),
@@ -767,11 +789,21 @@ impl Session {
                 self.message = "Настройки сброшены"
             }
         }
-        initial != *s
+        if initial == *s {
+            return false;
+        }
+        self.remember(initial);
+        true
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hit {
+    Search,
+    Favorites,
+    Star(usize),
+    History,
+    Compare,
+    Turn(i32),
     Close,
     Tab(usize),
     Row(usize, i32),
@@ -783,16 +815,31 @@ fn hit(x: i32, y: i32, list: &[Row]) -> Option<Hit> {
     if (W - 55..W - 11).contains(&x) && (13..55).contains(&y) {
         return Some(Hit::Close);
     }
+    if (16..193).contains(&x) && (52..78).contains(&y) {
+        return Some(if x > 153 { Hit::Favorites } else { Hit::Search });
+    }
+    if (16..193).contains(&x) && (542..586).contains(&y) {
+        return Some(Hit::Turn(if x < 104 { -1 } else { 1 }));
+    }
+    if (599..730).contains(&x) && (14..49).contains(&y) {
+        return Some(Hit::History);
+    }
+    if (981..1124).contains(&x) && (14..46).contains(&y) {
+        return Some(Hit::Compare);
+    }
     if (16..193).contains(&x) && y >= 78 {
         let i = (y - 78) / NAV;
-        if i < TABS.len() as i32 && (y - 78) % NAV < NAV - 1 {
-            return Some(Hit::Tab(ORDER[i as usize]));
+        if i < PER_PAGE as i32 && (y - 78) % NAV < NAV - 1 {
+            return Some(Hit::Tab(BASE_ORDER[i as usize]));
         }
     }
     if (225..730).contains(&x) && y >= 90 {
         let i = ((y - 90) / 53) as usize;
         if (y - 90) % 53 < 48 {
             let item = list.get(i)?;
+            if (514..542).contains(&x) {
+                return Some(Hit::Star(i));
+            }
             let start = match item.2 {
                 Control::Toggle(_) => 657,
                 Control::Button(_) | Control::Step(_) => 543,
@@ -933,6 +980,14 @@ fn grid_preview(b: &mut Pixmap, f: &Fonts, cfg: &Settings) {
     );
 }
 struct View {
+    search: tools::Search,
+    nav: usize,
+    compare: Option<i32>,
+    split_drag: bool,
+    slider: Option<tools::Slider>,
+    phase: f32,
+    pulse: Instant,
+    wake: Instant,
     cache: inspector::Cache,
     usage: layout_editor::Usage,
     diag: Diagnostics,
@@ -946,6 +1001,14 @@ struct View {
 impl View {
     fn new(cfg: &Settings) -> Self {
         Self {
+            search: Default::default(),
+            nav: 0,
+            compare: None,
+            split_drag: false,
+            slider: None,
+            phase: 0.,
+            pulse: Instant::now(),
+            wake: Instant::now(),
             cache: Default::default(),
             usage: Default::default(),
             diag: Diagnostics::default(),
@@ -959,6 +1022,8 @@ impl View {
     }
     fn select(&mut self, tab: usize) {
         self.session.editor.cancel();
+        self.slider = None;
+        self.nav = ORDER.iter().position(|t| *t == tab).unwrap_or_default() / PER_PAGE;
         self.tab = tab;
         self.selected = usize::from(tab == 2);
         self.page = 0;
@@ -1005,9 +1070,17 @@ impl View {
             );
         }
         label(&mut b, f, "Neon Tokyo", 64, 38, 19., WHITE);
-        label(&mut b, f, "НАСТРОЙКИ", 29, 65, 11., LILAC);
-        for (position, &i) in ORDER.iter().enumerate() {
-            let name = TABS[i];
+        tile(&mut b, 16, 53, 134, 25, [55, 39, 81, 224]);
+        label(&mut b, f, "Поиск    Ctrl+F", 29, 65, 13., PALE);
+        tile(&mut b, 155, 53, 38, 25, [65, 45, 91, 225]);
+        tools::star(&mut b, 174, 65, true);
+        for (position, &i) in ORDER
+            .iter()
+            .skip(self.nav * PER_PAGE)
+            .take(PER_PAGE)
+            .enumerate()
+        {
+            let name = tools::tab_name(i);
             let y = 78 + NAV * position as i32;
             let on = i == self.tab;
             if on || self.hover == Some(Hit::Tab(i)) {
@@ -1042,32 +1115,60 @@ impl View {
                 if on { WHITE } else { PALE },
             )
         }
-        if self.tab == 3 {
-            let sample = crate::visualizer::spectrum(
-                156,
-                &[0.2, 0.6, 0.3, 0.4, 0.9, 0.1, 0.2, 0.75, 0.5, 0.3, 0.05],
-                cfg,
-                0.,
-            );
-            b.draw_pixmap(
-                24,
-                532,
-                sample.as_ref(),
-                &tiny_skia::PixmapPaint {
-                    opacity: cfg.spectrum_opacity as f32 / 100.,
-                    ..Default::default()
+        for (n, (x, name)) in [(16, "Стиль"), (107, "Система")].into_iter().enumerate()
+        {
+            tile(
+                &mut b,
+                x,
+                546,
+                86,
+                36,
+                if n == self.nav {
+                    [88, 58, 120, 255]
+                } else {
+                    [55, 39, 81, 224]
                 },
-                Transform::identity(),
-                None,
             );
-        } else if cfg.panel_mode == PanelMode::Stock {
-            label(&mut b, f, "Панель Windows", 28, 570, 14., ICE);
-        } else {
-            label(&mut b, f, "Сток · Ctrl+Alt+F12", 28, 570, 13., ICE);
+            text(
+                &mut b,
+                &f.semibold,
+                name,
+                ((x + 43) as f32, 563.),
+                14.,
+                0.,
+                if n == self.nav { WHITE } else { MUTED },
+            );
         }
         tile(&mut b, 206, 25, 1, H - 50, [170, 130, 220, 53]);
-        label(&mut b, f, TABS[self.tab], 229, 32, 23., WHITE);
-        label(&mut b, f, HINTS[self.tab], 230, 62, 14., MUTED);
+        label(&mut b, f, tools::tab_name(self.tab), 229, 32, 22., WHITE);
+        let hint = tools::hint(self.tab);
+        let width = hint
+            .chars()
+            .map(|ch| f.semibold.metrics(ch, 14.).advance_width)
+            .sum::<f32>();
+        label(
+            &mut b,
+            f,
+            hint,
+            230,
+            62,
+            14. * (495. / width.max(495.)),
+            MUTED,
+        );
+        tile(&mut b, 599, 16, 131, 31, [55, 39, 81, 224]);
+        label(
+            &mut b,
+            f,
+            "Отмена   Ctrl+Z",
+            614,
+            31,
+            13.,
+            if self.session.history.is_empty() {
+                MUTED
+            } else {
+                ICE
+            },
+        );
         if self.hover == Some(Hit::Close) {
             tile(&mut b, W - 51, 16, 36, 36, [161, 52, 111, 225]);
         }
@@ -1109,21 +1210,30 @@ impl View {
             if chosen {
                 tile(&mut b, 225, y + 11, 3, 26, PINK);
             }
+            let range = tools::range(*action, cfg, self.session.card);
+            let name_w = name
+                .chars()
+                .map(|ch| f.semibold.metrics(ch, 15.).advance_width)
+                .sum::<f32>();
             label(
                 &mut b,
                 f,
                 name,
                 240,
-                y + 24,
-                15.,
+                if range.is_some() { y + 15 } else { y + 24 },
+                15. * (268. / name_w.max(268.)),
                 if chosen { WHITE } else { tone },
             );
+            if let Some(bounds) = range {
+                tools::track(&mut b, 243, y + 34, 252, bounds);
+            }
+            tools::star_row(&mut b, cfg, *action, y);
             match action {
                 Action::Accent => {
                     for (i, ink) in [ICE, LILAC, PINK].into_iter().enumerate() {
                         circle(
                             &mut b,
-                            415. + 19. * i as f32,
+                            395. + 19. * i as f32,
                             (y + 24) as f32,
                             8.,
                             ink,
@@ -1134,7 +1244,7 @@ impl View {
                         &mut b,
                         &f.semibold,
                         &format!("{} / {}", cfg.accent as usize + 1, THEMES.len()),
-                        (505., (y + 24) as f32),
+                        (486., (y + 24) as f32),
                         13.,
                         0.,
                         MUTED,
@@ -1163,8 +1273,8 @@ impl View {
                         &mut b,
                         f,
                         &display,
-                        434,
-                        y + 24,
+                        422,
+                        y + 15,
                         14.,
                         if val.is_some_and(|v| v >= cfg.temp_limits[*i]) {
                             PINK
@@ -1256,6 +1366,34 @@ impl View {
             }
         }
         self.draw_inspector(&mut b, f, cfg, list);
+        if self.tab == 20 {
+            let colors = [
+                cfg.theme_colors[0],
+                cfg.theme_colors[1],
+                cfg.theme_colors[2],
+                cfg.theme_surface,
+                cfg.theme_text,
+            ];
+            for (i, color) in colors.iter().enumerate() {
+                let x = 236. + (i as f32) * 98.;
+                let mut paint = tiny_skia::Paint::default();
+                paint.set_color_rgba8(color[0], color[1], color[2], 255);
+                let swatch = round(x, 466., 84., 31., 6.);
+                fill(&mut b, &swatch, &paint, Transform::identity());
+                if i == cfg.theme_target as usize {
+                    line(&mut b, &swatch, &solid(WHITE), 2., Transform::identity());
+                }
+                text(
+                    &mut b,
+                    &f.semibold,
+                    ["Акцент 1", "Акцент 2", "Акцент 3", "Фон", "Текст"][i],
+                    (x + 42., 514.),
+                    13.,
+                    0.,
+                    PALE,
+                );
+            }
+        }
         if self.tab == 15 {
             self.session.editor.draw(&mut b, f, cfg);
         }
@@ -1378,6 +1516,9 @@ impl View {
             },
         );
         label(&mut b, f, "Esc   Закрыть", 638, 566, 13., PALE);
+        if self.search.open {
+            self.paint_search(&mut b, f, cfg);
+        }
         b
     }
 }
@@ -1450,6 +1591,47 @@ impl Center {
             drag: None,
         }
     }
+    pub fn character(&mut self, code: u32) {
+        let Some(v) = self.view.as_mut() else {
+            return;
+        };
+        let Some(c) = char::from_u32(code).filter(|c| !c.is_control()) else {
+            return;
+        };
+        if v.session.dialog.is_some() || !v.search.open && !c.is_alphanumeric() {
+            return;
+        }
+        v.search.open = true;
+        v.search.push(c);
+        self.last = None;
+    }
+    pub fn down(&mut self, p: POINT, cfg: &Settings) {
+        let Some(v) = self.view.as_mut() else {
+            return;
+        };
+        if v.search.open || v.session.dialog.is_some() {
+            return;
+        }
+        let (x, y) = local(self.rect, p);
+        v.wake = Instant::now();
+        if v.compare.is_some() && (756..1168).contains(&x) && (86..236).contains(&y) {
+            v.split_drag = true;
+            v.compare = Some((x - 756).clamp(0, 412));
+            self.last = None;
+            return;
+        }
+        if v.tab == 15 && layout_editor::contains(x, y) {
+            if v.session.editor.motion(cfg, x, y) {
+                self.last = None;
+            }
+            return;
+        }
+        if let Some(mut drag) = v.slider_at(cfg, &self.displayed, x, y) {
+            drag.motion(cfg, x, area());
+            v.slider = Some(drag);
+            self.last = None;
+        }
+    }
     pub fn invalidate(&mut self) {
         self.last = None;
     }
@@ -1484,7 +1666,17 @@ impl Center {
         let Some(v) = self.view.as_mut() else {
             return false;
         };
-        if v.tab == 6 && v.usage.update() {
+        if unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } >= 0 {
+            v.split_drag = false;
+            if let Some(drag) = v.slider.take() {
+                self.last = None;
+                if drag.draft != *cfg {
+                    v.session.remember(std::mem::replace(cfg, drag.draft));
+                    return true;
+                }
+            }
+        }
+        if v.tab == 6 && !v.search.open && v.usage.update() {
             self.last = None;
         }
         if v.tab == 15
@@ -1493,7 +1685,12 @@ impl Center {
         {
             self.last = None;
             let (x, y) = local(self.rect, cursor());
-            return v.session.editor.finish(cfg, x, y);
+            let old = cfg.clone();
+            let changed = v.session.editor.finish(cfg, x, y);
+            if changed {
+                v.session.remember(old);
+            }
+            return changed;
         }
         let Some(dialog) = v.session.dialog.as_ref() else {
             return false;
@@ -1505,7 +1702,9 @@ impl Center {
         };
         v.session.dialog = None;
         self.last = None;
-        match reply {
+        let previous = cfg.clone();
+        let changed = match reply {
+            Reply::Paint(target, rgb) => new_settings::paint_color(cfg, target, rgb),
             Reply::Status(msg) => {
                 v.session.message = msg;
                 false
@@ -1526,6 +1725,7 @@ impl Center {
                 true
             }
             Reply::Color(rgb) => {
+                cfg.theme_override = false;
                 cfg.custom_color = rgb;
                 cfg.accent = 5;
                 v.session.message = "Цвет применён";
@@ -1536,7 +1736,11 @@ impl Center {
                 v.session.message = "Тема применена";
                 true
             }
+        };
+        if changed {
+            v.session.remember(previous);
         }
+        changed
     }
     pub fn owns(&self, h: HWND) -> bool {
         h == self.window.hwnd
@@ -1567,9 +1771,14 @@ impl Center {
     }
     fn redraw(&mut self, cfg: &Settings, f: &Fonts) {
         if let Some(view) = self.view.as_ref() {
-            self.displayed = rows_for(view.tab, cfg, view.session.slot, view.session.card);
-            let mut img = view.draw(cfg, f, &self.displayed);
-            if view.tab == 6 {
+            let show = view.slider.as_ref().map_or(cfg, |d| &d.draft);
+            self.displayed = rows_for(view.tab, show, view.session.slot, view.session.card);
+            let mut img = if view.slider.is_some() {
+                crate::palette::preview(show, || view.draw(show, f, &self.displayed))
+            } else {
+                view.draw(cfg, f, &self.displayed)
+            };
+            if view.tab == 6 && !view.search.open {
                 self.frames.draw(&mut img, f, cfg.fps);
             }
             let img = fit_image(img, self.rect);
@@ -1587,11 +1796,56 @@ impl Center {
         }
         let list = rows_for(v.tab, cfg, v.session.slot, v.session.card);
         let (x, y) = local(self.rect, p);
+        v.wake = Instant::now();
+        if v.session.dialog.is_some() {
+            return false;
+        }
+        if v.search.open {
+            self.last = None;
+            return v.search_click(cfg, x, y);
+        }
+        if v.split_drag {
+            v.split_drag = false;
+            self.last = None;
+            return false;
+        }
+        if let Some(mut drag) = v.slider.take() {
+            drag.motion(cfg, x, area());
+            self.last = None;
+            if drag.draft != *cfg {
+                v.session.remember(std::mem::replace(cfg, drag.draft));
+                return true;
+            }
+            return false;
+        }
         if v.tab == 15 && (v.session.editor.dragging() || layout_editor::contains(x, y)) {
             self.last = None;
-            return v.session.editor.click(cfg, x, y);
+            let old = cfg.clone();
+            let changed = v.session.editor.click(cfg, x, y);
+            if changed {
+                v.session.remember(old);
+            }
+            return changed;
         }
         let changed = match v.pick(cfg, &list, x, y) {
+            Some(Hit::Search | Hit::Favorites) => {
+                v.search.start(x > 153);
+                false
+            }
+            Some(Hit::Star(i)) => {
+                v.session.star(cfg, list[i].1);
+                true
+            }
+            Some(Hit::History) => v.session.undo(cfg),
+            Some(Hit::Compare) => {
+                v.compare = if v.compare.is_some() { None } else { Some(206) };
+                false
+            }
+            Some(Hit::Turn(dir)) => {
+                let tab = ORDER[usize::from(dir > 0) * PER_PAGE];
+                v.select(tab);
+                false
+            }
             Some(Hit::Close) => {
                 self.hide();
                 return false;
@@ -1629,6 +1883,29 @@ impl Center {
             return false;
         };
         let list = rows_for(v.tab, cfg, v.session.slot, v.session.card);
+        v.wake = Instant::now();
+        if unsafe { GetAsyncKeyState(VK_CONTROL as i32) } < 0 {
+            match key as u16 {
+                VK_F => {
+                    v.search.start(false);
+                    self.last = None;
+                    return false;
+                }
+                VK_Z if !v.search.open => {
+                    self.last = None;
+                    return v.session.undo(cfg);
+                }
+                _ => {}
+            }
+        }
+        if v.session.dialog.is_some() {
+            return false;
+        }
+        if v.search.open {
+            v.search_key(cfg, key as u16);
+            self.last = None;
+            return false;
+        }
         let mut changed = false;
         match key as u16 {
             VK_ESCAPE => {
@@ -1694,7 +1971,21 @@ impl Center {
         };
         let p = cursor();
         let (x, y) = local(self.rect, p);
-        if unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } < 0 {
+        if !v.search.open && unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } < 0 {
+            if let Some(drag) = v.slider.as_mut() {
+                if drag.motion(cfg, x, area()) || self.last.is_none() {
+                    self.redraw(cfg, f);
+                }
+                return true;
+            }
+            if v.split_drag {
+                let next = Some((x - 756).clamp(0, 412));
+                if v.compare != next || self.last.is_none() {
+                    v.compare = next;
+                    self.redraw(cfg, f);
+                }
+                return true;
+            }
             if v.tab == 15
                 && (v.session.editor.dragging()
                     || (layout_editor::contains(x, y)
@@ -1719,6 +2010,7 @@ impl Center {
             }
             if (0..W - 55).contains(&x)
                 && (0..74).contains(&y)
+                && hit(x, y, &[]).is_none()
                 && unsafe { WindowFromPoint(p) } == self.window.hwnd
             {
                 self.drag = Some((p.x - self.rect.x, p.y - self.rect.y));
@@ -1727,7 +2019,26 @@ impl Center {
         } else {
             self.drag = None
         }
-        let hot = v.pick(cfg, &self.displayed, x, y);
+        let hot = if v.search.open {
+            None
+        } else {
+            v.pick(cfg, &self.displayed, x, y)
+        };
+        if hot != v.hover {
+            v.wake = Instant::now();
+        }
+        if !v.search.open
+            && cfg.animations
+            && v.wake.elapsed().as_secs() < 8
+            && v.pulse.elapsed().as_millis() >= 55
+            && unsafe { GetForegroundWindow() } == self.window.hwnd
+            && v.animates(cfg, &self.displayed)
+            && crate::ui::animations_enabled()
+        {
+            v.phase += v.pulse.elapsed().as_secs_f32().min(0.10);
+            v.pulse = Instant::now();
+            self.last = None;
+        }
         if hot != v.hover || self.last.as_ref() != Some(cfg) {
             v.hover = hot;
             self.redraw(cfg, f);
@@ -1831,7 +2142,18 @@ mod tests {
     fn sidebar_routes_every_page() {
         for (i, &id) in ORDER.iter().enumerate() {
             assert_eq!(ORDER.iter().filter(|&&other| other == id).count(), 1);
-            assert!(hit(30, 92 + NAV * i as i32, &[]) == Some(Hit::Tab(id)));
+            let mut v = View::new(&Settings::new(Rect::new(0, 0, 1920, 1080)));
+            v.select(id);
+            let cfg = Settings::new(Rect::new(0, 0, 1920, 1080));
+            assert_eq!(
+                v.pick(
+                    &cfg,
+                    &rows(id, &cfg, 1),
+                    30,
+                    92 + NAV * (i % PER_PAGE) as i32
+                ),
+                Some(Hit::Tab(id))
+            );
         }
     }
     #[test]
@@ -1839,7 +2161,7 @@ mod tests {
         let mut s = Settings::new(Rect::new(0, 0, 1920, 1080));
         for mode in [PanelMode::Classic, PanelMode::Custom, PanelMode::Stock] {
             s.panel_mode = mode;
-            for tab in 0..TABS.len() {
+            for tab in 0..TOTAL {
                 let list = rows(tab, &s, 1);
                 assert!(!list.is_empty() && list.len() <= 7);
                 for (n, item) in list.iter().enumerate() {
@@ -1891,12 +2213,12 @@ mod tests {
         let s = Settings::new(a);
         let f = Fonts::load().unwrap();
         let mut v = View::new(&s);
-        for tab in 0..TABS.len() {
+        for tab in 0..TOTAL {
             v.select(tab);
             if tab == 6 {
                 v.usage.update();
             }
-            let mut image = v.draw(&s, &f, &rows(v.tab, &s, v.session.slot));
+            let mut image = v.draw(&s, &f, &rows_for(v.tab, &s, v.session.slot, v.session.card));
             if tab == 6 {
                 let mut frames = layout_editor::Frames::default();
                 for i in 0..120 {

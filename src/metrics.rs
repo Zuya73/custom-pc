@@ -3,6 +3,16 @@ pub struct Memory {
     pub used: u64,
     pub total: u64,
 }
+pub fn memory_usage(mem: Option<Memory>) -> Option<u32> {
+    let m = mem.filter(|m| m.total > 0 && m.used <= m.total)?;
+    Some((100. * m.used as f64 / m.total as f64).round() as u32)
+}
+impl Snapshot {
+    pub fn loads(&self) -> [Option<u32>; 4] {
+        let [cpu, gpu, ram] = self.usage;
+        [cpu, gpu, ram, memory_usage(self.vram)]
+    }
+}
 pub fn gb(bytes: u64) -> String {
     let gib = bytes as f64 / 1_073_741_824.;
     format!("{gib:.1}").trim_end_matches(".0").replace('.', ",")
@@ -30,7 +40,7 @@ pub struct Snapshot {
     pub uptime: u64,
     pub traffic: [Option<[f32; 2]>; 30],
     pub thermal: Thermal,
-    pub history: [[Option<u8>; 3]; 30],
+    pub history: [[Option<u8>; 4]; 30],
 }
 
 // Per-minute maxima, oldest first. Zero means missing. Encode °C+41
@@ -304,7 +314,7 @@ impl Metrics {
                 launch_once();
             }
             let started = Instant::now();
-            let mut history = [[None; 3]; 30];
+            let mut history = [[None; 4]; 30];
             let mut next = started;
             let mut traffic = [None; 30];
             let mut thermal = Thermal::default();
@@ -319,8 +329,8 @@ impl Metrics {
                     traffic[30 - shift..].fill(None);
                     traffic[29] = s.network.map(|(a, b)| [a as f32, b as f32]);
                     history.rotate_left(shift);
-                    history[30 - shift..].fill([None; 3]);
-                    history[29] = s.usage.map(|n| n.map(|v| v as u8));
+                    history[30 - shift..].fill([None; 4]);
+                    history[29] = s.loads().map(|n| n.map(|v| v as u8));
                     next = now + Duration::from_secs(2);
                 }
                 let elapsed = (now - started).as_secs() / 60;

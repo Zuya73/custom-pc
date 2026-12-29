@@ -38,6 +38,11 @@ struct Geometry {
     pitch: i32,
     height: i32,
     margin: i32,
+    scale: u8,
+    side: u8,
+    set: u8,
+    zoom: bool,
+    temps: bool,
 }
 impl Default for Geometry {
     fn default() -> Self {
@@ -45,6 +50,11 @@ impl Default for Geometry {
             pitch: 44,
             height: 48,
             margin: 6,
+            scale: 100,
+            side: 0,
+            set: 0,
+            zoom: true,
+            temps: false,
         }
     }
 }
@@ -54,9 +64,22 @@ impl Geometry {
             pitch: cfg.dock_width.clamp(38, 58),
             height: cfg.dock_height.clamp(40, 48),
             margin: cfg.dock_margin.clamp(0, 28),
+            scale: cfg.start_scale.clamp(80, 120),
+            side: cfg.start_side.min(2),
+            set: cfg.dock_set.min(4),
+            zoom: cfg.dock_zoom,
+            temps: cfg.dock_temps,
         }
     }
+    fn thermal(self, width: i32) -> bool {
+        self.temps && width >= 960
+    }
     fn limit(self, width: i32) -> usize {
+        let width = if self.thermal(width) {
+            width - 176
+        } else {
+            width
+        };
         ((width - 2 * (264 + self.margin) - 108) / self.pitch).clamp(1, 40) as usize
     }
 }
@@ -129,10 +152,21 @@ impl Layout {
     fn menu(self) -> Rect {
         // On e.g. 1080p at 175%, fit Start to the available work area.
         let gap = self.px(10);
-        let h = self.px(H).min(self.bar.y - work_for(self.bar).y - gap);
+        self.menu_in(work_for(self.bar), gap)
+    }
+    fn menu_in(self, work: Rect, gap: i32) -> Rect {
+        let h = (self.px(H) * self.geo.scale as i32 / 100)
+            .min(self.bar.y - work.y - gap)
+            .min((self.bar.w - 2 * gap) * H / W)
+            .max(1);
         let w = (W * h + H / 2) / H;
         Rect::new(
-            self.bar.x + (self.bar.w - w) / 2,
+            self.bar.x
+                + match self.geo.side {
+                    1 => gap,
+                    2 => self.bar.w - w - gap,
+                    _ => (self.bar.w - w) / 2,
+                },
             self.bar.y - h - gap,
             w,
             h,
@@ -311,6 +345,8 @@ pub struct Dock {
     minute: chrono::NaiveDateTime,
     language: String,
     windows: Option<Vec<(usize, String)>>,
+    thermal: [Option<i32>; 2],
+    pending_drop: Option<std::sync::mpsc::Receiver<bool>>,
 }
 impl Dock {
     pub fn new() -> Self {
@@ -367,6 +403,8 @@ impl Dock {
             minute: draw::local(),
             language: language(),
             windows: None,
+            thermal: [None, None],
+            pending_drop: None,
         }
     }
     pub fn configure(&mut self, cfg: &crate::config::Settings) {
@@ -401,6 +439,16 @@ impl Dock {
         if let Some(bar) = bounds(find("Shell_TrayWnd")) {
             self.apps.request(self.geo.limit(Layout::width(bar)));
             self.polled = Instant::now() + Duration::from_millis(240);
+        }
+    }
+    pub fn temperatures(&mut self, cpu: Option<i32>, gpu: Option<i32>) {
+        let next = [cpu, gpu].map(|t| t.filter(|v| (-20..=150).contains(v)));
+        if next != self.thermal {
+            self.thermal = next;
+            if self.geo.thermal(self.layout.logical_width) {
+                self.dirty = true;
+                self.backdrop = None;
+            }
         }
     }
     pub fn speed(&mut self, rates: Option<(f64, f64)>) {
@@ -472,6 +520,7 @@ impl Dock {
         self.flyout.hide();
         self.launcher.tick();
         self.launcher.show(search);
+        self.launcher.select_group(self.geo.set as usize);
         self.open = true;
         self.closing = false;
         self.menu_dirty = true;
@@ -570,6 +619,12 @@ impl Dock {
             }
         }
         self.flyout.down(h, p);
+        if self.enabled && self.is_bar(h) {
+            if let Some(Hit::Dock(i)) = self.layout.hit(p) {
+                self.motion.press(Some(i));
+                self.dirty = true;
+            }
+        }
         if !self.enabled {
             return;
         }
@@ -600,6 +655,7 @@ impl Dock {
         }
     }
     pub fn up(&mut self) {
+        self.motion.press(None);
         self.launcher.release();
         self.launcher.drag_state(false);
         self.preview.up();
@@ -674,7 +730,7 @@ impl Dock {
             self.flyout.hide();
         }
         if self.is_menu(h) && self.open {
-            let r = bounds(h).unwrap_or(self.layout.menu());
+            let r = bounds(h).unwrap_or_else(|| self.layout.menu());
             let (x, y) = menu_point(r, p);
             if let Some(i) = self.launcher.pin(x, y) {
                 self.motion.launch(i + 2);
@@ -742,7 +798,11 @@ impl Dock {
             let p = cursor();
             if let Some(r) = bounds(h) {
                 let (x, y) = menu_point(r, p);
-                if let Some(path) = self.launcher.entry(x, y) {
+                if let Some(idx) = self.launcher.group_at(x, y) {
+                    self.launcher.select_group(idx);
+                    crate::ui::set_dock_group(idx);
+                    crate::feedback::play(crate::feedback::Cue::Tap);
+                } else if let Some(path) = self.launcher.entry(x, y) {
                     self.apps.pin_entry(path, h);
                 } else if let Some(i) = self.slot(h, p) {
                     if let Some(app) = self.apps.list().get(i) {
@@ -834,12 +894,18 @@ impl Dock {
     fn paint_bar(&mut self, fonts: &Fonts, progress: f32) -> Pixmap {
         let l = self.layout;
         let backdrop = self.backdrop.get_or_insert_with(|| Backdrop {
-            base: art::background(
-                l.logical_width,
-                fonts,
-                self.weather.as_ref().map(|(n, s, c)| (*n, s.as_str(), *c)),
-                self.hover == Some(Hit::Weather),
-            ),
+            base: {
+                let mut bg = art::background(
+                    l.logical_width,
+                    fonts,
+                    self.weather.as_ref().map(|(n, s, c)| (*n, s.as_str(), *c)),
+                    self.hover == Some(Hit::Weather),
+                );
+                if l.geo.thermal(l.logical_width) {
+                    part(&mut bg, &art::thermal(fonts, self.thermal), l.tray - 88);
+                }
+                bg
+            },
             tray: None,
         });
         let mut bg = backdrop.compose(
@@ -864,6 +930,29 @@ impl Dock {
     }
     fn tick_on(&mut self, shell: HWND, forecast: Option<&Forecast>) -> Option<Rect> {
         self.launcher.poll_picker();
+        if let Some(rx) = &self.pending_drop {
+            match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                result => {
+                    self.pending_drop = None;
+                    if result == Ok(true) {
+                        crate::feedback::play(crate::feedback::Cue::Tap)
+                    } else {
+                        self.notify("Приложение не зарегистрировано для этого типа файлов");
+                    }
+                }
+            }
+        }
+        let replaced = self.host != shell;
+        if replaced {
+            if !self.host.is_null() {
+                self.apps.explorer_changed();
+            }
+            self.up();
+            self.overflow.hide();
+            self.polled = Instant::now();
+            self.windows = None;
+        }
         self.host = shell;
         let monitor = bounds(shell)
             .map(|r| monitor_rect(r, true))
@@ -888,9 +977,13 @@ impl Dock {
             return None;
         };
         let n = Instant::now();
-        let reset = !self.enabled || self.layout.bar != bar || self.layout.geo != self.geo;
+        let reset =
+            replaced || !self.enabled || self.layout.bar != bar || self.layout.geo != self.geo;
         if reset {
             self.motion.configure(self.geo.pitch, self.geo.height);
+            self.motion.zoom = self.geo.zoom;
+            self.launcher.dock_group = self.geo.set as usize;
+            self.polled = n;
             self.backdrop = None;
             if self.enabled {
                 self.up();
@@ -905,6 +998,8 @@ impl Dock {
                     self.menu.hide();
                 }
             }
+            self.apps
+                .select(self.geo.set as usize, self.geo.limit(Layout::width(bar)));
             self.enabled = true;
             self.dirty = true;
             self.menu_dirty = true;
@@ -970,12 +1065,18 @@ impl Dock {
                 self.weather = weather
             }
         }
-        let next = Layout::configured(bar, self.apps.list().len(), self.geo);
+        let next = Layout::configured(bar, self.apps.visible(), self.geo);
         if reset || self.layout.count != next.count {
             let from = self.layout.dock;
             self.slide = (!reset
                 && from.abs_diff(next.dock) <= 88
-                && from + next.logical_width - 2 * next.dock <= next.tray
+                && from + next.logical_width - 2 * next.dock
+                    <= next.tray
+                        - if next.geo.thermal(next.logical_width) {
+                            88
+                        } else {
+                            0
+                        }
                 && self.effects
                 && crate::ui::animations_enabled())
             .then_some((n, from, next.dock));
@@ -1058,7 +1159,10 @@ impl Dock {
         let k = (self.hov_time.elapsed().as_secs_f32() / 0.14).min(1.);
         let animate = self.effects && crate::ui::animations_enabled();
         self.motion.set_effects(animate);
-        let menu_animating = self.open && self.launcher.animate(self.menu_mouse, animate);
+        let menu_animating = self.open
+            && self
+                .launcher
+                .animate(self.menu_mouse, animate && self.geo.zoom);
         self.menu_dirty |= menu_animating;
         let tracking =
             self.motion
@@ -1204,6 +1308,7 @@ mod tests {
                         pitch,
                         height,
                         margin,
+                        ..Geometry::default()
                     };
                     for width in [800, 1280, 2560] {
                         let b = Rect::new(0, 900, width, 48);
@@ -1215,6 +1320,41 @@ mod tests {
                             assert_eq!(l.hit(POINT { x, y: 924 }), Some(Hit::Dock(i + 2)));
                         }
                     }
+                }
+            }
+        }
+    }
+    #[test]
+    fn menu_alignment_and_sensor_clearance() {
+        for width in [800, 960, 1280, 2560] {
+            for side in 0..=2 {
+                for scale in [80, 100, 120] {
+                    let work = Rect::new(-width, -500, width, 1000);
+                    let bar = Rect::new(-width, 500, width, 48);
+                    let l = Layout::configured(
+                        bar,
+                        80,
+                        Geometry {
+                            side,
+                            scale,
+                            temps: true,
+                            ..Geometry::default()
+                        },
+                    );
+                    let m = l.menu_in(work, 10);
+                    assert!(
+                        m.x >= work.x
+                            && m.y >= work.y
+                            && m.right() <= work.right()
+                            && m.bottom() == bar.y - 10
+                    );
+                    match side {
+                        1 => assert_eq!(m.x, work.x + 10),
+                        2 => assert_eq!(m.right(), work.right() - 10),
+                        _ => assert!(((m.x - work.x) - (work.right() - m.right())).abs() <= 1),
+                    }
+                    let end = l.dock + 108 + l.count as i32 * l.geo.pitch;
+                    assert!(end <= l.tray - if l.geo.thermal(width) { 88 } else { 0 });
                 }
             }
         }
@@ -1541,8 +1681,13 @@ impl Dock {
             return;
         }
         if let Some(app) = self.slot(h, p).and_then(|i| self.apps.list().get(i)) {
-            if !app.open_files(files) {
-                self.notify("Перенос · выбери редактор или проигрыватель")
+            if self.pending_drop.is_some() {
+                self.notify("Предыдущий файл ещё открывается");
+                return;
+            }
+            self.pending_drop = app.open_files(files);
+            if self.pending_drop.is_none() {
+                self.notify("Выберите документы одного типа и подходящее приложение")
             }
         }
     }

@@ -4,6 +4,7 @@ mod badges;
 #[path = "dock_groups.rs"]
 pub mod groups;
 use crate::layer::{cursor, wide};
+pub(crate) use badges::enabled as badges_enabled;
 pub(crate) use badges::notification_counts;
 pub use badges::notifications_enabled;
 use std::{
@@ -456,8 +457,8 @@ impl Cache {
                 target: self.windows[&id].0.clone(),
             });
         }
-        self.prefs.sort(&mut apps);
         if apps.len() > limit {
+            self.prefs.sort(&mut apps);
             // Preserve a slot for the active window on small displays.
             if limit > 0 {
                 if let Some(i) = apps
@@ -475,12 +476,72 @@ impl Cache {
     }
 }
 thread_local! {static PREFS_VERSION:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};}
+// Keep every pin accessible in Start, including those outside the selected
+// group. Running windows are never hidden by a pin filter.
+fn arrange(apps: &mut [App], set: usize, limit: usize, group: impl Fn(&App) -> usize) -> usize {
+    let show = |a: &App| set == 0 || a.running || group(a) == set;
+    if set != 0 {
+        apps.sort_by_cached_key(|a| !show(a));
+    }
+    let visible = apps.iter().take(limit).take_while(|a| show(a)).count();
+    if visible > 0 {
+        if let Some(i) = apps
+            .iter()
+            .position(|a| a.active && a.running)
+            .filter(|i| *i >= visible)
+        {
+            apps.swap(i, visible - 1)
+        }
+    }
+    visible
+}
+#[test]
+fn explorer_restart_rejects_stale_icons() {
+    let (request, _) = mpsc::sync_channel(1);
+    let (tx, ready) = mpsc::sync_channel(1);
+    let mut apps = Apps {
+        request,
+        ready,
+        version: 0,
+        generation: 0,
+        prefs: Preferences::default(),
+        list: Vec::new(),
+        visible: 0,
+        set: 0,
+    };
+    tx.send((0, vec![test_pin(0)])).unwrap();
+    apps.explorer_changed();
+    assert!(!apps.receive(8));
+    assert!(apps.list().is_empty());
+    tx.send((1, vec![test_pin(1)])).unwrap();
+    assert!(apps.receive(8));
+    assert_eq!(apps.list()[0].name, test_pin(1).name);
+}
+#[test]
+fn pin_filter_keeps_windows_and_hidden_start_entries() {
+    let mut apps = vec![test_pin(0), test_pin(1), test_pin(2)];
+    apps[2].running = true;
+    apps[2].active = true;
+    let name = apps[1].name.clone();
+    assert_eq!(
+        arrange(&mut apps, 2, 3, |a| if a.name == name { 2 } else { 1 }),
+        2
+    );
+    assert_eq!(apps[0].name, name);
+    assert!(apps[1].active);
+    assert_eq!(arrange(&mut apps, 0, 1, |_| 0), 1);
+    assert!(apps[0].active);
+    assert_eq!(arrange(&mut apps, 0, 4, |_| 0), 3);
+}
 pub struct Apps {
     version: u64,
     prefs: Preferences,
-    request: SyncSender<(usize, Preferences)>,
-    ready: Receiver<Vec<App>>,
+    generation: u64,
+    request: SyncSender<(u64, usize, Preferences)>,
+    ready: Receiver<(u64, Vec<App>)>,
     list: Vec<App>,
+    visible: usize,
+    set: usize,
 }
 impl Apps {
     pub fn new() -> Self {
@@ -496,12 +557,21 @@ impl Apps {
                 order: Vec::new(),
                 windows: HashMap::new(),
             };
-            while let Ok((limit, prefs)) = rx.recv() {
+            let mut generation = 0;
+            while let Ok((token, limit, prefs)) = rx.recv() {
+                if token != generation {
+                    generation = token;
+                    cache.pinned.clear();
+                    cache.windows.clear();
+                    cache.order.clear();
+                    cache.badges = Default::default();
+                    cache.refresh = Instant::now();
+                }
                 if prefs != cache.prefs {
                     cache.prefs = prefs;
                     cache.refresh = Instant::now();
                 }
-                if tx.send(cache.scan(limit)).is_err() {
+                if tx.send((generation, cache.scan(limit))).is_err() {
                     break;
                 }
             }
@@ -512,28 +582,58 @@ impl Apps {
         Self {
             request,
             version: PREFS_VERSION.get(),
+            generation: 0,
             prefs: Preferences::load(),
             ready,
             list: Vec::new(),
+            visible: 0,
+            set: 0,
         }
+    }
+    pub fn explorer_changed(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+    pub fn select(&mut self, set: usize, limit: usize) {
+        self.set = set.min(groups::NAMES.len() - 1);
+        if !badges::enabled() {
+            for a in &mut self.list {
+                a.notifications = 0;
+            }
+        }
+        self.prefs.sort(&mut self.list);
+        self.visible = arrange(&mut self.list, self.set, limit, groups::group);
+    }
+    pub fn visible(&self) -> usize {
+        self.visible
     }
     pub fn request(&mut self, limit: usize) {
         if self.version != PREFS_VERSION.get() {
             self.version = PREFS_VERSION.get();
             self.prefs = Preferences::load();
         }
-        let _ = self.request.try_send((limit, self.prefs.clone()));
+        let _ = self
+            .request
+            .try_send((self.generation, limit.max(128), self.prefs.clone()));
     }
     #[cfg(test)]
     pub fn receive(&mut self, limit: usize) -> bool {
         self.update(limit, |_, _| {})
     }
     pub fn update(&mut self, limit: usize, replace: impl FnOnce(&[App], &[App])) -> bool {
-        if let Ok(mut next) = self.ready.try_recv() {
-            next.truncate(limit);
+        if let Ok((token, mut next)) = self.ready.try_recv() {
+            if token != self.generation {
+                return false;
+            }
+            if !badges::enabled() {
+                for a in &mut next {
+                    a.notifications = 0;
+                }
+            }
             self.prefs.sort(&mut next);
-            if next != self.list {
-                replace(&self.list, &next);
+            let visible = arrange(&mut next, self.set, limit, groups::group);
+            if next != self.list || self.visible != visible {
+                replace(&self.list[..self.visible], &next[..visible]);
+                self.visible = visible;
                 self.list = next;
                 return true;
             }
@@ -878,89 +978,8 @@ fn taskbar_capabilities() -> windows::core::Result<()> {
     }
 }
 
-fn accepts_documents(exe: &Path, files: &[PathBuf]) -> bool {
-    let name = exe
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    exe.is_absolute()
-        && matches!(
-            name.as_str(),
-            "notepad.exe"
-                | "notepad++.exe"
-                | "code.exe"
-                | "photoshop.exe"
-                | "vlc.exe"
-                | "mspaint.exe"
-                | "paintdotnet.exe"
-                | "mpc-hc64.exe"
-                | "mpv.exe"
-                | "sublime_text.exe"
-                | "gimp.exe"
-                | "winword.exe"
-                | "excel.exe"
-                | "powerpnt.exe"
-        )
-        && (1..=32).contains(&files.len())
-        && files.iter().all(|p| {
-            p.is_absolute()
-                && matches!(
-                    p.extension()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .as_str(),
-                    "txt"
-                        | "md"
-                        | "rs"
-                        | "toml"
-                        | "json"
-                        | "csv"
-                        | "log"
-                        | "xml"
-                        | "jpg"
-                        | "jpeg"
-                        | "png"
-                        | "webp"
-                        | "bmp"
-                        | "gif"
-                        | "psd"
-                        | "mp4"
-                        | "mkv"
-                        | "avi"
-                        | "mov"
-                        | "mp3"
-                        | "flac"
-                        | "wav"
-                        | "ogg"
-                        | "docx"
-                        | "pptx"
-                        | "xlsx"
-                )
-        })
-}
-impl App {
-    pub fn open_files(&self, files: Vec<PathBuf>) -> bool {
-        let Some(exe) = self
-            .target
-            .as_ref()
-            .filter(|e| accepts_documents(e, &files))
-        else {
-            return false;
-        };
-        std::process::Command::new(exe).args(files).spawn().is_ok()
-    }
-}
-#[test]
-fn documents_only() {
-    let doc = PathBuf::from(r"C:\Мой файл.txt");
-    let exe = Path::new(r"C:\Windows\notepad.exe");
-    assert!(accepts_documents(exe, std::slice::from_ref(&doc)));
-    assert!(!accepts_documents(Path::new(r"C:\Windows\cmd.exe"), &[doc]));
-    assert!(!accepts_documents(exe, &[PathBuf::from("-foo.txt")]));
-    assert!(!accepts_documents(exe, &[PathBuf::from(r"C:\foo.exe")]));
-}
+#[path = "dock_drop.rs"]
+mod shell_drop;
 // Sample only visible standard Win32 progress bars in the background app worker.
 fn percent(from: i32, to: i32, pos: i32) -> Option<u8> {
     if from >= to || !(from..=to).contains(&pos) {

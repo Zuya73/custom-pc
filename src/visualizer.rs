@@ -4,6 +4,10 @@ use tiny_skia::Pixmap;
 // The CPU fallback and GPU share the same five animated stops. Motion is
 // independent of frame rate. A fixed palette remains when motion is disabled.
 pub(crate) fn stops(cfg: &Settings, phase: f32, levels: &[f32]) -> [crate::draw::Ink; 5] {
+    if cfg.spectrum_color {
+        let [r, g, b] = cfg.spectrum_rgb;
+        return [[r, g, b, 255]; 5];
+    }
     let base = [ICE, LILAC, PINK, LILAC, ICE].map(crate::palette::map);
     if !cfg.animations || !cfg.music_pulse {
         return base;
@@ -35,6 +39,53 @@ fn palette_motion_respects_setting() {
     c.music_pulse = false;
     assert_eq!(stops(&c, 0., &[1.]), stops(&c, 1., &[0.]));
 }
+// Both renderers use the same integer pitch and centre. Preserve the smooth
+// sampling density on wave modes; width/gap apply only to discrete bars.
+#[derive(Clone, Copy)]
+pub(crate) struct Geometry {
+    count: i32,
+    width: i32,
+    gap: i32,
+}
+impl Geometry {
+    pub fn new(c: &Settings) -> Self {
+        if matches!(c.spectrum_style, 1 | 4) {
+            return Self {
+                count: 0,
+                width: 3,
+                gap: 3,
+            };
+        }
+        let (width, gap) = if c.spectrum_width == 0 {
+            (3, 3)
+        } else {
+            (
+                i32::from(c.spectrum_width.min(12)),
+                i32::from(c.spectrum_gap.min(20)),
+            )
+        };
+        Self {
+            count: i32::from(c.spectrum_count.min(512)),
+            width,
+            gap,
+        }
+    }
+    pub fn layout(self, width: i32) -> (i32, i32, i32, f32) {
+        let max = (width / (2 * (self.width + self.gap))).max(1);
+        let half = if self.count == 0 {
+            max
+        } else {
+            (self.count / 2).clamp(1, max)
+        };
+        let step = (width / (2 * half)).max(1);
+        (
+            half,
+            (width - step * half * 2) / 2,
+            step,
+            self.width as f32 * 0.5,
+        )
+    }
+}
 pub fn spectrum(width: i32, levels: &[f32], cfg: &Settings, phase: f32) -> Pixmap {
     let mut b = Pixmap::new(width as u32, 54).unwrap();
     paint(&mut b, levels, cfg, phase);
@@ -47,8 +98,7 @@ pub fn paint(b: &mut Pixmap, levels: &[f32], cfg: &Settings, phase: f32) {
         return;
     }
     // Keep a constant visual pitch independently of the FFT band count.
-    let half = (width / 12).max(1);
-    let margin = (width - half * 12) / 2;
+    let (half, margin, step, radius) = Geometry::new(cfg).layout(width);
     let last = levels.len() - 1;
     let band = |i: usize| {
         (levels[i.saturating_sub(1)] + 2. * levels[i] + levels[(i + 1).min(last)]) * 0.25
@@ -73,7 +123,7 @@ pub fn paint(b: &mut Pixmap, levels: &[f32], cfg: &Settings, phase: f32) {
         let color: [f32; 3] = std::array::from_fn(|k| {
             palette[j][k] as f32 * (1. - t.fract()) + palette[j + 1][k] as f32 * t.fract()
         });
-        let x = margin + (if style == 2 { i } else { half + i }) * 6 + 3;
+        let x = margin + (if style == 2 { i } else { half + i }) * step + step / 2;
         let mut paint = |col: i32, y: i32, alpha: f32| {
             if !(0..width).contains(&col) || !(0..54).contains(&y) {
                 return;
@@ -150,10 +200,14 @@ pub fn paint(b: &mut Pixmap, levels: &[f32], cfg: &Settings, phase: f32) {
         for y in (top as i32 - 3)..54 {
             let dy = (top - y as f32).max(y as f32 - 51.).max(0.);
             let light = 1. - 0.28 * ((y as f32 - top) / height).clamp(0., 1.);
-            for dx in -2i32..=2 {
+            let radius = radius.min(3. + (51. - top) / 2.);
+            let extent = radius.ceil() as i32;
+            for dx in -extent..=extent {
                 let d = ((dx * dx) as f32 + dy * dy).sqrt();
-                let alpha =
-                    ((2. - d).clamp(0., 1.) + 0.09 * (3. - d).clamp(0., 1.)).min(1.) * light;
+                let alpha = ((radius + 0.5 - d).clamp(0., 1.)
+                    + 0.09 * (radius + 1.5 - d).clamp(0., 1.))
+                .min(1.)
+                    * light;
                 paint(x + dx, y, alpha);
                 if style != 2 {
                     paint(width - 1 - x - dx, y, alpha);
@@ -241,5 +295,29 @@ fn styles_are_distinct_and_premultiplied() {
         preview
             .save_png(std::path::PathBuf::from(dir).join("styles.png"))
             .unwrap();
+    }
+}
+
+#[test]
+fn spacing_color_and_symmetric_density() {
+    let mut cfg = Settings::new(Default::default());
+    cfg.spectrum_count = 80;
+    cfg.spectrum_width = 5;
+    cfg.spectrum_gap = 2;
+    cfg.spectrum_color = true;
+    cfg.spectrum_rgb = [235, 25, 81];
+    assert_eq!(Geometry::new(&cfg).layout(1200), (40, 0, 15, 2.5));
+    assert_eq!(stops(&cfg, 0., &[1.])[0], [235, 25, 81, 255]);
+    for w in [1, 160, 410, 1920, 2560, 3840] {
+        for width in [1, 4, 12] {
+            cfg.spectrum_width = width;
+            let img = spectrum(w, &[0.5; 68], &cfg, 0.);
+            let row = &img.data()[(50 * w * 4) as usize..(51 * w * 4) as usize];
+            assert!(row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .eq(row.as_chunks::<4>().0.iter().rev()));
+        }
     }
 }

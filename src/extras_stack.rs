@@ -3,11 +3,38 @@ use crate::draw::{alpha, circle};
 
 #[derive(Default)]
 pub(super) struct Stacks {
+    last: Option<Layout>,
     top: [Option<usize>; 4],
     assigned: [u8; 19],
     original: [Option<Rect>; 19],
 }
+#[derive(PartialEq, Eq)]
+struct Layout {
+    work: Rect,
+    rects: [Option<Rect>; 19],
+    visible: [bool; 19],
+    groups: [u8; 19],
+    scales: [u8; 19],
+    column: [bool; 19],
+    scale: i32,
+}
+impl Layout {
+    fn read(cfg: &Settings, work: Rect) -> Self {
+        Self {
+            work,
+            rects: std::array::from_fn(|i| position(cfg, i)),
+            visible: std::array::from_fn(|i| enabled(cfg, i)),
+            groups: cfg.stacks,
+            scales: cfg.widget_scale,
+            column: cfg.column,
+            scale: cfg.scale,
+        }
+    }
+}
 fn group(cfg: &Settings, i: usize) -> Option<usize> {
+    if cfg.column[i] {
+        return None;
+    }
     cfg.stacks[i]
         .checked_sub(1)
         .filter(|v| *v < 4)
@@ -82,8 +109,9 @@ impl Stacks {
             }
             drop(list);
             let mut r = position(cfg, first).unwrap_or_else(|| free_slot(cfg, area, first - 4));
-            if r.w != cfg.panels[0].w || r.h != cfg.panels[0].h {
-                r = Rect::new(r.x, r.y, cfg.panels[0].w, cfg.panels[0].h).fit(work_for(r));
+            let (w, h) = cfg.card_size(first);
+            if (r.w, r.h) != (w, h) {
+                r = Rect::new(r.x, r.y, w, h).fit(work_for(r));
             }
             move_group(cfg, g, r);
         }
@@ -115,7 +143,7 @@ pub(super) fn decorated(
     fonts: &Fonts,
     render: impl FnOnce(&Fonts) -> Pixmap,
 ) -> Pixmap {
-    let mut b = render(&fonts.for_card(cfg, i));
+    let mut b = crate::efficiency::with_contrast(i, || render(&fonts.for_card(cfg, i)));
     let t = Transform::from_scale(b.width() as f32 / 412., b.height() as f32 / 154.);
     let glow = cfg.widget_glow[i] as f32 / 100.;
     if glow > 0. {
@@ -149,13 +177,59 @@ pub(super) fn decorated(
             }
         }
     }
+    let (top, bottom) = cfg.column_edges(i);
+    if top || bottom {
+        seams(&mut b, top, bottom)
+    }
     b
+}
+// Continue the outer stroke across adjacent layered windows. Replace the
+// transparent rounded corners as well as the two inner horizontal borders.
+fn seams(b: &mut Pixmap, top: bool, bottom: bool) {
+    let (w, h) = (b.width() as usize, b.height() as usize);
+    let scale = w as f32 / 412.;
+    let px = |v: f32| (v * scale).round() as usize;
+    for upper in [true, false] {
+        if !(if upper { top } else { bottom }) {
+            continue;
+        }
+        let at = |row: usize| if upper { row } else { h - 1 - row };
+        let pixels = b.pixels_mut();
+        let base = at(px(11.)) * w;
+        let edge = at(px(25.)) * w;
+        for row in 0..px(24.) {
+            let offset = at(row) * w;
+            if row < px(8.) {
+                for x in px(18.)..w - px(18.) {
+                    pixels[offset + x] = pixels[base + x];
+                }
+            }
+            let side = if row < px(10.) { px(19.) } else { px(12.) };
+            for x in 0..side {
+                pixels[offset + x] = pixels[edge + x];
+                pixels[offset + w - 1 - x] = pixels[edge + w - 1 - x];
+            }
+        }
+        if upper {
+            fill(
+                b,
+                &round(28., 0., 356., 1., 0.5),
+                &solid([186, 151, 240, 74]),
+                Transform::from_scale(scale, scale),
+            );
+        }
+    }
 }
 impl Extras {
     pub(crate) fn sync(&mut self, cfg: &mut Settings, area: Rect) {
+        if self.stacks.last.as_ref() == Some(&Layout::read(cfg, area)) {
+            return;
+        }
+        cfg.arrange_cards(area);
         if cfg.stacks != [0; 19] || self.stacks.assigned != cfg.stacks {
             self.stacks.sync(cfg, area)
         }
+        self.stacks.last = Some(Layout::read(cfg, area));
     }
     pub(crate) fn style(
         &self,
@@ -170,9 +244,25 @@ impl Extras {
         !enabled(cfg, i) || group(cfg, i).is_some_and(|g| self.stacks.current(cfg, g) != Some(i))
     }
     pub(crate) fn moved(&self, cfg: &mut Settings, i: usize) {
-        if let (Some(g), Some(r)) = (group(cfg, i), position(cfg, i)) {
-            move_group(cfg, g, r)
+        if let Some(r) = position(cfg, i) {
+            if cfg.column[i] {
+                cfg.move_card(i, r, work_for(r))
+            } else if let Some(g) = group(cfg, i) {
+                move_group(cfg, g, r)
+            }
         }
+    }
+    pub(crate) fn place_group(&mut self, cfg: &Settings, i: usize, widgets: &mut [Layer; 4]) {
+        for j in 0..19 {
+            if (j == i || cfg.column[i] && cfg.column[j]) && !self.hidden(cfg, j) {
+                if j < 4 {
+                    widgets[j].place(cfg.panels[j], HWND_TOP)
+                } else if let (Some(w), Some(r)) = (&mut self.cards[j - 4], cfg.extra_pos[j - 4]) {
+                    w.place(r, HWND_TOP)
+                }
+            }
+        }
+        self.placement = Instant::now();
     }
     pub(crate) fn index(&self, h: HWND) -> Option<usize> {
         self.cards
@@ -190,6 +280,9 @@ impl Extras {
             }
         }
         for (i, w) in self.cards.iter_mut().enumerate() {
+            if self.covered[i] {
+                continue;
+            }
             if let (Some(layer), Some(r)) = (w, cfg.extra_pos[i]) {
                 layer.present(r, alpha(cfg, i + 4));
             }
@@ -219,4 +312,16 @@ fn stack_skips_hidden_and_rotates_both_ways() {
     cfg.stacks[4] = 0;
     state.sync(&mut cfg, area);
     assert_ne!(cfg.extra_pos[0], Some(cfg.panels[0]));
+}
+
+impl Extras {
+    pub(crate) fn flow(&mut self, cfg: &Settings, t: f32) {
+        for (i, layer) in self.cards.iter_mut().enumerate() {
+            if !self.covered[i] {
+                if let Some(w) = layer {
+                    w.flow(t, cfg.column_edges(i + 4));
+                }
+            }
+        }
+    }
 }

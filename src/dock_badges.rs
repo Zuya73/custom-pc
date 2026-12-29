@@ -2,7 +2,7 @@
 //! Only a Windows-assigned, exactly matching AppUserModelID can receive a badge.
 use super::*;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use windows::{
     core::GUID,
     Win32::{
@@ -17,8 +17,15 @@ use windows::{
 use windows_sys::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static EPOCH: AtomicUsize = AtomicUsize::new(0);
 pub fn notifications_enabled(value: bool) {
-    ENABLED.store(value, Ordering::Relaxed);
+    if ENABLED.load(Ordering::Acquire) != value {
+        ENABLED.store(value, Ordering::Release);
+        EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+}
+pub(crate) fn enabled() -> bool {
+    ENABLED.load(Ordering::Acquire)
 }
 
 // Caller initializes a WinRT apartment. No RequestAccessAsync or mutations.
@@ -82,14 +89,18 @@ fn property(store: IPropertyStore) -> Option<String> {
     let value = unsafe { store.GetValue(&AUMID).ok()? }.to_string();
     (!value.is_empty()).then_some(value)
 }
-fn assigned_id(app: &Identity) -> Option<String> {
+fn assigned_id(app: &Identity, matches: &impl Fn(&str) -> bool) -> Option<String> {
     unsafe {
         if app.window != 0 {
             if !belongs_to(app.window, app.pid) {
                 return None;
             }
             let hwnd = windows::Win32::Foundation::HWND(app.window as HWND);
-            if let Some(id) = SHGetPropertyStoreForWindow(hwnd).ok().and_then(property) {
+            if let Some(id) = SHGetPropertyStoreForWindow(hwnd)
+                .ok()
+                .and_then(property)
+                .filter(|id| matches(id))
+            {
                 return Some(id);
             }
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, app.pid);
@@ -99,7 +110,11 @@ fn assigned_id(app: &Identity) -> Option<String> {
                 let result = GetApplicationUserModelId(h, &mut len, buf.as_mut_ptr());
                 CloseHandle(h);
                 if result == 0 && len > 1 && len <= buf.len() as u32 {
-                    return String::from_utf16(&buf[..len as usize - 1]).ok();
+                    if let Ok(id) = String::from_utf16(&buf[..len as usize - 1]) {
+                        if matches(&id) {
+                            return Some(id);
+                        }
+                    }
                 }
             }
         }
@@ -111,7 +126,7 @@ fn assigned_id(app: &Identity) -> Option<String> {
         let file: IPersistFile = link.cast().ok()?;
         file.Load(PCWSTR(wide_path(path).as_ptr()), STGM_READ)
             .ok()?;
-        property(link.cast().ok()?)
+        property(link.cast().ok()?).filter(|id| matches(id))
     }
 }
 type Counts = HashMap<Identity, u32>;
@@ -126,7 +141,10 @@ fn snapshot(apps: Vec<Identity>) -> Counts {
             if counts.is_empty() {
                 break;
             }
-            if let Some(n) = assigned_id(&app).and_then(|key| counts.remove(&key)) {
+            // Desktop apps can register separate shortcut, process and window IDs. Match only a published ID, never a title or a substring.
+            if let Some(n) = assigned_id(&app, &|key| counts.contains_key(key))
+                .and_then(|key| counts.remove(&key))
+            {
                 result.insert(app, n);
             }
         }
@@ -136,14 +154,21 @@ fn snapshot(apps: Vec<Identity>) -> Counts {
 }
 #[derive(Default)]
 pub(super) struct Badges {
+    epoch: usize,
     next: Option<Instant>,
     pending: Option<Receiver<Counts>>,
     counts: Counts,
 }
 impl Badges {
     pub(super) fn update(&mut self, apps: &mut [App]) {
-        if !ENABLED.load(Ordering::Relaxed) {
-            *self = Self::default();
+        let epoch = EPOCH.load(Ordering::Acquire);
+        if self.epoch != epoch {
+            *self = Self {
+                epoch,
+                ..Default::default()
+            };
+        }
+        if !enabled() {
             return;
         }
         if let Some(rx) = &self.pending {
@@ -166,9 +191,11 @@ impl Badges {
             let (tx, rx) = mpsc::channel();
             let ids = apps.iter().map(Identity::from).collect();
             self.pending = Some(rx);
-            self.next = Some(Instant::now() + Duration::from_secs(12));
+            self.next = Some(Instant::now() + Duration::from_secs(6));
             std::thread::spawn(move || {
-                let _ = tx.send(snapshot(ids));
+                if enabled() && epoch == EPOCH.load(Ordering::Acquire) {
+                    let _ = tx.send(snapshot(ids));
+                }
             });
         }
         if !self.counts.is_empty() {
@@ -197,7 +224,7 @@ fn verified_badges() {
     let ids: Vec<_> = apps.list().iter().map(Identity::from).collect();
     let (keys, matched) = std::thread::spawn(move || unsafe {
         RoInitialize(RO_INIT_MULTITHREADED).unwrap();
-        let keys = ids.iter().filter_map(assigned_id).count();
+        let keys = ids.iter().filter_map(|a| assigned_id(a, &|_| true)).count();
         RoUninitialize();
         (keys, snapshot(ids))
     })

@@ -110,6 +110,10 @@ struct CardOptions {
     short_date: bool,
     relative_days: bool,
     hide_cover: bool,
+    gauge: bool,
+    metric_order: u8,
+    cover_blur: bool,
+    player_bars: bool,
 }
 impl CardOptions {
     fn relative_day(self, index: usize) -> Option<&'static str> {
@@ -164,8 +168,8 @@ impl Fonts {
         offline: bool,
     ) -> Pixmap {
         let mut b = self.card_base(i, r, stats, data, offline);
-        if i == 1 {
-            meters(&mut b, stats.usage.map(|v| v.unwrap_or_default() as f32));
+        if i == 1 && card_page(1) == 0 {
+            self.sample_bars(&mut b, &stats);
         }
         b
     }
@@ -256,60 +260,7 @@ impl Fonts {
                     t,
                 );
             }
-            1 => {
-                use crate::metrics::gb;
-                let details = [
-                    stats.ghz.map(|f| format!("{f:.2} ГГц").replace('.', ",")),
-                    stats
-                        .vram
-                        .map(|m| format!("VRAM  {} / {} ГБ", gb(m.used), gb(m.total))),
-                    stats.ram.map(|m| {
-                        format!(
-                            "{} / {} ГБ",
-                            gb(m.used),
-                            gb(stats.installed.unwrap_or(m.total))
-                        )
-                    }),
-                ];
-                for (j, val) in stats.usage.into_iter().enumerate() {
-                    let y = 35. + 42. * j as f32;
-                    let ink = [ICE, LILAC, PINK][j];
-                    circle(&mut b, 33., y, 4., ink, t);
-                    label(&mut b, ["CPU", "GPU", "RAM"][j], 73., y, 21., WHITE);
-                    let value = val.map(|v| format!("{v}%")).unwrap_or_else(|| "—".into());
-                    label(&mut b, &value, 356., y, 21., WHITE);
-                    let detail = details[j].as_deref().unwrap_or("—");
-                    if j < 2 || stats.ram_c.is_some() {
-                        let temp = [stats.cpu_c, stats.gpu_c, stats.ram_c][j]
-                            .map(|c| format!("{c} °C"))
-                            .unwrap_or_else(|| "— °C".into());
-                        let size = if detail.chars().count() > 16 {
-                            13.
-                        } else {
-                            15.
-                        };
-                        label(&mut b, detail, 174., y - 6., size, PALE);
-                        let hot = [stats.cpu_c, stats.gpu_c, stats.ram_c][j]
-                            .is_some_and(|v| v >= crate::palette::threshold(j));
-                        label(
-                            &mut b,
-                            &temp,
-                            279.,
-                            y - 6.,
-                            16.,
-                            if hot { [255, 124, 96, 255] } else { ink },
-                        );
-                    } else {
-                        label(&mut b, detail, 210., y - 6., 16., PALE);
-                    }
-                    fill(
-                        &mut b,
-                        &round(119., y + 8., 182., 6., 3.),
-                        &solid([159, 126, 187, 72]),
-                        t,
-                    );
-                }
-            }
+            1 => trends::overview(self, &mut b, &stats),
             _ => {
                 if let Some(f) = data {
                     let c = f.condition.to_lowercase();
@@ -465,7 +416,12 @@ fn temp(n: i32) -> String {
     }
 }
 
-pub(crate) fn meters(b: &mut Pixmap, values: [f32; 3]) {
+pub(crate) fn meters(
+    b: &mut Pixmap,
+    values: [f32; 3],
+    cfg: &crate::config::Settings,
+    vram: Option<crate::metrics::Memory>,
+) {
     if card_page(1) == 4 {
         trends::thermal_head(b);
         return;
@@ -473,24 +429,27 @@ pub(crate) fn meters(b: &mut Pixmap, values: [f32; 3]) {
     if card_page(1) != 0 {
         return;
     }
-    usage_bars(b, values)
+    let [a, c, d] = values;
+    trends::bars(
+        b,
+        [
+            a,
+            c,
+            d,
+            crate::metrics::memory_usage(vram).unwrap_or_default() as f32,
+        ],
+        cfg.metric_order,
+        cfg.gauge,
+    )
 }
-pub(crate) fn usage_bars(b: &mut Pixmap, values: [f32; 3]) {
-    let t = Transform::from_scale(b.width() as f32 / 412., b.height() as f32 / 154.);
-    for (j, v) in values.into_iter().enumerate() {
-        if v <= 0. {
-            continue;
-        }
-        let ink = [ICE, LILAC, PINK][j];
-        let width = (v.min(100.) * 1.82).max(6.);
-        let mut dim = ink;
-        dim[3] = 145;
-        fill(
+impl Fonts {
+    pub(crate) fn sample_bars(&self, b: &mut Pixmap, s: &crate::metrics::Snapshot) {
+        trends::bars(
             b,
-            &round(119., 43. + 42. * j as f32, width, 6., 3.),
-            &gradient(119., 0., width, 0., &[dim, ink]),
-            t,
-        );
+            s.loads().map(|n| n.unwrap_or_default() as f32),
+            self.options.metric_order,
+            self.options.gauge,
+        )
     }
 }
 
@@ -587,7 +546,7 @@ impl Glyphs {
 pub(crate) fn advance(font: &Font, ch: char, size: f32) -> f32 {
     GLYPHS.with_borrow_mut(|cache| cache.get(font, ch, size).0.advance_width)
 }
-type BackgroundKey = (i32, i32, u32, [Ink; 7]);
+type BackgroundKey = (i32, i32, u32, (bool, u8, bool), [Ink; 7]);
 thread_local! {
     static GLYPHS:std::cell::RefCell<Glyphs>=std::cell::RefCell::new(Glyphs::default());
     static BACKGROUND:std::cell::RefCell<Option<(BackgroundKey,Pixmap)>>=const{std::cell::RefCell::new(None)};
@@ -597,6 +556,7 @@ pub(crate) fn card_background(r: BoxPx) -> Pixmap {
         r.w,
         r.h,
         crate::palette::radius(17.).to_bits(),
+        crate::palette::frame_style(),
         [
             [15, 4, 25, 100],
             [40, 22, 57, 236],
@@ -618,6 +578,18 @@ pub(crate) fn card_background(r: BoxPx) -> Pixmap {
         let s = r.w as f32 / 412.;
         let t = Transform::from_scale(s, r.h as f32 / 154.);
         let bg = round(5., 5., 402., 144., 17.);
+        let shadow = crate::palette::frame_style().1;
+        if shadow > 0 {
+            for (width, alpha) in [(9., 0.3), (7., 0.6), (5., 0.9)] {
+                line(
+                    &mut b,
+                    &bg,
+                    &solid([3, 1, 7, (shadow as f32 * alpha) as u8]),
+                    width,
+                    t,
+                );
+            }
+        }
         line(&mut b, &bg, &solid([15, 4, 25, 100]), 5., t);
         fill(
             &mut b,
@@ -625,7 +597,9 @@ pub(crate) fn card_background(r: BoxPx) -> Pixmap {
             &gradient(155., 0., 67., 154., &[[40, 22, 57, 236], [16, 11, 30, 242]]),
             t,
         );
-        line(&mut b, &bg, &edge(412., 154.), 1.5, t);
+        if crate::palette::frame_style().0 {
+            line(&mut b, &bg, &edge(412., 154.), 1.5, t);
+        }
         if b.data().len() <= 1024 * 1024 {
             *slot = Some((key, b.clone()));
         }
@@ -704,7 +678,14 @@ impl Fonts {
                     t,
                 );
             }
-            line(&mut b, &bg, &edge(412., 154.), 1.5, t);
+            if crate::palette::frame_style().0 {
+                line(&mut b, &bg, &edge(412., 154.), 1.5, t);
+            }
+        }
+        if self.options.cover_blur && !self.options.hide_cover {
+            if let Some(art) = &m.cover {
+                crate::player::backdrop(&mut b, art, 17.);
+            }
         }
         let (center, available) = if m.lines.is_some() {
             (206., 364.)
@@ -801,7 +782,7 @@ impl Fonts {
                 PALE,
             );
         }
-        if m.playing && m.lines.is_none() {
+        if m.playing && m.lines.is_none() && self.options.player_bars {
             let paint = gradient(316., 0., 66., 0., &[LILAC, PINK]);
             for (i, h) in PLAYER_BARS.get().iter().enumerate() {
                 if *h > 0 {
@@ -1048,38 +1029,7 @@ impl Fonts {
                     );
                 }
             }
-            (1, 1) => {
-                for j in 0..3 {
-                    let y = 35. + 42. * j as f32;
-                    let ink = [ICE, LILAC, PINK][j];
-                    label(b, ["CPU", "GPU", "RAM"][j], 52., y, 17., ink);
-                    label(
-                        b,
-                        &unit(stats.usage[j].map(|v| v as i32), "%"),
-                        357.,
-                        y,
-                        18.,
-                        WHITE,
-                    );
-                    fill(
-                        b,
-                        &round(92., y - 16., 220., 32., 8.),
-                        &solid([100, 75, 129, 55]),
-                        t,
-                    );
-                    for (n, value) in stats.history.iter().enumerate() {
-                        if let Some(v) = value[j] {
-                            let h = 2. + v as f32 * 0.22;
-                            fill(
-                                b,
-                                &round(98. + n as f32 * 7., y + 12. - h, 4., h, 2.),
-                                &solid(ink),
-                                t,
-                            );
-                        }
-                    }
-                }
-            }
+            (1, 1) => trends::loads(self, b, &stats),
             (1, 2) => {
                 row(
                     b,
@@ -1400,7 +1350,7 @@ fn cached_widget_pages() {
 fn check_widget_pages(forecast: Forecast, offline: bool) {
     let fonts = Fonts::load().unwrap();
     let mut stats = crate::metrics::Metrics::new().sample();
-    stats.history[29] = stats.usage.map(|n| n.map(|v| v as u8));
+    stats.history[29] = stats.loads().map(|n| n.map(|v| v as u8));
     let r = BoxPx::new(0, 0, 412, 154);
     let render = |i| {
         let card = fonts.card(i, r, stats, Some(&forecast), offline);
@@ -1541,7 +1491,7 @@ pub(crate) fn player_levels(levels: &crate::audio::Levels) -> bool {
     if NEXT_BARS.get().is_some_and(|at| at > now) {
         return false;
     }
-    NEXT_BARS.set(Some(now + std::time::Duration::from_millis(220)));
+    NEXT_BARS.set(Some(now + std::time::Duration::from_millis(65)));
     let next = std::array::from_fn(|i| {
         let peak = levels[i * levels.len() / 12..(i + 1) * levels.len() / 12]
             .iter()
@@ -1651,4 +1601,18 @@ fn bounded_widget_cache() {
     assert_ne!(base.data(), card_background(rect).data());
     cfg.card_opacity = 100;
     crate::palette::select(&cfg, None, None);
+}
+
+thread_local! {static SAMPLE_PHASE:std::cell::Cell<f32>=const{std::cell::Cell::new(0.)};}
+pub(crate) fn sample_phase(t: f32) {
+    SAMPLE_PHASE.set(t);
+}
+pub(crate) fn preview_player<T>(render: impl FnOnce() -> T) -> T {
+    let t = SAMPLE_PHASE.get();
+    let old = PLAYER_BARS.replace(std::array::from_fn(|i| {
+        (9. + 6. * (i as f32 * 1.72 + t * 7.).sin()) as u8
+    }));
+    let image = render();
+    PLAYER_BARS.set(old);
+    image
 }

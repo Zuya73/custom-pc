@@ -200,7 +200,7 @@ impl Sample<'_> {
         self.card([206. - w / 2., y, w, h], custom || (!stock && c.dock));
         for i in 0..6 {
             let x = 206. + (i as f32 - 2.5) * pitch;
-            let hover = i == 4 && custom && c.dock_effects && c.animations;
+            let hover = i == 4 && custom && c.dock_effects && c.animations && c.dock_zoom;
             if i == 4 {
                 self.rect([x - 18., y + 3., 36., h - 6.], 8., &[DIM]);
                 if hover {
@@ -212,8 +212,16 @@ impl Sample<'_> {
                 x,
                 y + h / 2. - if hover { 3. } else { 0. },
                 if hover { h * 0.71 } else { h * 0.56 },
-                i,
-            )
+                if custom && i >= 2 {
+                    2 + (i - 2 + c.dock_set as usize) % 5
+                } else {
+                    i
+                },
+            );
+            if i == 3 && custom && c.notifications && c.dock_badges {
+                self.dot(x + 10., y + 11., 7., PINK);
+                self.label(x + 10., y + 11., "3", 10., DARK);
+            }
         }
     }
     fn start(&mut self) {
@@ -224,14 +232,15 @@ impl Sample<'_> {
         self.rect([24., 14., 364., 30.], 14., &[DARK]);
         self.icon(42., 29., 18., 1);
         self.label(150., 29., "Поиск приложений и файлов", 12., PALE);
-        self.rect([24., 51., 65., 22.], 10., &[DIM]);
-        for (i, name) in ["Все", "Работа", "Игры", "Папки"].iter().enumerate() {
+        let active = self.c.dock_set.min(4) as usize;
+        self.rect([24. + 76. * active as f32, 51., 65., 22.], 10., &[DIM]);
+        for (i, name) in crate::dock_apps::groups::NAMES.iter().enumerate() {
             self.label(
                 56. + i as f32 * 76.,
                 62.,
                 name,
                 12.,
-                if i == 0 { WHITE } else { LILAC },
+                if i == active { WHITE } else { LILAC },
             )
         }
         for (i, name) in ["Проекты", "Дизайн", "Музыка", "Редактор", "Почта"]
@@ -241,6 +250,28 @@ impl Sample<'_> {
             let x = 56. + i as f32 * 75.;
             self.icon(x, 97., 28., i + 2);
             self.label(x, 126., name, 12., WHITE)
+        }
+        if self.c.panel_mode == PanelMode::Custom {
+            let k = self.c.start_scale.clamp(80, 120) as f32 / 120.;
+            let mut scaled = Pixmap::new(412, 150).unwrap();
+            let x = (1. - k)
+                * match self.c.start_side {
+                    1 => 0.,
+                    2 => 412.,
+                    _ => 206.,
+                };
+            scaled.draw_pixmap(
+                0,
+                0,
+                self.b.as_ref(),
+                &PixmapPaint {
+                    quality: tiny_skia::FilterQuality::Bicubic,
+                    ..Default::default()
+                },
+                Transform::from_scale(k, k).post_translate(x, 150. * (1. - k)),
+                None,
+            );
+            self.b = scaled;
         }
     }
     fn tray(&mut self) {
@@ -310,6 +341,27 @@ impl Sample<'_> {
                 14.,
                 PALE,
             )
+        }
+        if c.dock_temps && c.panel_mode == PanelMode::Custom {
+            let mut b = Pixmap::new(412, 150).unwrap();
+            b.draw_pixmap(
+                44,
+                0,
+                self.b.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+            let temp = crate::dock_draw::thermal(self.f, [Some(54), Some(62)]);
+            b.draw_pixmap(
+                11,
+                90,
+                temp.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+            self.b = b;
         }
     }
     fn speaker(&mut self, x: f32, y: f32) {
@@ -406,6 +458,10 @@ fn panel_sample_examples() {
     let mut c = Settings::new(crate::config::Rect::new(0, 0, 2560, 1440));
     c.panel_mode = PanelMode::Custom;
     c.notifications = true;
+    c.dock_temps = true;
+    c.dock_badges = true;
+    c.start_side = 1;
+    c.dock_set = 2;
     c.switcher = true;
     c.volume_osd = true;
     c.audio = true;

@@ -144,7 +144,17 @@ impl View {
         use Action::*;
         use Sample::*;
         let a = list[self.selected.min(list.len() - 1)].1;
+        if let New(id) = a {
+            return match new_settings::sample(id, self.session.card) {
+                n @ 100..=105 => Panel(n - 100),
+                n @ 200..=218 => Widget(n - 200),
+                n @ 0..=9 => Effect(n),
+                _ => Current,
+            };
+        }
         match self.tab {
+            22 => Widget(self.session.card),
+            23 => Widget(3),
             1 => Panel([0, 1, 2, 5][self.page.min(3)]),
             2 | 10 | 13 | 16 => Widget(self.session.card),
             3 => Effect(0),
@@ -189,7 +199,8 @@ impl View {
 
     fn pages(&self, sample: Sample) -> &'static [&'static str] {
         match sample {
-            Sample::Widget(_) if !matches!(self.tab, 16 | 6) => &["Стиль карточки", "Параметры"],
+            Sample::Widget(_) if !matches!(self.tab, 16 | 6) => &["Стиль", "Параметры", "Размер"],
+            Sample::Widget(_) => &["Параметры", "Размер"],
             Sample::Panel(_) if self.tab == 1 => &["Панель", "Пуск", "Трей", "Окна"],
             _ => &[],
         }
@@ -202,10 +213,19 @@ impl View {
         let sample = self.sample(s, list);
         let mut out = Vec::new();
         if let Sample::Widget(i) = sample {
+            if self.page == self.pages(sample).len() - 1 {
+                if self.tab >= 20 && !list.iter().any(|r| r.1 == PickCard) {
+                    out.push(("Карточка", PickCard, Step(layout_editor::LABELS[i].into())));
+                }
+                out.extend(new_settings::card_rows(s, i));
+                return out;
+            }
             if self.page == 0 && !matches!(self.tab, 16 | 6) {
+                let allow = self.tab >= 20 && !list.iter().any(|r| r.1 == PickCard);
                 return rows_for(16, s, self.session.slot, i)
                     .into_iter()
-                    .skip(1)
+                    .skip(usize::from(!allow))
+                    .take(5)
                     .collect();
             }
             if self.tab != 15 {
@@ -246,6 +266,8 @@ impl View {
                     Step(format!("{} %", s.scale)),
                 ));
             }
+            out.retain(|r| !list.iter().any(|m| m.1 == r.1) || self.tab < 20);
+            out.truncate(5);
             return out;
         }
         // Related controls are always live. Don't mirror the same toggle twice.
@@ -319,6 +341,10 @@ impl View {
     }
     pub(super) fn pick(&self, s: &Settings, list: &[Row], x: i32, y: i32) -> Option<Hit> {
         if let Some(h) = hit(x, y, list) {
+            if let Hit::Tab(id) = h {
+                let base = BASE_ORDER.iter().position(|v| *v == id)?;
+                return ORDER.get(self.nav * PER_PAGE + base).copied().map(Hit::Tab);
+            }
             return Some(h);
         }
         if !(X..X + 412).contains(&x) {
@@ -365,6 +391,9 @@ impl View {
         };
         if let Sample::Widget(card) = self.sample(cfg, list) {
             self.session.card = card;
+            if row.1 == Action::PickCard && self.tab == 23 {
+                self.select(22);
+            }
         }
         self.session.change(cfg, row.1, dir, area)
     }
@@ -373,7 +402,19 @@ impl View {
         let sample = self.sample(s, list);
         let pages = self.pages(sample);
         tile(b, 742, 25, 1, H - 50, [170, 130, 220, 53]);
-        label(b, f, "ПРЕДПРОСМОТР", X + 5, 31, 12., LILAC);
+        label(
+            b,
+            f,
+            if self.compare.is_some() {
+                "СЛЕВА ДО   /   СПРАВА ПОСЛЕ"
+            } else {
+                "ПРЕДПРОСМОТР"
+            },
+            X + 5,
+            31,
+            12.,
+            LILAC,
+        );
         label(b, f, sample.title(), X + 5, 61, 19., WHITE);
         if let Sample::Widget(i) = sample {
             let on = if i < 4 { !s.hidden[i] } else { s.extra[i - 4] };
@@ -391,7 +432,32 @@ impl View {
                 if on { ICE } else { MUTED },
             );
         }
-        self.cache.draw(b, sample, f, s);
+        tile(
+            b,
+            981,
+            15,
+            142,
+            30,
+            if self.compare.is_some() {
+                [86, 55, 115, 255]
+            } else {
+                [53, 34, 76, 255]
+            },
+        );
+        text(
+            b,
+            &f.semibold,
+            if self.compare.is_some() {
+                "Закрыть сравнение"
+            } else {
+                "До  /  После"
+            },
+            (1052., 30.),
+            13.,
+            0.,
+            PALE,
+        );
+        self.paint_example(b, sample, f, s);
         if pages.is_empty() {
             label(
                 b,
@@ -460,6 +526,15 @@ impl View {
                 Action::ResetCard => "Исходный стиль",
                 _ => name,
             };
+            let card = if let Sample::Widget(i) = sample {
+                i
+            } else {
+                self.session.card
+            };
+            let range = tools::range(a, s, card);
+            if let Some(bounds) = range {
+                tools::track(b, 773, y + 33, 209, bounds);
+            }
             let mid = (y + 22) as f32;
             let width = if matches!(c, Control::Toggle(_)) {
                 320.
@@ -476,7 +551,7 @@ impl View {
                 f,
                 name,
                 X + 13,
-                y + 22,
+                if range.is_some() { y + 14 } else { y + 22 },
                 size * (width / len).min(1.),
                 if hot { WHITE } else { PALE },
             );
@@ -605,6 +680,127 @@ impl View {
     }
 }
 
+impl View {
+    pub(super) fn slider_at(
+        &mut self,
+        s: &Settings,
+        list: &[Row],
+        x: i32,
+        y: i32,
+    ) -> Option<tools::Slider> {
+        if (232..507).contains(&x) && y >= 90 && (28..46).contains(&((y - 90) % 53)) {
+            let i = ((y - 90) / 53) as usize;
+            let a = list.get(i)?.1;
+            let slider = tools::Slider::begin(s, a, self.session.card, false)?;
+            self.inspect(list, i);
+            self.focus = Some(i);
+            return Some(slider);
+        }
+        if (765..992).contains(&x) && y >= Y && (26..43).contains(&((y - Y) % PITCH)) {
+            let i = ((y - Y) / PITCH) as usize;
+            let a = self.details(s, list).get(i)?.1;
+            let card = if let Sample::Widget(k) = self.sample(s, list) {
+                k
+            } else {
+                self.session.card
+            };
+            let slider = tools::Slider::begin(s, a, card, true)?;
+            self.focus = Some(list.len() + i);
+            return Some(slider);
+        }
+        None
+    }
+    pub(super) fn animates(&self, cfg: &Settings, list: &[Row]) -> bool {
+        if list.is_empty() || self.compare.is_some() {
+            return false;
+        }
+        match self.sample(cfg, list) {
+            Sample::Effect(0) => cfg.audio,
+            Sample::Widget(3) => cfg.player_bars,
+            Sample::Widget(_) => cfg.theme_flow && cfg.theme_edge,
+            _ => false,
+        }
+    }
+    fn paint_example(&self, b: &mut Pixmap, sample: Sample, f: &Fonts, s: &Settings) {
+        if sample == Sample::Widget(3)
+            && s.player_bars
+            && s.animations
+            && self.compare.is_none()
+            && self.phase > 0.
+        {
+            crate::draw::sample_phase(self.phase);
+            let player = sample.image(f, s);
+            crate::draw::sample_phase(0.);
+            b.draw_pixmap(
+                X,
+                86,
+                player.as_ref(),
+                &Default::default(),
+                Transform::identity(),
+                None,
+            );
+        } else if self.phase > 0.
+            && self.compare.is_none()
+            && sample == Sample::Effect(0)
+            && s.audio
+            && s.animations
+        {
+            let frame = effect_sample::animate(f, s, 0, self.phase);
+            b.draw_pixmap(
+                X,
+                86,
+                frame.as_ref(),
+                &Default::default(),
+                Transform::identity(),
+                None,
+            );
+        } else {
+            self.cache.draw(b, sample, f, s);
+        }
+        if let Some(width) = self.compare {
+            let base = &self.session.before;
+            let old = crate::palette::preview(base, || sample.image(f, base));
+            let w = width.min(old.width() as i32).max(0) as usize;
+            let stride = b.width() as usize;
+            for (row, data) in old
+                .data()
+                .chunks_exact(old.width() as usize * 4)
+                .take(154)
+                .enumerate()
+            {
+                let a = ((86 + row) * stride + X as usize) * 4;
+                b.data_mut()[a..a + w * 4].copy_from_slice(&data[..w * 4]);
+            }
+            let x = (X + width).clamp(X + 2, X + 410);
+            tile(b, x - 1, 86, 2, 150, WHITE);
+            circle(b, x as f32, 160., 10., WHITE, Transform::identity());
+            text(
+                b,
+                &f.semibold,
+                "↔",
+                (x as f32, 159.),
+                14.,
+                0.,
+                [22, 12, 36, 255],
+            );
+        } else if matches!(sample, Sample::Widget(_))
+            && s.theme_flow
+            && s.theme_edge
+            && s.animations
+        {
+            let offset = (self.phase * 1.6).sin() * 140.;
+            let outline = round(760., 91., 404., 140., 17.);
+            line(
+                b,
+                &outline,
+                &gradient(770. + offset, 91., 320., 150., &[ICE, LILAC, PINK]),
+                1.3,
+                Transform::identity(),
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,7 +835,7 @@ mod tests {
                 assert_eq!(s.hidden, [true; 4]);
                 assert_eq!(s.extra, [false; 15]);
                 v.next_page(&s, &list);
-                assert_eq!(v.pick(&s, &list, X + 311, 260), Some(Hit::Page(1)));
+                assert_eq!(v.pick(&s, &list, X + 205, 260), Some(Hit::Page(1)));
                 assert!(v.activate(&mut s, &list, list.len(), 1, area));
                 assert!(matches!(visibility(i, &s).2, Control::Toggle(true)));
                 assert!(v.activate(&mut s, &list, n, 1, area));
@@ -701,7 +897,7 @@ mod tests {
                 (1157, 33, Hit::Close),
                 (240, 221, Hit::Inspect(2)),
                 (691, 220, Hit::Row(2, 1)),
-                (1040, 265, Hit::Page(1)),
+                (964, 265, Hit::Page(1)),
                 (1014, 314, Hit::Row(list.len(), -1)),
             ] {
                 let p = POINT {

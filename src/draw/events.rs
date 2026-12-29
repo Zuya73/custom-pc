@@ -521,6 +521,7 @@ mod editor {
 struct Agenda {
     items: Vec<Item>,
     delivered: BTreeSet<Item>,
+    reminded: BTreeSet<Item>,
     invalid: bool,
     next: Option<Instant>,
     reload: Option<Instant>,
@@ -546,11 +547,28 @@ impl Agenda {
             }
         }
         if repaint || self.minute != Some(now) {
+            // Recover a missed minute after a short sleep without flooding
+            // the desktop with old events when the machine wakes up.
+            let since = self
+                .minute
+                .filter(|t| *t <= now)
+                .unwrap_or(now)
+                .max(now - chrono::Duration::minutes(10));
             self.minute = Some(now);
-            self.delivered.retain(|(date, _)| date.date() >= now.date());
-            for item in self.items.iter().filter(|(at, _)| *at == now) {
-                if self.delivered.insert(item.clone()) {
-                    notices.push(format!("{} · {}", now.format("%H:%M"), item.1));
+            self.delivered.retain(|(date, _)| *date >= since);
+            self.reminded.retain(|(date, _)| *date >= now);
+            let soon = now + chrono::Duration::minutes(10);
+            for item in self
+                .items
+                .iter()
+                .filter(|(at, _)| *at >= since && *at <= soon)
+            {
+                if item.0 <= now {
+                    if self.delivered.insert(item.clone()) {
+                        notices.push(format!("{} · {}", item.0.format("%H:%M"), item.1));
+                    }
+                } else if item.0 == soon && self.reminded.insert(item.clone()) {
+                    notices.push(format!("Через 10 мин · {}", item.1));
                 }
             }
         }
@@ -603,7 +621,12 @@ pub(super) fn draw(fonts: &Fonts, b: &mut Pixmap, t: Transform) {
         label(b, "События", 68., 26., 18., WHITE);
         label(
             b,
-            &now.format("%d.%m    %H:%M").to_string(),
+            &now.format(if fonts.options.clock_12h {
+                "%d.%m  %I:%M %p"
+            } else {
+                "%d.%m    %H:%M"
+            })
+            .to_string(),
             322.,
             26.,
             15.,
@@ -621,7 +644,13 @@ pub(super) fn draw(fonts: &Fonts, b: &mut Pixmap, t: Transform) {
             let y = 56. + 28. * i as f32;
             label(
                 b,
-                &date.format("%d.%m  %H:%M").to_string(),
+                &date
+                    .format(if fonts.options.clock_12h {
+                        "%d.%m  %I:%M %p"
+                    } else {
+                        "%d.%m  %H:%M"
+                    })
+                    .to_string(),
                 77.,
                 y,
                 14.,
@@ -712,6 +741,27 @@ mod tests {
         assert_eq!(read(&path), Some(Vec::new()));
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn reminder_then_resume_once() {
+        let mut a = Agenda::default();
+        let now = super::super::local();
+        let event = now + chrono::Duration::minutes(10);
+        let t = Instant::now();
+        let items = vec![(event, "Сбор".to_string())];
+        let first = a.update(t, now, Some(Some(items)));
+        assert_eq!(first.1, ["Через 10 мин · Сбор"]);
+        assert!(a.update(t, now, None).1.is_empty());
+        assert_eq!(
+            a.update(t, event + chrono::Duration::minutes(2), None)
+                .1
+                .len(),
+            1
+        );
+        assert!(a
+            .update(t, event + chrono::Duration::minutes(3), None)
+            .1
+            .is_empty());
     }
     #[test]
     fn timer_only_once() {

@@ -110,6 +110,7 @@ pub(super) struct Editor {
     current: usize,
     last_point: Option<(i32, i32)>,
     drag: Option<(i32, i32, Rect)>,
+    resizing: Option<(i32, i32, i32, bool)>,
 }
 impl Editor {
     pub(super) fn selected(&self, s: &Settings) -> Option<usize> {
@@ -135,6 +136,7 @@ impl Editor {
     }
     pub(super) fn cancel(&mut self) {
         self.drag = None;
+        self.resizing = None;
         self.last_point = None;
     }
     pub(super) fn dragging(&self) -> bool {
@@ -158,6 +160,22 @@ impl Editor {
         let map = Map::new(&displays);
         let (px, py) = map.point(x, y);
         if let Some((dx, dy, old)) = self.drag {
+            if let Some((sx, sy, scale, left)) = self.resizing {
+                let sign = if left { -1 } else { 1 };
+                let delta =
+                    ((px - sx) * 412 * sign + (py - sy) * 154) as f32 / (412. * 412. + 154. * 154.);
+                let scale =
+                    (((scale as f32 + delta * 100.) / 5.).round() as i32 * 5).clamp(65, 150);
+                let width = (scale * 412 + 50) / 100;
+                let next = Rect::new(
+                    if left { old.right() - width } else { old.x },
+                    old.y,
+                    width,
+                    (scale * 154 + 50) / 100,
+                );
+                self.drag = Some((dx, dy, next));
+                return next != old;
+            }
             if let Some(&work) = displays.iter().find(|r| inside(**r, px, py)) {
                 let next = s.snap_widget(
                     self.current,
@@ -170,6 +188,20 @@ impl Editor {
             return false;
         }
         let rects = positions(s);
+        if let Some(i) = self.selected(s) {
+            let card = map.project(rects[i]);
+            let left = card.x + card.w / 2 > 477;
+            let grip = if left { card.x + 4 } else { card.right() - 4 };
+            if (x - grip).abs() <= 7
+                && (y - card.bottom() + 4).abs() <= 7
+                && s.locked.get(i) != Some(&true)
+            {
+                self.current = i;
+                self.drag = Some((0, 0, rects[i]));
+                self.resizing = Some((px, py, s.card_scale(i), left));
+                return true;
+            }
+        }
         if !self.pick(s, x, y, map, &rects) {
             return false;
         }
@@ -186,6 +218,28 @@ impl Editor {
         let group = s.stacks[self.current];
         if group != 0 && (0..4).any(|i| s.stacks[i] == group && s.locked[i]) {
             return false;
+        }
+        if s.column[self.current] && (0..4).any(|i| s.column[i] && s.locked[i]) {
+            return false;
+        }
+        if self.resizing.is_some() || s.column[self.current] {
+            let old = s.clone();
+            if self.resizing.is_some() {
+                let scale = ((r.w * 100 + 206) / 412).clamp(65, 150) as u8;
+                if scale as i32 == s.card_scale(self.current) {
+                    return false;
+                }
+                for j in 0..19 {
+                    if j == self.current
+                        || (s.column[self.current] && s.column[j])
+                        || (group != 0 && s.stacks[j] == group)
+                    {
+                        s.widget_scale[j] = scale;
+                    }
+                }
+            }
+            s.move_card(self.current, r, crate::layer::work_for(r));
+            return *s != old;
         }
         let mut changed = false;
         for i in 0..19 {
@@ -209,7 +263,9 @@ impl Editor {
         let Some((_, _, r)) = self.drag.take() else {
             return false;
         };
-        self.commit(s, r)
+        let result = self.commit(s, r);
+        self.resizing = None;
+        result
     }
     pub(super) fn click(&mut self, s: &mut Settings, x: i32, y: i32) -> bool {
         if self.dragging() {
@@ -310,6 +366,50 @@ impl Editor {
                         WHITE,
                     );
                 }
+            }
+        }
+        if let Some(i) = selected {
+            if s.locked.get(i) != Some(&true) {
+                let r = map.project(cards[i]);
+                circle(
+                    b,
+                    if self
+                        .resizing
+                        .map_or(r.x + r.w / 2 > 477, |(_, _, _, left)| left)
+                    {
+                        r.x + 4
+                    } else {
+                        r.right() - 4
+                    } as f32,
+                    (r.bottom() - 4) as f32,
+                    5.,
+                    WHITE,
+                    t,
+                );
+                circle(
+                    b,
+                    if self
+                        .resizing
+                        .map_or(r.x + r.w / 2 > 477, |(_, _, _, left)| left)
+                    {
+                        r.x + 4
+                    } else {
+                        r.right() - 4
+                    } as f32,
+                    (r.bottom() - 4) as f32,
+                    3.,
+                    PINK,
+                    t,
+                );
+                label(
+                    b,
+                    f,
+                    "Тяните точку в нижнем углу карточки, чтобы изменить размер",
+                    231,
+                    486,
+                    13.,
+                    MUTED,
+                );
             }
         }
         let caption = selected.map_or_else(
