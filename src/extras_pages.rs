@@ -21,19 +21,38 @@ fn bar(b: &mut Pixmap, x: f32, y: f32, width: f32, pct: Option<u32>) {
     }
 }
 pub(super) fn disks(b: &mut Pixmap, f: &Fonts, s: &Snapshot) {
-    let n = |v: Option<i32>| v.map_or_else(|| "—".into(), |d| format!("{d}°"));
-    for i in 0..4 {
+    let rows = s
+        .volumes
+        .iter()
+        .zip(s.disk_activity)
+        .filter_map(|(volume, activity)| Some((volume.as_ref()?.0, activity?)));
+    for (i, (letter, active)) in rows.enumerate() {
         let x = 28. + 182. * (i % 2) as f32;
         let y = 66. + 43. * (i / 2) as f32;
-        let active = s.disk_activity[i].map_or_else(|| "—".into(), |v| format!("{v}%"));
-        label(b, f, x + 13., y, &format!("#{}", i + 1), ICE);
-        let temp = match s.drive_secondary[i] {
-            Some(t) => format!("{} / {t}°", n(s.drives[i])),
-            None => n(s.drives[i]),
-        };
-        label(b, f, x + 78., y, &temp, WHITE);
-        label(b, f, x + 151., y, &active, LILAC);
-        bar(b, x + 3., y + 14., 167., s.disk_activity[i])
+        label(b, f, x + 13., y, &format!("{letter}:"), ICE);
+        label(b, f, x + 146., y, &format!("{active}%"), WHITE);
+        bar(b, x + 3., y + 14., 167., Some(active));
+    }
+}
+pub(super) fn physical(b: &mut Pixmap, f: &Fonts, s: &Snapshot) {
+    let rows = s
+        .drives
+        .iter()
+        .zip(s.drive_secondary)
+        .enumerate()
+        .filter_map(|(i, (a, b))| {
+            let temp = match (*a, b) {
+                (Some(x), Some(y)) => format!("{x}° / {y}°"),
+                (Some(x), None) | (None, Some(x)) => format!("{x} °C"),
+                _ => return None,
+            };
+            Some((i + 1, temp))
+        });
+    for (i, (n, temp)) in rows.enumerate() {
+        let x = 70. + 181. * (i % 2) as f32;
+        let y = 74. + 42. * (i / 2) as f32;
+        label(b, f, x, y, &format!("Диск {n}"), ICE);
+        label(b, f, x + 90., y, &temp, WHITE);
     }
 }
 pub(super) fn battery(b: &mut Pixmap, f: &Fonts, s: &Snapshot, sample: &Sample) {
@@ -50,16 +69,21 @@ pub(super) fn battery(b: &mut Pixmap, f: &Fonts, s: &Snapshot, sample: &Sample) 
         })
         .collect();
     let low = levels.iter().filter(|v| **v <= 20).count();
-    let charge = s.battery.map_or_else(|| "—".into(), |v| format!("{v}%"));
+    let charge = s.battery.map(|v| format!("{v}%"));
     for (i, (name, v, ink)) in [
         ("Батарея ПК", charge, ICE),
-        ("Устройства", levels.len().to_string(), LILAC),
-        ("≤ 20 %", low.to_string(), PINK),
+        ("Устройства", Some(levels.len().to_string()), LILAC),
+        ("≤ 20 %", Some(low.to_string()), PINK),
     ]
     .into_iter()
+    .filter_map(|(name, v, ink)| Some((name, v?, ink)))
     .enumerate()
     {
-        let x = 85. + 121. * i as f32;
+        let x = if s.battery.is_some() {
+            85. + 121. * i as f32
+        } else {
+            115. + 182. * i as f32
+        };
         label(b, f, x, 73., name, PALE);
         let scale = b.width() as f32 / 412.;
         text(

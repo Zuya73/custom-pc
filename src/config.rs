@@ -415,6 +415,8 @@ pub struct Settings {
     #[serde(default)]
     pub auto_update: bool,
     #[serde(default = "enabled")]
+    pub release_notifications: bool,
+    #[serde(default = "enabled")]
     pub acrylic: bool,
     #[serde(default = "default_color")]
     pub custom_color: [u8; 3],
@@ -596,6 +598,7 @@ impl Settings {
             grid_step: default_grid(),
             snap: false,
             auto_update: false,
+            release_notifications: true,
             acrylic: true,
             custom_color: default_color(),
             radius: default_radius(),

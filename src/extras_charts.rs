@@ -69,44 +69,45 @@ fn frametime(s: &Snapshot) -> String {
 }
 pub(super) fn frames(b: &mut Pixmap, f: &Fonts, t: Transform, s: &Snapshot) {
     label(b, f, 66., 68., "60 с", ICE);
-    label(b, f, 178., 68., &format!("Кадр {}", frametime(s)), PALE);
-    label(
-        b,
-        f,
-        325.,
-        68.,
-        &format!(
-            "1% Low   {}",
-            s.low_one.map_or_else(|| "—".into(), |v| v.to_string())
-        ),
-        LILAC,
-    );
+    if s.frametime_ms.is_some() || s.fps.is_some() {
+        label(
+            b,
+            f,
+            if s.low_one.is_some() { 178. } else { 263. },
+            68.,
+            &format!("Кадр {}", frametime(s)),
+            PALE,
+        );
+    }
+    if let Some(low) = s.low_one {
+        label(b, f, 325., 68., &format!("1% Low   {low}"), LILAC);
+    }
     if s.frames.iter().all(Option::is_none) {
-        label(b, f, 206., 111., "Нет показаний FPS из AIDA64", PALE);
+        label(b, f, 206., 111., "Нет истории частоты кадров", PALE);
     } else {
         graph(b, t, &s.frames.map(|n| n.map(u32::from)), false);
     }
 }
 pub(super) fn sensors(b: &mut Pixmap, f: &Fonts, s: &Snapshot, page: u8) {
-    let val = |v: Option<u32>, u: &str| v.map_or_else(|| "—".into(), |n| format!("{n} {u}"));
-    let names = match page {
-        1 => ["CCD 1", "MOS", "Чипсет", "VRAM", "GPU 1", "GPU 2"],
-        _ => ["CPU", "SoC", "GPU", "+12 V", "RAM", "VRAM"],
+    let names = if page == 1 {
+        ["CCD 1", "MOS", "Чипсет", "VRAM", "GPU 1", "GPU 2"]
+    } else {
+        ["CPU", "SoC", "GPU", "+12 V", "RAM", "VRAM"]
     };
-    for (i, key) in names.into_iter().enumerate() {
-        let x = 67. + 181. * (i % 2) as f32;
-        let y = 69. + 28. * (i / 2) as f32;
-        let v = match (page, i) {
-            (1, 0..=3) => s.silicon[i].map_or_else(|| "—".into(), |n| format!("{n} °C")),
-            (1, _) => val(s.gpu_fans[i - 4], "об/м"),
-            (_, 0..=3) => {
-                s.volts[i].map_or_else(|| "—".into(), |v| format!("{v:.3} В").replace('.', ","))
-            }
-            _ => val(s.clocks[i - 4], "МГц"),
-        };
-        label(b, f, x, y, key, [ICE, LILAC, PINK][i / 2]);
-        label(b, f, x + 89., y, &v, WHITE)
-    }
+    let rows = names
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, name)| {
+            let text = match (page, i) {
+                (1, 0..=3) => format!("{} °C", s.silicon[i]?),
+                (1, _) => format!("{} об/мин", s.gpu_fans[i - 4]?),
+                (_, 0..=3) => format!("{:.3} В", s.volts[i]?).replace('.', ","),
+                _ => format!("{} МГц", s.clocks[i - 4]?),
+            };
+            Some((name, text))
+        })
+        .collect();
+    monitor::sensor_rows(b, f, rows);
 }
 #[test]
 fn distinguishes_average_from_frame_sensor() {

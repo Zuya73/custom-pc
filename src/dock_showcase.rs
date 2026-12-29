@@ -111,17 +111,15 @@ fn taskbar(f: &Fonts, apps: &[App], now: chrono::NaiveDateTime) -> Pixmap {
         0,
         1.,
     );
-    composite(&mut b, &bar::thermal(f, [Some(54), Some(62)]), 1252, 0, 1.);
+    composite(&mut b, &bar::thermal(f, [None, Some(62)]), 1252, 0, 1.);
     b
 }
 fn cards(f: &Fonts, b: &mut Pixmap, now: chrono::NaiveDateTime, sky: &Pixmap) {
     let memory = |used, total| Some(Memory { used, total });
     let stats = Snapshot {
-        cpu_c: Some(54),
         gpu_c: Some(62),
         ghz: Some(4.75),
         gpu_clock: Some(2505),
-        ram_c: Some(38),
         usage: [Some(24), Some(58), Some(38)],
         ram: memory(12 << 30, 32 << 30),
         vram: memory(5 << 30, 12 << 30),

@@ -20,11 +20,24 @@ pub(super) struct Hour {
     bins: VecDeque<Minute>,
     last: Option<Instant>,
     previous: Option<(Instant, u32)>,
+    source: Option<&'static str>,
     energy: f64,
     covered: f64,
 }
 impl Hour {
     pub(super) fn record(&mut self, now: Instant, s: &Snapshot) {
+        let watts = match s.power {
+            [Some(cpu), Some(gpu)] => Some(("CPU + GPU", cpu.saturating_add(gpu))),
+            [None, Some(gpu)] => Some(("GPU", gpu)),
+            [Some(cpu), None] => Some(("CPU", cpu)),
+            _ => None,
+        };
+        if let Some((source, _)) = watts {
+            if self.source.is_some_and(|old| old != source) {
+                *self = Self::default();
+            }
+            self.source = Some(source);
+        }
         let start = *self.last.get_or_insert(now);
         let elapsed = now.saturating_duration_since(start).as_secs() / 60;
         if elapsed > 0 {
@@ -40,14 +53,14 @@ impl Hour {
             self.bins.push_back(Minute::default());
         }
         let current = self.bins.back_mut().unwrap();
-        let watts = s.power[0].zip(s.power[1]).map(|(cpu, gpu)| cpu + gpu);
+        let watts = watts.map(|(_, v)| v);
         if let Some(v) = watts {
             current.power += u64::from(v);
             current.reads += 1;
             if let Some((before, old)) = self.previous {
                 let seconds = now.saturating_duration_since(before).as_secs_f64();
                 if seconds <= 5. {
-                    self.energy += seconds * f64::from(old + v) / 7200.;
+                    self.energy += seconds * (f64::from(old) + f64::from(v)) / 7200.;
                     self.covered += seconds;
                 }
             }
@@ -84,9 +97,10 @@ impl Hour {
             let h = (v as f32 * 30. / max.unwrap_or(1).max(1) as f32).max(2.);
             fill(b, &round(x, 111. - h, 4., h, 2.), &paint, t)
         }
+        let source = self.source.unwrap_or("GPU");
         let footer = if self.covered > 0. {
             format!(
-                "CPU + GPU   ≈ {:.2} Вт·ч   /   {:02}:{:02}:{:02}",
+                "{source}   ≈ {:.2} Вт·ч   /   {:02}:{:02}:{:02}",
                 self.energy,
                 self.covered as u64 / 3600,
                 self.covered as u64 / 60 % 60,
@@ -94,7 +108,7 @@ impl Hour {
             )
             .replace('.', ",")
         } else {
-            "CPU + GPU  ·  ждём показаний".into()
+            format!("{source}  ·  ждём показаний")
         };
         label(b, 206., 127., &footer, ICE)
     }
@@ -114,8 +128,14 @@ fn hour_gaps_power_and_peaks() {
     hour.record(now + Duration::from_secs(180), &snap);
     assert_eq!(hour.covered, 2.);
     assert_eq!(hour.bins[1].average(), None);
-    snap.power[0] = None;
+    snap.power = [None, None];
     hour.record(now + Duration::from_secs(5000), &snap);
     assert_eq!(hour.bins.len(), 60);
     assert!(hour.bins.iter().all(|m| m.average().is_none()));
+    snap.power = [None, Some(90)];
+    hour.record(now + Duration::from_secs(5001), &snap);
+    hour.record(now + Duration::from_secs(5003), &snap);
+    assert_eq!(hour.source, Some("GPU"));
+    assert_eq!(hour.bins[0].average(), Some(90));
+    assert!((hour.energy - 0.05).abs() < 0.0001);
 }

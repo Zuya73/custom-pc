@@ -253,6 +253,9 @@ fn popup(
     unsafe {
         let menu = CreatePopupMenu();
         item(menu, 23, "Настройки Neon Tokyo\tCtrl+Alt+N", false);
+        if panel.is_none() {
+            item(menu, 39, "Обновления Neon Tokyo", false);
+        }
         if cfg.file_shelf {
             item(menu, 38, "Полка файлов", false);
         }
@@ -317,14 +320,7 @@ fn popup(
             if i == 1 {
                 use crate::metrics::gb;
                 if let [Some(a), Some(b)] = stats.dimms {
-                    item(
-                        menu,
-                        0,
-                        &format!("AIDA64 · DIMM2 {a} °C · DIMM4 {b} °C"),
-                        false,
-                    );
-                } else {
-                    item(menu, 0, "AIDA64 · нет данных DIMM", false);
+                    item(menu, 0, &format!("DIMM2 {a} °C · DIMM4 {b} °C"), false);
                 }
                 if let Some(v) = stats.vram {
                     item(
@@ -678,7 +674,7 @@ struct App {
 }
 impl App {
     fn new() -> Option<Self> {
-        // Load both fonts concurrently with Explorer discovery, AIDA and WASAPI.
+        // Load both fonts concurrently with Explorer discovery, hardware counters and WASAPI.
         let fonts = thread::spawn(draw::Fonts::load);
         let widgets = ["Часы", "Нагрузка", "Погода", "Яндекс Музыка"]
             .map(|s| Layer::new(&format!("Neon Tokyo Rust · {s}"), true));
@@ -1045,6 +1041,11 @@ impl App {
             }
             31 => {
                 draw::events::edit();
+                return;
+            }
+            39 => {
+                self.center
+                    .show_updates(&self.cfg, &self.fonts, &self.updater.status);
                 return;
             }
             23 => {
@@ -1542,6 +1543,16 @@ impl App {
     fn customize(&mut self, cmd: crate::settings_ui::Command) {
         use crate::settings_ui::Command::*;
         let message = match cmd {
+            CheckUpdates | InstallUpdate => {
+                if cmd == CheckUpdates {
+                    self.updater.check();
+                } else if self.updater.status.can_install {
+                    self.save();
+                    self.updater.install();
+                }
+                self.center.update_status(&self.updater.status);
+                return;
+            }
             ClearNow => {
                 self.desktop.toggle_clean();
                 return;
@@ -1623,7 +1634,10 @@ impl App {
         if let Some(msg) = self.shelf.tick(&self.fonts) {
             self.notify(msg);
         }
-        if let Some(msg) = self.updater.tick(self.cfg.auto_update) {
+        if let Some(msg) = self.updater.tick(
+            self.normal_session && self.cfg.release_notifications,
+            self.cfg.auto_update,
+        ) {
             self.notify(&msg)
         }
         let current = area();
@@ -1636,6 +1650,7 @@ impl App {
         let now = draw::local();
         let weather_changed =
             (weather_enabled(&self.cfg) || self.weather.pending.is_some()) && self.weather.tick();
+        self.center.update_status(&self.updater.status);
         self.center.diagnostics(
             [self.stats.cpu_c, self.stats.gpu_c, self.stats.ram_c],
             self.audio.lock().unwrap().ready,

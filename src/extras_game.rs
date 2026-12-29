@@ -75,14 +75,27 @@ fn strip(fonts: &Fonts, stats: &Snapshot, secs: u64, scale: i32) -> Pixmap {
     let pill = round(2., 2., 416., 38., 13.);
     fill(&mut b, &pill, &solid([16, 11, 30, 242]), t);
     line(&mut b, &pill, &crate::draw::edge(420., 42.), 1.4, t);
-    let temp = |v: Option<i32>| v.map_or_else(|| "—".into(), |n| format!("{n}°"));
-    let fps = stats.fps.map_or_else(|| "—".into(), |v| v.to_string());
-    for (x, name, c) in [
-        (56., format!("{fps} FPS"), ICE),
-        (159., format!("CPU  {}", temp(stats.cpu_c)), WHITE),
-        (261., format!("GPU  {}", temp(stats.gpu_c)), PINK),
-        (363., duration(secs), LILAC),
-    ] {
+    let usage = |j: usize| stats.usage[j].map(|n| format!("{n}%"));
+    let metric = |j: usize, t: Option<i32>| t.map(|v| format!("{v}°")).or_else(|| usage(j));
+    let items = [
+        (
+            stats
+                .fps
+                .map(|v| format!("{v} FPS"))
+                .or_else(|| usage(2).map(|v| format!("RAM  {v}"))),
+            ICE,
+        ),
+        (metric(0, stats.cpu_c).map(|v| format!("CPU  {v}")), WHITE),
+        (metric(1, stats.gpu_c).map(|v| format!("GPU  {v}")), PINK),
+        (Some(duration(secs)), LILAC),
+    ];
+    let count = items.iter().filter(|v| v.0.is_some()).count() as f32;
+    for (i, (name, c)) in items
+        .into_iter()
+        .filter_map(|(n, c)| Some((n?, c)))
+        .enumerate()
+    {
+        let x = 5. + 410. * (i as f32 + 0.5) / count;
         text(
             &mut b,
             &fonts.semibold,

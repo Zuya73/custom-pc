@@ -26,6 +26,9 @@ Assert-Neon (Test-Path -LiteralPath "$app\neon-tokyo.exe") 'Missing app'
 Assert-Neon (!(Test-Path -LiteralPath "$app\Music")) 'Unexpected Chrome module'
 Assert-Neon (!(Test-Path -LiteralPath $key)) 'Unexpected registration'
 Assert-Neon (Test-Path -LiteralPath "$root\Меню\Neon Tokyo.lnk") 'Missing link'
+Invoke-SetupCheck $setup '/NEONUPDATE=1'
+Assert-Neon (!(Test-Path -LiteralPath "$app\Music")) 'Update enabled Chrome module'
+Assert-Neon (!(Test-Path -LiteralPath $key)) 'Update enabled autostart'
 [IO.File]::WriteAllText("$app\settings.json",'{"keep":true}')
 Invoke-SetupCheck $setup '/TASKS="music,startup"'
 foreach ($file in 'neon-tokyo.exe','neon-music.exe') {
@@ -61,6 +64,13 @@ foreach ($file in 'manifest.json','worker.js','player.js') {
     Assert-Neon ((Get-FileHash "$app\Music\$file").Hash -eq (Get-FileHash "music-extension\$file").Hash) "Bad $file"
 }
 Assert-Neon ((Get-FileHash "$app\Music.html").Hash -eq (Get-FileHash "docs\Music.html").Hash) 'Offline guide'
+$before=(Get-FileHash "$app\neon-tokyo.exe").Hash
+[IO.File]::WriteAllText("$app\Music\worker.js",'old version')
+Invoke-SetupCheck $setup '/NEONUPDATE=1'
+Assert-Neon ((Get-FileHash "$app\neon-tokyo.previous.exe").Hash -eq $before) 'No backup from update'
+Assert-Neon ((Get-FileHash "$app\Music\worker.js").Hash -eq (Get-FileHash "music-extension\worker.js").Hash) 'Update did not include existing Chrome bridge'
+Assert-Neon ((Get-Item "$key\Startup").GetValue('NeonTokyoSetup') -eq ('"'+$app+'\neon-tokyo.exe"')) 'Update changed autostart'
+Assert-Neon (([IO.File]::ReadAllText("$app\settings.json")) -ceq '{"keep":true}') 'Update changed preferences'
 Invoke-SetupCheck $setup '/TASKS="music,!startup"'
 Assert-Neon ($null -eq (Get-Item "$key\Startup").GetValue('NeonTokyoSetup')) 'Autostart not disabled'
 Invoke-SetupCheck $uninstall ''

@@ -136,9 +136,7 @@ impl Extras {
         self.probe_due = Instant::now();
     }
     pub fn metrics(&mut self) {
-        if self.state.pages[2] > 0 {
-            self.periodic[2] = true;
-        }
+        self.periodic[2] = true;
         for i in [0, 1, 4, 13] {
             self.periodic[i] = true
         }
@@ -367,6 +365,21 @@ impl Extras {
                     _ => free_slot(cfg, area, i),
                 };
                 cfg.extra_pos[i] = Some(r);
+                if matches!(i, 1 | 2 | 4 | 13) {
+                    let mask = available_pages(i, &stats, &self.sample);
+                    if i == 4 && self.state.available[i] == 4 && mask & 1 != 0 {
+                        self.state.pages[i] = 0;
+                    }
+                    self.state.available[i] = mask;
+                    let current = if i == 13 {
+                        &mut self.state.sensors
+                    } else {
+                        &mut self.state.pages[i]
+                    };
+                    if mask & (1u64 << *current) == 0 {
+                        *current = mask.trailing_zeros() as u8;
+                    }
+                }
                 let image = stack::decorated(cfg, i + 4, fonts, |fonts| {
                     render(fonts, r, i, &stats, &self.sample, &self.state)
                 });
@@ -434,6 +447,89 @@ fn free_slot(cfg: &Settings, area: Rect, index: usize) -> Rect {
     Rect::new(area.x, area.y + index as i32 * step, base.w, base.h).fit(area)
 }
 
+fn next_page(mask: u64, current: u8) -> u8 {
+    let later = mask & (u64::MAX << current << 1);
+    if later != 0 {
+        later.trailing_zeros() as u8
+    } else if mask != 0 {
+        mask.trailing_zeros() as u8
+    } else {
+        0
+    }
+}
+fn disk_activity(s: &Snapshot) -> bool {
+    s.volumes
+        .iter()
+        .zip(s.disk_activity)
+        .any(|(vol, value)| vol.is_some() && value.is_some())
+}
+fn physical_temps(s: &Snapshot) -> bool {
+    s.drives
+        .iter()
+        .chain(&s.drive_secondary)
+        .any(Option::is_some)
+}
+fn sensor_mask(s: &Snapshot) -> u64 {
+    let watts = s.power.iter().chain(&s.fans).any(Option::is_some);
+    let heat = s.silicon.iter().any(Option::is_some) || s.gpu_fans.iter().any(Option::is_some);
+    let volts = s.volts.iter().any(Option::is_some) || s.clocks.iter().any(Option::is_some);
+    u64::from(watts)
+        | (u64::from(heat) << 1)
+        | (u64::from(volts) << 2)
+        | (u64::from(s.power.iter().any(Option::is_some)) << 3)
+}
+fn available_pages(index: usize, s: &Snapshot, sample: &Sample) -> u64 {
+    let mask = match index {
+        1 => {
+            u64::from(s.volumes.iter().any(Option::is_some))
+                | (u64::from(disk_activity(s)) << 1)
+                | (u64::from(physical_temps(s)) << 2)
+        }
+        2 => {
+            let count = sample.batteries.len().div_ceil(3).min(63);
+            ((1u64 << count) - 1) | (u64::from(s.battery.is_some() || count > 0) << count.max(1))
+        }
+        4 => {
+            let fps = s.frames.iter().any(Option::is_some)
+                || s.fps.is_some()
+                || s.frametime_ms.is_some()
+                || s.low_one.is_some();
+            let load = s.loads().iter().any(Option::is_some)
+                || s.gpu_hot.is_some()
+                || s.gpu_c.is_some()
+                || s.gpu_clock.is_some()
+                || s.power[1].is_some();
+            u64::from(load) | (u64::from(fps) << 1) | 4
+        }
+        13 => sensor_mask(s),
+        _ => 1,
+    };
+    mask.max(1)
+}
+
+#[test]
+fn pages_follow_available_data() {
+    let mut s = Snapshot::default();
+    let mut sample = Sample::default();
+    assert_eq!(available_pages(4, &s, &sample), 4);
+    s.usage[1] = Some(0);
+    assert_eq!(next_page(available_pages(4, &s, &sample), 0), 2);
+    s.fps = Some(100);
+    assert_eq!(available_pages(4, &s, &sample), 7);
+    s.power[1] = Some(25);
+    assert_eq!(available_pages(13, &s, &sample), 9);
+    s.power[0] = Some(50);
+    assert_eq!(next_page(available_pages(13, &s, &sample), 0), 3);
+    s.battery = Some(90);
+    assert_eq!(available_pages(2, &s, &sample), 2);
+    sample.batteries = vec![String::new(); 200];
+    assert_eq!(next_page(available_pages(2, &s, &sample), 63), 0);
+    s.disk_activity[0] = Some(20);
+    s.drives[0] = Some(30);
+    assert_eq!(available_pages(1, &s, &sample), 4);
+    s.volumes[0] = Some(('C', 30, 100));
+    assert_eq!(available_pages(1, &s, &sample), 7);
+}
 fn render(
     fonts: &Fonts,
     r: Rect,
@@ -474,10 +570,9 @@ fn render(
     );
     let page = state.pages[index];
     let heading = match index {
-        1 if page == 1 => "Диски  ·  AIDA64".into(),
-        2 if page > 0 && usize::from(page) * 3 >= sample.batteries.len() => {
-            "Питание  ·  AIDA64".into()
-        }
+        1 if page == 1 => "Активность томов".into(),
+        1 if page == 2 => "Нагрев накопителей".into(),
+        2 if page > 0 && usize::from(page) * 3 >= sample.batteries.len() => "Сводка заряда".into(),
         3 if page > 0 => "Обзор папки".into(),
         4 if page == 2 => "Серверы  ·  A2S".into(),
         6 if page == 1 => "Больше всего часов".into(),
@@ -497,24 +592,40 @@ fn render(
                 "Память  /  CPU  ↓".into()
             }
         }
+        13 if sensor_mask(stats) == 0 => "Оборудование".into(),
         13 => [
-            "AIDA64  ·  об/мин",
-            "AIDA64  ·  охлаждение",
-            "AIDA64  ·  питание",
-            "CPU + GPU  ·  энергия",
+            if stats.fans.iter().all(Option::is_none) {
+                "Мощность"
+            } else {
+                "Питание и обороты"
+            },
+            "Охлаждение",
+            if stats.volts.iter().all(Option::is_none) {
+                "Частоты"
+            } else {
+                "Напряжение и частоты"
+            },
+            "Расход энергии",
         ][state.sensors as usize]
             .into(),
 
         1 => "Свободно   /   Всего".into(),
         2 => "Bluetooth".into(),
         3 => "Последние файлы".into(),
-        4 => stats
-            .fps
-            .map_or_else(|| "FPS   —".into(), |v| format!("{v} FPS")),
+        4 => stats.fps.map_or_else(
+            || {
+                if page == 1 {
+                    "Кадры".into()
+                } else {
+                    "Нагрузка".into()
+                }
+            },
+            |v| format!("{v} FPS"),
+        ),
         _ => "На этом ПК".into(),
     };
     label(&mut b, &heading, 302., 29., 14., LILAC);
-    if matches!(index, 1..=4 | 6 | 7 | 13) {
+    if matches!(index, 3 | 6 | 7) || available_pages(index, stats, sample).count_ones() > 1 {
         label(&mut b, "›", 151., 28., 21., ICE);
     }
     fill(
@@ -524,7 +635,10 @@ fn render(
         t,
     );
     match index {
-        0 if state.latency => charts::ping(&mut b, fonts, t, &sample.ping),
+        0 if state.latency || stats.network.is_none() => {
+            charts::ping(&mut b, fonts, t, &sample.ping)
+        }
+        1 if page == 2 => pages::physical(&mut b, fonts, stats),
         1 if page == 1 => pages::disks(&mut b, fonts, stats),
         2 if page > 0 && usize::from(page) * 3 >= sample.batteries.len() => {
             pages::battery(&mut b, fonts, stats, sample)
@@ -533,6 +647,17 @@ fn render(
         4 if page == 2 => servers::draw(&mut b, fonts, &state.servers),
         4 if page == 1 => charts::frames(&mut b, fonts, t, stats),
         7 if page == 1 => pages::audio(&mut b, fonts, state.mixer.rows()),
+        13 if sensor_mask(stats) == 0 => {
+            label(&mut b, "Нет доступных показаний", 206., 81., 17., WHITE);
+            label(
+                &mut b,
+                "Драйвер не передаёт мощность или обороты",
+                206.,
+                110.,
+                14.,
+                PALE,
+            );
+        }
         13 if state.sensors == 3 => state.energy.draw(&mut b, fonts),
 
         13 if state.sensors != 0 => charts::sensors(&mut b, fonts, stats, state.sensors),
@@ -570,8 +695,15 @@ fn render(
             actions::network(&mut b, t, stats);
         }
         1 => {
-            if stats.volumes[0].is_none() {
-                label(&mut b, "Нет данных AIDA64", 206., 94., 16., PALE);
+            if stats.volumes.iter().all(Option::is_none) {
+                label(
+                    &mut b,
+                    "Windows не сообщает объём дисков",
+                    206.,
+                    94.,
+                    16.,
+                    PALE,
+                );
             }
             for (i, item) in stats.volumes.iter().enumerate() {
                 if let Some((letter, free, total)) = item {
@@ -632,30 +764,53 @@ fn render(
             }
         }
         4 => {
-            let suffix =
-                |n: Option<u32>, unit: &str| n.map_or_else(|| "—".into(), |v| format!("{v}{unit}"));
+            let percent = |v: Option<u32>| v.map(|n| format!("{n}%"));
+            let clock = stats.gpu_clock.map(|v| format!("{v} МГц"));
+            let temp = stats.gpu_c.map(|v| format!("{v} °C"));
             let columns = [
                 (
                     "GPU",
-                    suffix(stats.usage[1], "%"),
-                    suffix(stats.gpu_clock, " МГц"),
+                    percent(stats.usage[1]).or_else(|| clock.clone()),
+                    clock.filter(|_| stats.usage[1].is_some()),
                 ),
-                ("Питание", suffix(stats.power[1], " Вт"), "GPU".into()),
                 (
-                    "Hotspot",
-                    stats
-                        .gpu_hot
-                        .map_or_else(|| "—".into(), |c| format!("{c} °C")),
+                    "Питание",
+                    stats.power[1].map(|v| format!("{v} Вт")),
+                    Some("GPU".into()),
+                ),
+                (
+                    if stats.gpu_hot.is_some() {
+                        "Hotspot"
+                    } else {
+                        "Нагрев GPU"
+                    },
+                    stats.gpu_hot.map(|v| format!("{v} °C")).or(temp),
                     stats
                         .gpu_c
-                        .map_or_else(|| "—".into(), |c| format!("GPU  {c} °C")),
+                        .filter(|_| stats.gpu_hot.is_some())
+                        .map(|v| format!("GPU  {v} °C")),
                 ),
+                ("VRAM", percent(stats.loads()[3]), None),
+                (
+                    "CPU",
+                    percent(stats.usage[0]),
+                    stats.ghz.map(|v| format!("{v:.2} ГГц").replace('.', ",")),
+                ),
+                ("RAM", percent(stats.usage[2]), None),
             ];
-            for (i, (name, value, detail)) in columns.iter().enumerate() {
-                let x = 82. + i as f32 * 124.;
+            let items = columns
+                .into_iter()
+                .filter_map(|(name, value, detail)| Some((name, value?, detail)))
+                .take(3)
+                .collect::<Vec<_>>();
+            let count = items.len();
+            for (i, (name, value, detail)) in items.iter().enumerate() {
+                let x = 206. + 124. * (i as f32 - (count as f32 - 1.) / 2.);
                 label(&mut b, name, x, 66., 14., PALE);
                 label(&mut b, value, x, 94., 23., [ICE, LILAC, PINK][i]);
-                label(&mut b, detail, x, 124., 14., WHITE);
+                if let Some(detail) = detail {
+                    label(&mut b, detail, x, 124., 14., WHITE);
+                }
             }
         }
         5 => {

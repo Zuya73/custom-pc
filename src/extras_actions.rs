@@ -65,6 +65,7 @@ pub(super) fn network(b: &mut Pixmap, t: Transform, stats: &Snapshot) {
 pub(super) struct State {
     pub(super) latency: bool,
     pub(super) pages: [u8; 15],
+    pub(super) available: [u64; 15],
     pub(super) servers: [servers::Server; 2],
     pub(super) mixer: crate::dock::MixFeed,
     pub(super) energy: history::Hour,
@@ -121,13 +122,12 @@ impl Extras {
                 self.state.servers[((y - 53) / 44) as usize].request();
                 self.dirty[4] = true;
             }
-            1 | 2 | 4 | 7 => {
-                let max = match i {
-                    4 => 3,
-                    2 => self.sample.batteries.len().div_ceil(3).clamp(1, 63) as u8 + 1,
-                    _ => 2,
-                };
-                self.state.pages[i] = (self.state.pages[i] + 1) % max;
+            1 | 2 | 4 => {
+                self.state.pages[i] = next_page(self.state.available[i], self.state.pages[i]);
+                self.dirty[i] = true;
+            }
+            7 => {
+                self.state.pages[i] ^= 1;
                 self.dirty[i] = true;
             }
             3 | 6 if y < 50 => {
@@ -137,7 +137,9 @@ impl Extras {
             0 | 13 => {
                 match i {
                     0 => self.state.latency = !self.state.latency,
-                    _ => self.state.sensors = (self.state.sensors + 1) % 4,
+                    _ => {
+                        self.state.sensors = next_page(self.state.available[13], self.state.sensors)
+                    }
                 }
                 self.dirty[i] = true;
             }

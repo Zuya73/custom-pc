@@ -54,6 +54,8 @@ pub enum Command {
     RestoreWindows,
     LockArt,
     FolderThemes,
+    CheckUpdates,
+    InstallUpdate,
 }
 pub fn capture_layout(s: &Settings, area: Rect) -> Vec<u8> {
     serde_json::to_vec(&composition::Layout::capture(s, area)).unwrap_or_default()
@@ -187,6 +189,7 @@ enum Action {
     SnapNow,
     Limit(usize),
     Updates,
+    Preload,
     Releases,
     Motion,
     Notifications,
@@ -537,9 +540,20 @@ fn rows_for(tab: usize, s: &Settings, slot: usize, card: usize) -> Vec<Row> {
         ]),
         8 => list.extend([
             (
-                "Автопроверка и загрузка обновлений",
+                "Уведомлять о новых версиях",
                 Updates,
-                Toggle(s.auto_update),
+                Toggle(s.release_notifications),
+            ),
+            ("Загружать заранее", Preload, Toggle(s.auto_update)),
+            (
+                "Проверить обновления",
+                Invoke(Command::CheckUpdates),
+                Button("Проверить"),
+            ),
+            (
+                "Программа и компоненты",
+                Invoke(Command::InstallUpdate),
+                Button("Обновить всё"),
             ),
             ("Официальные версии", Releases, Button("GitHub Releases")),
         ]),
@@ -748,7 +762,18 @@ impl Session {
                 self.message = "Видимые карточки выровнены по сетке";
             }
             Limit(i) => s.temp_limits[i] = (s.temp_limits[i] + dir).clamp(35, 110),
-            Updates => s.auto_update = !s.auto_update,
+            Updates => {
+                s.release_notifications = !s.release_notifications;
+                if !s.release_notifications {
+                    s.auto_update = false;
+                }
+            }
+            Preload => {
+                s.auto_update = !s.auto_update;
+                if s.auto_update {
+                    s.release_notifications = true;
+                }
+            }
             Releases => {
                 if !theme_file::releases(self.owner) {
                     self.message = "Не удалось открыть GitHub Releases"
@@ -820,6 +845,7 @@ impl Session {
             Recall => match Settings::profile(self.slot, area) {
                 Some(mut saved) => {
                     saved.auto_update = s.auto_update;
+                    saved.release_notifications = s.release_notifications;
                     *s = saved;
                     self.message = "Профиль загружен"
                 }
@@ -1043,6 +1069,7 @@ struct View {
     cache: inspector::Cache,
     usage: layout_editor::Usage,
     diag: Diagnostics,
+    update: crate::updates::Status,
     session: Session,
     tab: usize,
     focus: Option<usize>,
@@ -1066,6 +1093,7 @@ impl View {
             cache: Default::default(),
             usage: Default::default(),
             diag: Diagnostics::default(),
+            update: Default::default(),
             session: Session::new(cfg),
             tab: 0,
             focus: None,
@@ -1434,7 +1462,21 @@ impl View {
                     );
                 }
                 Control::Button(name) => {
-                    tile(&mut b, 551, y + 8, 163, 32, [33, 22, 50, 245]);
+                    let install = *action == Action::Invoke(Command::InstallUpdate);
+                    let disabled = (install && !self.update.can_install)
+                        || (*action == Action::Invoke(Command::CheckUpdates) && self.update.busy);
+                    tile(
+                        &mut b,
+                        551,
+                        y + 8,
+                        163,
+                        32,
+                        if install && !disabled {
+                            [109, 53, 152, 255]
+                        } else {
+                            [33, 22, 50, 245]
+                        },
+                    );
                     text(
                         &mut b,
                         &f.semibold,
@@ -1446,7 +1488,15 @@ impl View {
                         (632., (y + 24) as f32),
                         14.,
                         0.,
-                        if confirm { PINK } else { ICE },
+                        if disabled {
+                            MUTED
+                        } else if install {
+                            WHITE
+                        } else if confirm {
+                            PINK
+                        } else {
+                            ICE
+                        },
                     );
                 }
             }
@@ -1518,9 +1568,21 @@ impl View {
                 "Классика добавляет цветные рамки к панели Windows.",
             )),
             8 => Some((
-                "Источник обновлений",
-                "Версия проверяется при запуске и затем раз в сутки.",
-                "Установка после подтверждения при следующем запуске.",
+                if self.update.message.is_empty() {
+                    "Neon Tokyo · GitHub Releases"
+                } else {
+                    self.update.message.as_str()
+                },
+                if cfg.release_notifications {
+                    "Автопроверка при запуске и раз в 6 часов. Установка по кнопке."
+                } else {
+                    "Автопроверка выключена. Используйте кнопку «Проверить»."
+                },
+                if self.update.can_install {
+                    "Закройте вкладки Яндекс Музыки. Neon перезапустится."
+                } else {
+                    "Здесь появляются стабильные версии программы и компонентов."
+                },
             )),
             7 => Some((
                 "Три независимых профиля",
@@ -1811,6 +1873,24 @@ impl Center {
     }
     pub fn invalidate(&mut self) {
         self.last = None;
+    }
+    pub fn update_status(&mut self, status: &crate::updates::Status) {
+        if let Some(v) = self.view.as_mut() {
+            if v.update != *status {
+                v.update.clone_from(status);
+                if v.tab == 8 {
+                    self.last = None;
+                }
+            }
+        }
+    }
+    pub fn show_updates(&mut self, cfg: &Settings, f: &Fonts, status: &crate::updates::Status) {
+        self.show(cfg, f);
+        if let Some(v) = self.view.as_mut() {
+            v.select(8);
+            v.update.clone_from(status);
+        }
+        self.redraw(cfg, f);
     }
     pub fn diagnostics(
         &mut self,
@@ -2435,6 +2515,20 @@ mod tests {
                 Some(Hit::Tab(id))
             );
         }
+    }
+    #[test]
+    fn update_settings_migrate_and_respect_opt_out() {
+        let a = Rect::new(0, 0, 1920, 1080);
+        let mut old = serde_json::to_value(Settings::new(a)).unwrap();
+        old.as_object_mut().unwrap().remove("release_notifications");
+        let mut s: Settings = serde_json::from_value(old).unwrap();
+        assert!(s.release_notifications && !s.auto_update);
+        let mut v = Session::new(&s);
+        assert!(v.change(&mut s, Action::Preload, 1, a));
+        assert!(s.auto_update && s.release_notifications);
+        assert!(v.change(&mut s, Action::Updates, 1, a));
+        let s: Settings = serde_json::from_value(serde_json::to_value(s).unwrap()).unwrap();
+        assert!(!s.auto_update && !s.release_notifications);
     }
     #[test]
     fn controls_match_all_modes() {

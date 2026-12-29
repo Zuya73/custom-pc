@@ -846,9 +846,18 @@ pub fn side_button(b: &mut Pixmap, x: f32, y: f32, favorite: bool, hot: bool) {
     line(b, &p, &solid(if hot { WHITE } else { PALE }), 1.5, t);
 }
 pub fn thermal(fonts: &Fonts, values: [Option<i32>; 2]) -> Pixmap {
+    let count = values.iter().flatten().count();
+    if count == 0 {
+        return Pixmap::new(82, 48).unwrap();
+    }
     let mut b = plate(82, 46.);
     for (i, value) in values.into_iter().enumerate() {
-        let y = 16. + i as f32 * 16.;
+        let Some(value) = value else { continue };
+        let y = if count == 1 {
+            24.
+        } else {
+            16. + i as f32 * 16.
+        };
         text(
             &mut b,
             &fonts.semibold,
@@ -858,10 +867,20 @@ pub fn thermal(fonts: &Fonts, values: [Option<i32>; 2]) -> Pixmap {
             0.,
             [ICE, LILAC][i],
         );
-        let s = value.map_or_else(|| "—".to_owned(), |v| format!("{v}°"));
+        let s = format!("{value}°");
         text(&mut b, &fonts.semibold, &s, (57., y), 13., 0., WHITE);
     }
     b
+}
+#[test]
+fn tray_temperature_follows_available_sources() {
+    let fonts = Fonts::load().unwrap();
+    let empty = thermal(&fonts, [None; 2]);
+    assert!(empty.data().iter().all(|n| *n == 0));
+    let gpu = thermal(&fonts, [None, Some(62)]);
+    let cpu = thermal(&fonts, [Some(62), None]);
+    assert!(gpu != cpu && cpu != empty && gpu != empty);
+    assert!(gpu != thermal(&fonts, [Some(54), Some(62)]));
 }
 #[test]
 fn pressure_is_local_and_released() {

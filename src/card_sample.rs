@@ -5,9 +5,7 @@ use tiny_skia::PixmapPaint;
 
 fn stats() -> Snapshot {
     Snapshot {
-        cpu_c: Some(54),
         gpu_c: Some(62),
-        ram_c: Some(38),
         usage: [Some(23), Some(68), Some(44)],
         ghz: Some(4.65),
         vram: Some(Memory {
@@ -18,11 +16,10 @@ fn stats() -> Snapshot {
             used: 14 << 30,
             total: 32 << 30,
         }),
-        fps: Some(144),
         gpu_clock: Some(2640),
-        gpu_hot: Some(73),
-        power: [Some(66), Some(152)],
-        fans: [Some(1080), Some(920), Some(1140), Some(1160)],
+        gpu_fans: [Some(1040), Some(1040)],
+        power: [None, Some(152)],
+        clocks: [None, Some(10500)],
         network: Some((13414., 3140.)),
         traffic: std::array::from_fn(|i| {
             let x = i as f32;
@@ -479,17 +476,15 @@ fn activity_pages() {
     values.drive_secondary = [None, Some(62), Some(57), Some(65)];
     values.disk_activity = [Some(18), Some(77), Some(5), Some(100)];
     values.battery = Some(75);
-    values.silicon = [Some(52), Some(41), Some(48), Some(54)];
+    values.silicon = [None, None, None, Some(54)];
     values.gpu_fans = [Some(1130), Some(1070)];
-    values.volts = [Some(1.13), Some(1.22), Some(0.95), Some(12.04)];
-    values.clocks = [Some(3200), Some(10500)];
     state.servers[0].poll("squad.example.org:27015");
     state.servers[0].text = "22:51  74/100   ·   Gorodok".into();
     state.servers[1].poll("pz.example.org:16262");
     let start = Instant::now();
     for i in 0..1800 {
         let k = i as f32;
-        values.power = [Some(64), Some((90. + 84. * (k / 70.).cos()) as u32)];
+        values.power = [None, Some((90. + 84. * (k / 70.).cos()) as u32)];
         state
             .energy
             .record(start + Duration::from_secs(i * 2), &values);

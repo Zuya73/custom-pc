@@ -127,26 +127,47 @@ impl Processes {
     }
 }
 pub(super) fn cooling(b: &mut Pixmap, fonts: &Fonts, stats: &Snapshot) {
+    let watts = stats
+        .power
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, w)| Some((["CPU", "GPU"][i], format!("{} Вт", w?))));
+    let fans = stats.fans.into_iter().enumerate().filter_map(|(i, rpm)| {
+        Some((
+            ["CHA1", "CHA2", "CHA4", "CHA6"][i],
+            format!("{} об/мин", rpm?),
+        ))
+    });
+    sensor_rows(b, fonts, watts.chain(fans).collect());
+}
+pub(super) fn sensor_rows(b: &mut Pixmap, fonts: &Fonts, rows: Vec<(&str, String)>) {
     let s = b.width() as f32 / 412.;
     let label = |b: &mut Pixmap, txt: &str, x: f32, y: f32, c| {
         text(b, &fonts.semibold, txt, (x * s, y * s), 15. * s, 0., c)
     };
-    for j in 0..2 {
-        let x = 114. + j as f32 * 184.;
-        let watts = stats.power[j].map_or_else(|| "—".into(), |w| format!("{w} Вт"));
-        label(
-            b,
-            &format!("{}   {watts}", ["CPU", "GPU"][j]),
-            x,
-            69.,
-            [ICE, PINK][j],
-        );
-        for i in 0..2 {
-            let k = j + i * 2;
-            let name = ["CHA1", "CHA2", "CHA4", "CHA6"][k];
-            let rpm = stats.fans[k].map_or_else(|| "—".into(), |v| v.to_string());
-            label(b, name, x - 42., 97. + 27. * i as f32, LILAC);
-            label(b, &rpm, x + 43., 97. + 27. * i as f32, WHITE);
+    let count = rows.len();
+    for (i, (name, value)) in rows.into_iter().enumerate() {
+        if count <= 2 {
+            let x = 206. + 172. * (i as f32 - (count as f32 - 1.) / 2.);
+            label(b, name, x, 75., [ICE, LILAC][i]);
+            text(
+                b,
+                &fonts.semibold,
+                &value,
+                (x * s, 109. * s),
+                if value.chars().count() > 10 {
+                    19. * s
+                } else {
+                    23. * s
+                },
+                0.,
+                WHITE,
+            );
+        } else {
+            let x = 67. + 181. * (i % 2) as f32;
+            let y = 69. + 28. * (i / 2) as f32;
+            label(b, name, x, y, [ICE, LILAC, PINK][i / 2]);
+            label(b, &value, x + 90., y, WHITE);
         }
     }
 }

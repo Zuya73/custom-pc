@@ -1,7 +1,11 @@
 use super::*;
 
 pub(super) fn thermal(fonts: &Fonts, b: &mut Pixmap, sample: &crate::metrics::Snapshot) {
-    let head = sample.thermal.0[59];
+    let current = [sample.cpu_c, sample.gpu_c, sample.ram_c];
+    let visible: [bool; 3] = std::array::from_fn(|j| {
+        current[j].is_some() || sample.thermal.0.iter().any(|row| row[j] != 0)
+    });
+    let head = (sample.thermal.0[59], visible);
     if HEAD.get().0 != head {
         HEAD.set((head, Some(std::time::Instant::now())))
     }
@@ -14,7 +18,10 @@ pub(super) fn thermal(fonts: &Fonts, b: &mut Pixmap, sample: &crate::metrics::Sn
     label(b, "1 мин / столбец", 206., 23., 12., PALE);
     label(b, "Сейчас", 350., 23., 14., LILAC);
     for (j, ink) in [ICE, LILAC, PINK].into_iter().enumerate() {
-        let y = 53. + 35. * j as f32;
+        if !visible[j] {
+            continue;
+        }
+        let y = thermal_y(visible, j);
         label(b, ["CPU", "GPU", "RAM"][j], 52., y, 16., ink);
         let now = [sample.cpu_c, sample.gpu_c, sample.ram_c][j];
         label(
@@ -153,9 +160,15 @@ pub(super) fn week(fonts: &Fonts, b: &mut Pixmap, f: &Forecast, offline: bool) {
     }
 }
 
-thread_local! {static HEAD:std::cell::Cell<([u8;3],Option<std::time::Instant>)>=const{std::cell::Cell::new(([0;3],None))};}
+fn thermal_y(visible: [bool; 3], j: usize) -> f32 {
+    let count = visible.into_iter().filter(|v| *v).count() as f32;
+    let before = visible[..j].iter().filter(|v| **v).count() as f32;
+    88. + 35. * (before - (count - 1.) / 2.)
+}
+type ThermalHead = (([u8; 3], [bool; 3]), Option<std::time::Instant>);
+thread_local! {static HEAD:std::cell::Cell<ThermalHead>=const{std::cell::Cell::new((([0;3],[false;3]),None))};}
 pub(super) fn thermal_head(b: &mut Pixmap) {
-    let (head, at) = HEAD.get();
+    let ((head, visible), at) = HEAD.get();
     let Some(at) = at else { return };
     let k = at.elapsed().as_secs_f32() / 0.32;
     if k >= 1. || !crate::ui::animations_enabled() {
@@ -167,7 +180,7 @@ pub(super) fn thermal_head(b: &mut Pixmap) {
             continue;
         }
         let h = 2. + 0.19 * (i32::from(p) - 41).clamp(0, 100) as f32;
-        let y = 63.5 + 35. * j as f32 - h * (1. - (1. - k).powi(3));
+        let y = thermal_y(visible, j) + 10.5 - h * (1. - (1. - k).powi(3));
         let mut ink = [ICE, LILAC, PINK][j];
         ink[3] = ((1. - k) * 220.) as u8;
         circle(b, 303.7, y, 3.8, ink, t);
@@ -268,7 +281,7 @@ pub(super) fn overview(f: &Fonts, b: &mut Pixmap, s: &crate::metrics::Snapshot) 
         let j = metric(n, f.options.metric_order);
         let value = load[j].map_or_else(|| "—".into(), |v| format!("{v}%"));
         let temp = temps[j].map(|v| format!("{v} °C"));
-        let info = detail[j].as_deref().unwrap_or("—");
+        let info = detail[j].as_deref();
         let ink = TINT[j];
         if f.options.gauge {
             let x = 65. + 94. * n as f32;
@@ -299,7 +312,7 @@ pub(super) fn overview(f: &Fonts, b: &mut Pixmap, s: &crate::metrics::Snapshot) 
             );
             label(
                 b,
-                temp.as_deref().unwrap_or(info),
+                temp.as_deref().or(info).unwrap_or_default(),
                 x,
                 121.,
                 if temp.is_some() { 16. } else { 12. },
@@ -309,16 +322,25 @@ pub(super) fn overview(f: &Fonts, b: &mut Pixmap, s: &crate::metrics::Snapshot) 
             let y = 25. + 32. * n as f32;
             circle(b, 29., y + 4., 3.2, ink, t);
             label(b, LABELS[j], 66., y + 4., 16., WHITE);
-            label(
-                b,
-                info,
-                if j == 3 { 209. } else { 172. },
-                y,
-                if info.chars().count() > 14 { 12. } else { 14. },
-                PALE,
-            );
-            if j < 3 {
-                label(b, temp.as_deref().unwrap_or("—"), 278., y, 14., ink)
+            if let Some(info) = info {
+                label(
+                    b,
+                    info,
+                    if temp.is_some() { 172. } else { 208.5 },
+                    y,
+                    if info.chars().count() > 14 { 12. } else { 14. },
+                    PALE,
+                );
+            }
+            if let Some(temp) = temp {
+                label(
+                    b,
+                    &temp,
+                    if info.is_some() { 278. } else { 208.5 },
+                    y,
+                    14.,
+                    ink,
+                );
             }
             label(b, &value, 352., y + 4., 18., WHITE);
             fill(

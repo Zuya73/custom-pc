@@ -61,7 +61,7 @@ fn preview() {
     for _ in 0..wait {
         std::thread::sleep(std::time::Duration::from_millis(550));
         stats = meter.sample();
-        if stats.cpu_c.is_some() {
+        if stats.usage[0].is_some() {
             break;
         }
     }
@@ -104,9 +104,7 @@ fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    if updates::handle_update() {
-        return;
-    }
+
     let arg = std::env::args().nth(1).unwrap_or_default();
     if arg == "--settings" {
         unsafe {
@@ -180,4 +178,5 @@ fn main() {
         }
         CloseHandle(lock);
     }
+    updates::after_exit();
 }

@@ -215,6 +215,11 @@ impl Fonts {
             };
             text(b, font, txt, (x * s, y * s), size * s, spacing * s, c);
         };
+        if i == 1 && preview.is_none() {
+            let mut pages = CARD_PAGES.get();
+            pages[1] = available_monitor_page(&stats, pages[1]);
+            CARD_PAGES.set(pages);
+        }
         let page = if preview.is_some() { 0 } else { card_page(i) };
         if page > 0 {
             self.extra_card(&mut b, i, page, stats, data, offline);
@@ -968,6 +973,46 @@ pub(crate) fn clock_click(x: i32, y: i32) {
         cycle_card(0);
     }
 }
+fn available_monitor_page(s: &crate::metrics::Snapshot, mut page: usize) -> usize {
+    // Page IDs stay stable even when a provider disappears between two updates.
+    loop {
+        let visible = match page {
+            1 => {
+                s.loads().iter().any(Option::is_some)
+                    || s.history.iter().flatten().any(Option::is_some)
+            }
+            2 => {
+                s.power.iter().any(Option::is_some)
+                    || s.board.is_some()
+                    || s.dimms.iter().chain(&s.drives).any(Option::is_some)
+                    || s.fans.iter().any(Option::is_some)
+            }
+            3 => s.volumes.iter().any(Option::is_some) || s.network.is_some(),
+            4 => {
+                s.thermal.0.iter().flatten().any(|v| *v != 0)
+                    || [s.cpu_c, s.gpu_c, s.ram_c].iter().any(Option::is_some)
+            }
+            _ => true,
+        };
+        if visible {
+            return page;
+        }
+        page = (page + 1) % 5;
+    }
+}
+#[test]
+fn monitor_skips_absent_sources() {
+    let mut s = crate::metrics::Snapshot::default();
+    assert_eq!(available_monitor_page(&s, 1), 0);
+    s.usage[0] = Some(0);
+    assert_eq!(available_monitor_page(&s, 1), 1);
+    s.volumes[0] = Some(('C', 0, 50));
+    assert_eq!(available_monitor_page(&s, 2), 3);
+    s.power[1] = Some(75);
+    assert_eq!(available_monitor_page(&s, 2), 2);
+    s.thermal.0[1][1] = 100;
+    assert_eq!(available_monitor_page(&s, 4), 4);
+}
 pub(crate) fn cycle_card(i: usize) {
     let mut pages = CARD_PAGES.get();
     if let Some(page) = pages.get_mut(i) {
@@ -992,19 +1037,6 @@ impl Fonts {
         };
         let unit =
             |v: Option<i32>, u: &str| v.map_or_else(|| "—".to_string(), |n| format!("{n}{u}"));
-        let multi = |values: &[Option<i32>], suffix: &str| {
-            let v = values
-                .iter()
-                .map(|n| unit(*n, ""))
-                .collect::<Vec<_>>()
-                .join("   ");
-            format!("{v} {suffix}")
-        };
-        let row = |b: &mut Pixmap, n: usize, title: &str, detail: &str| {
-            let y = 31. + 30. * n as f32;
-            label(b, title, 84., y, 14., [ICE, LILAC, PALE, PINK][n]);
-            label(b, detail, 266., y, 15., WHITE);
-        };
         match (i, page) {
             (0, 2) => events::draw(self, b, t),
             (0, _) => {
@@ -1087,29 +1119,74 @@ impl Fonts {
             }
             (1, 1) => trends::loads(self, b, &stats),
             (1, 2) => {
-                row(
-                    b,
-                    0,
-                    "CPU  /  GPU",
-                    &multi(&stats.power.map(|v| v.map(|n| n as i32)), "Вт"),
-                );
-                row(
-                    b,
-                    1,
-                    "Плата  /  RAM",
-                    &multi(&[stats.board, stats.dimms[0], stats.dimms[1]], "°C"),
-                );
-                row(b, 2, "Диски", &multi(&stats.drives, "°C"));
-                row(
-                    b,
-                    3,
+                let mut rows = Vec::with_capacity(4);
+                let mut push = |title: &str, values: &[Option<i32>], suffix: &str| {
+                    let parts = values
+                        .iter()
+                        .flatten()
+                        .map(i32::to_string)
+                        .collect::<Vec<_>>();
+                    if !parts.is_empty() {
+                        rows.push((title.to_owned(), format!("{} {suffix}", parts.join("   "))))
+                    }
+                };
+                let power = match stats.power {
+                    [Some(_), Some(_)] => "CPU  /  GPU",
+                    [Some(_), _] => "CPU",
+                    _ => "GPU",
+                };
+                push(power, &stats.power.map(|v| v.map(|n| n as i32)), "Вт");
+                let memory = match (
+                    stats.board.is_some(),
+                    stats.dimms.iter().any(Option::is_some),
+                ) {
+                    (true, true) => "Плата  /  RAM",
+                    (true, false) => "Плата",
+                    _ => "RAM",
+                };
+                push(memory, &[stats.board, stats.dimms[0], stats.dimms[1]], "°C");
+                push("Диски", &stats.drives, "°C");
+                push(
                     "Вентиляторы",
-                    &multi(&stats.fans.map(|v| v.map(|n| n as i32)), "об/м"),
+                    &stats.fans.map(|v| v.map(|n| n as i32)),
+                    "об/мин",
                 );
+                if rows.len() == 1 {
+                    if let Some(clock) = stats.gpu_clock {
+                        rows.push(("Частота GPU".to_string(), format!("{clock} МГц")));
+                    }
+                    if let Some(temp) = stats.gpu_c {
+                        rows.push(("Нагрев GPU".to_string(), format!("{temp} °C")));
+                    }
+                }
+                let count = rows.len();
+                for (n, (name, value)) in rows.iter().enumerate() {
+                    let y = 77. + 30. * (n as f32 - (count as f32 - 1.) / 2.);
+                    label(b, name, 84., y, 14., [ICE, LILAC, PALE, PINK][n]);
+                    label(
+                        b,
+                        value,
+                        266.,
+                        y,
+                        if value.len() > 26 { 12. } else { 15. },
+                        WHITE,
+                    );
+                }
             }
             (1, 4) => trends::thermal(self, b, &stats),
             (1, 3) => {
-                label(b, "Свободно", 72., 27., 16., PALE);
+                label(
+                    b,
+                    if stats.volumes.iter().any(Option::is_some) {
+                        "Свободно"
+                    } else {
+                        "Сеть"
+                    },
+                    72.,
+                    27.,
+                    16.,
+                    PALE,
+                );
                 label(
                     b,
                     &format!(
@@ -1136,11 +1213,22 @@ impl Fonts {
                         );
                     }
                 }
-                let transfer = stats.network.map_or_else(
-                    || "Сеть  —".to_string(),
-                    |(a, b)| format!("Приём  {a:.1}     Отдача  {b:.1}   КБ/с").replace('.', ","),
-                );
-                label(b, &transfer, 206., 124., 15., ICE);
+                if let Some((a, z)) = stats.network {
+                    let transfer =
+                        format!("Приём  {a:.1}     Отдача  {z:.1}   КБ/с").replace('.', ",");
+                    label(
+                        b,
+                        &transfer,
+                        206.,
+                        if stats.volumes.iter().any(Option::is_some) {
+                            124.
+                        } else {
+                            82.
+                        },
+                        15.,
+                        ICE,
+                    );
+                }
             }
             _ => {
                 let Some(f) = weather else {

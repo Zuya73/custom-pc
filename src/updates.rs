@@ -1,4 +1,4 @@
-//! Opt-in updates. Metadata comes from a fixed HTTPS endpoint; local files
+//! Stable release notifications. Installation always requires an explicit click. Metadata comes from a fixed HTTPS endpoint; local files
 //! never determine the URL, version or expected digest of an update.
 use crate::layer::wide;
 use serde::Deserialize;
@@ -20,17 +20,15 @@ use windows_sys::{
         Networking::WinHttp::*,
         Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE},
         Storage::FileSystem::FILE_SHARE_READ,
-        System::Threading::*,
+        System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE},
         UI::WindowsAndMessaging::*,
     },
 };
 
-const EXE: &str = "neon-tokyo.exe";
-const PENDING: &str = "neon-tokyo.pending";
-const BACKUP: &str = "neon-tokyo.previous.exe";
+const EXE: &str = "NeonTokyo-Setup-x64.exe";
 const LIMIT: usize = 64 * 1024 * 1024;
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
-const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 struct Http(*mut c_void);
 impl Http {
@@ -169,6 +167,7 @@ struct Asset {
     size: usize,
     digest: Option<String>,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ReleaseInfo {
     tag: String,
     size: usize,
@@ -187,11 +186,14 @@ fn version(tag: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(numbers)
 }
 impl ReleaseInfo {
-    fn parse(data: &[u8]) -> Option<Self> {
-        let release: Release = serde_json::from_slice(data).ok()?;
+    fn parse(release: Release) -> Option<Self> {
         if release.draft || release.prerelease || version(&release.tag_name)? <= version(CURRENT)? {
             return None;
         }
+        Self::asset(release)
+    }
+    fn asset(release: Release) -> Option<Self> {
+        version(&release.tag_name)?;
         let mut candidates = release.assets.into_iter().filter(|a| a.name == EXE);
         let file = candidates.next()?;
         if candidates.next().is_some() || !(2..=LIMIT).contains(&file.size) {
@@ -228,73 +230,237 @@ impl ReleaseInfo {
         self.verified(&data).then_some(f)
     }
 }
-fn latest() -> Option<ReleaseInfo> {
-    ReleaseInfo::parse(&fetch(None)?)
-}
-fn installed() -> Option<PathBuf> {
-    let path = std::env::current_exe().ok()?;
-    (path.file_name()?.eq_ignore_ascii_case(EXE)
-        && path.parent()?.canonicalize().ok()? == crate::config::folder().canonicalize().ok()?)
-    .then_some(path)
-}
-fn stage() -> Option<String> {
-    let current = installed()?;
-    let info = latest()?;
-    let pending = current.with_file_name(PENDING);
-    if info.locked(&pending).is_some() {
-        return None;
+type Problem = &'static str;
+const INVALID: Problem = "Релиз неполный или не прошёл проверку";
+const NETWORK: Problem = "Нет ответа от GitHub. Повторите позже";
+const DISK: Problem = "Не удалось записать установщик";
+const VERIFY: Problem = "Файл не прошёл проверку SHA-256";
+const BUSY: Problem = "Закройте вкладки Яндекс Музыки и повторите";
+const RECHECK: Problem = "Релиз изменился. Проверьте обновления снова";
+
+fn inspect(bytes: &[u8]) -> Result<Option<ReleaseInfo>, Problem> {
+    let release: Release = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+    if release.draft || release.prerelease {
+        return Err(INVALID);
     }
-    let data = fetch(Some(&info))?;
-    if !info.verified(&data) {
-        return None;
+    if version(&release.tag_name).ok_or(INVALID)? <= version(CURRENT).ok_or(INVALID)? {
+        return Ok(None);
     }
-    let tmp = current.with_file_name(format!("neon-{}.part", std::process::id()));
-    let mut file = File::create_new(&tmp).ok()?;
-    let result = file.write_all(&data).and_then(|_| file.sync_all());
-    drop(file);
-    if result.is_err() || fs::rename(&tmp, &pending).is_err() {
-        let _ = fs::remove_file(tmp);
-        return None;
-    }
-    Some(format!(
-        "Версия {} готова к установке при следующем запуске",
-        info.tag
-    ))
+    ReleaseInfo::parse(release).map(Some).ok_or(INVALID)
 }
+fn latest() -> Result<Option<ReleaseInfo>, Problem> {
+    inspect(&fetch(None).ok_or(NETWORK)?)
+}
+
+// Never trust the filename, an old cache entry or a URL supplied by metadata.
+// The file stays locked from verification through CreateProcess.
+struct Verified {
+    path: PathBuf,
+    _lock: File,
+}
+fn stage(info: &ReleaseInfo, dir: &Path) -> Result<Verified, Problem> {
+    let path = dir.join(EXE);
+    if let Some(lock) = info.locked(&path) {
+        return Ok(Verified { path, _lock: lock });
+    }
+    let bytes = fetch(Some(info)).ok_or(NETWORK)?;
+    store(info, dir, &bytes)
+}
+fn store(info: &ReleaseInfo, dir: &Path, bytes: &[u8]) -> Result<Verified, Problem> {
+    if !info.verified(bytes) {
+        return Err(VERIFY);
+    }
+    fs::create_dir_all(dir).map_err(|_| DISK)?;
+    let path = dir.join(EXE);
+    let temp = dir.join(format!("setup-{}.part", std::process::id()));
+    let mut f = File::create_new(&temp).map_err(|_| DISK)?;
+    let write = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    if write.is_err() || fs::rename(&temp, &path).is_err() {
+        let _ = fs::remove_file(temp);
+        return Err(DISK);
+    }
+    let lock = info.locked(&path).ok_or(VERIFY)?;
+    Ok(Verified { path, _lock: lock })
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub message: String,
+    pub can_install: bool,
+    pub busy: bool,
+}
+enum Job {
+    Check { manual: bool, preload: bool },
+    Install(ReleaseInfo),
+}
+enum Outcome {
+    Current,
+    Available(ReleaseInfo, bool),
+    Ready(Verified),
+}
+impl Job {
+    fn run(&self) -> Result<Outcome, Problem> {
+        let dir = crate::config::folder();
+        let cache = dir.join("Updates");
+        let latest = latest()?;
+        match self {
+            Self::Check { preload, .. } => {
+                let Some(info) = latest else {
+                    return Ok(Outcome::Current);
+                };
+                let cached = *preload && stage(&info, &cache).is_ok();
+                Ok(Outcome::Available(info, cached))
+            }
+            Self::Install(chosen) => {
+                if latest.as_ref() != Some(chosen) {
+                    return Err(RECHECK);
+                }
+                let music = dir.join("neon-music.exe");
+                if music.exists() && OpenOptions::new().write(true).open(music).is_err() {
+                    return Err(BUSY);
+                }
+                Ok(Outcome::Ready(stage(chosen, &cache)?))
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Updater {
     next: Option<Instant>,
-    worker: Option<Receiver<Option<String>>>,
+    worker: Option<(bool, Receiver<Result<Outcome, Problem>>)>,
+    available: Option<ReleaseInfo>,
+    pub status: Status,
 }
 impl Updater {
-    pub fn tick(&mut self, enabled: bool) -> Option<String> {
-        if let Some(rx) = &self.worker {
+    fn start(&mut self, job: Job) {
+        if self.worker.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.status = Status {
+            message: match &job {
+                Job::Check { .. } => "Проверяем GitHub Releases…".into(),
+                Job::Install(v) => format!("Загрузка и проверка {}…", v.tag),
+            },
+            busy: true,
+            can_install: false,
+        };
+        let background = matches!(job, Job::Check { manual: false, .. });
+        self.worker = Some((background, rx));
+        std::thread::spawn(move || {
+            let _ = tx.send(job.run());
+        });
+    }
+    pub fn check(&mut self) {
+        self.start(Job::Check {
+            manual: true,
+            preload: false,
+        });
+    }
+    pub fn install(&mut self) {
+        if let Some(info) = &self.available {
+            self.start(Job::Install(info.clone()));
+        } else {
+            self.check()
+        }
+    }
+    pub fn tick(&mut self, enabled: bool, preload: bool) -> Option<String> {
+        let now = Instant::now();
+        if let Some((_, rx)) = &self.worker {
             let result = match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => return None,
-                result => result.ok().flatten(),
+                Err(mpsc::TryRecvError::Disconnected) => Err(NETWORK),
+                Ok(v) => v,
             };
-            self.worker = None;
-            if enabled {
-                return result;
-            }
+            let (background, _) = self.worker.take()?;
+            self.next = Some(
+                now + if result.is_err() {
+                    Duration::from_secs(30 * 60)
+                } else {
+                    CHECK_INTERVAL
+                },
+            );
+            let mut note = None;
+            let message = match result {
+                Ok(Outcome::Current) => {
+                    self.available = None;
+                    "Установлена последняя версия".to_owned()
+                }
+                Ok(Outcome::Available(info, cached)) => {
+                    if (enabled || !background) && self.available.as_ref() != Some(&info) {
+                        note = Some(format!("Neon {} · Настройки → Обновления", info.tag));
+                    }
+                    let message = if cached {
+                        format!("Версия {} загружена", info.tag)
+                    } else {
+                        format!("Доступна версия {}", info.tag)
+                    };
+                    self.available = Some(info);
+                    message
+                }
+                Ok(Outcome::Ready(file)) => {
+                    if LAUNCH.set(file).is_ok() {
+                        unsafe {
+                            PostQuitMessage(0);
+                        }
+                    }
+                    "Перезапуск Neon Tokyo…".to_owned()
+                }
+                Err(problem) => {
+                    if problem == RECHECK {
+                        self.available = None;
+                    }
+                    if !background {
+                        note = Some(problem.into())
+                    }
+                    problem.into()
+                }
+            };
+            self.status = Status {
+                message,
+                busy: false,
+                can_install: self.available.is_some(),
+            };
+            return note;
         }
         if !enabled {
             self.next = None;
-            return None;
-        }
-        let now = Instant::now();
-        if self.next.is_none_or(|t| t <= now) {
-            self.next = Some(now + CHECK_INTERVAL);
-            let (tx, rx) = mpsc::channel();
-            self.worker = Some(rx);
-            std::thread::spawn(move || {
-                let _ = tx.send(stage());
+        } else if self.next.is_none_or(|t| t <= now) {
+            self.start(Job::Check {
+                manual: false,
+                preload,
             });
         }
         None
     }
 }
 
+static LAUNCH: std::sync::OnceLock<Verified> = std::sync::OnceLock::new();
+
+// Called only after Explorer, cursors, windows and the single-instance lock
+// have been released. Inno handles the full package and previous tasks.
+pub fn after_exit() {
+    let Some(setup) = LAUNCH.get() else { return };
+    if Command::new(&setup.path)
+        .args(["/NEONUPDATE=1", "/SILENT", "/NORESTART", "/SP-"])
+        .spawn()
+        .is_err()
+    {
+        unsafe {
+            MessageBoxW(
+                null_mut(),
+                w!("Не удалось запустить обновление. Повторите установку через GitHub Releases."),
+                w!("Neon Tokyo"),
+                MB_ICONERROR,
+            );
+        }
+        if let Ok(path) = std::env::current_exe() {
+            let _ = Command::new(path).arg("--installed").spawn();
+        }
+    }
+}
 fn ready_event(pid: u32) -> Vec<u16> {
     wide(&format!("Local\\NeonTokyoUpdateReady-{pid}"))
 }
@@ -317,101 +483,6 @@ pub fn healthy() {
         }
     });
 }
-struct Event(HANDLE);
-impl Drop for Event {
-    fn drop(&mut self) {
-        unsafe {
-            CloseHandle(self.0);
-        }
-    }
-}
-
-// Only the installed EXE with no arguments may consume the pending file.
-// Always re-fetch the official digest; a staged file alone is never trusted.
-pub fn handle_update() -> bool {
-    if std::env::args_os().len() != 1 {
-        return false;
-    }
-    let Some(current) = installed() else {
-        return false;
-    };
-    let pending = current.with_file_name(PENDING);
-    if !pending.is_file()
-        || !crate::config::Settings::load_desktop(crate::layer::area()).auto_update
-    {
-        return false;
-    }
-    if unsafe { !FindWindowW(crate::layer::CLASS, w!("Neon Tokyo Rust · Часы")).is_null() } {
-        return false;
-    }
-    let Some(info) = latest() else { return false };
-    if info.locked(&pending).is_none() {
-        return false;
-    }
-    let question = wide(&format!(
-        "Установить Neon Tokyo {} из GitHub Releases?\nПредыдущая версия останется в {BACKUP}.",
-        info.tag
-    ));
-    if unsafe {
-        MessageBoxW(
-            null_mut(),
-            question.as_ptr(),
-            w!("Neon Tokyo"),
-            MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2,
-        )
-    } != IDYES
-    {
-        return false;
-    }
-    let id = std::process::id();
-    let event = unsafe { CreateEventW(null(), 1, 0, ready_event(id).as_ptr()) };
-    if event.is_null() {
-        return false;
-    }
-    let ready = Event(event);
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        return false;
-    }
-    // The pending path may have changed while the prompt was open.
-    if info.locked(&pending).is_none()
-        || unsafe { !FindWindowW(crate::layer::CLASS, w!("Neon Tokyo Rust · Часы")).is_null() }
-    {
-        return false;
-    }
-    let backup = current.with_file_name(BACKUP);
-    if fs::rename(&current, &backup).is_err() {
-        return false;
-    }
-    if fs::rename(&pending, &current).is_err() {
-        let _ = fs::rename(&backup, &current);
-        return false;
-    }
-    // Keep write/delete sharing disabled until the verified image is mapped.
-    let child = info.locked(&current).and_then(|_guard| {
-        Command::new(&current)
-            .arg("--update-ready")
-            .arg(id.to_string())
-            .spawn()
-            .ok()
-    });
-    if let Some(mut child) = child {
-        let since = Instant::now();
-        while since.elapsed() < Duration::from_secs(18) {
-            if unsafe { WaitForSingleObject(ready.0, 100) } == WAIT_OBJECT_0 {
-                return true;
-            }
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                break;
-            }
-        }
-        // Never start a second instance alongside a slow startup.
-        if !matches!(child.try_wait(), Ok(Some(_))) {
-            return true;
-        }
-    }
-    let _ = fs::rename(&backup, &current);
-    false
-}
 
 #[cfg(test)]
 mod tests {
@@ -433,7 +504,8 @@ mod tests {
         let hash = digest(data).unwrap().map(|b| format!("{b:02x}")).join("");
         let record = serde_json::json!({"tag_name":"v999.5.1","prerelease":false,"draft":false,
             "assets":[{"name":EXE,"size":data.len(),"digest":format!("sha256:{hash}")}]});
-        let parse = |v: &serde_json::Value| ReleaseInfo::parse(&serde_json::to_vec(v).unwrap());
+        let parse =
+            |v: &serde_json::Value| ReleaseInfo::parse(serde_json::from_value(v.clone()).ok()?);
         let release = parse(&record).unwrap();
         assert!(release.verified(data));
         assert!(!release.verified(b"MZ SAMPLE"));
@@ -465,8 +537,68 @@ mod tests {
         }
     }
     #[test]
-    fn default_updater_does_not_make_requests() {
+    fn full_update_requires_button_and_validates_cached_installer() {
+        let data = b"MZ expected";
+        let info = ReleaseInfo {
+            tag: "v999.0.0".into(),
+            size: data.len(),
+            sha: digest(data).unwrap(),
+        };
         let mut u = Updater::default();
-        assert!(u.tick(false).is_none() && u.worker.is_none());
+        let reply = |u: &mut Updater, result| {
+            let (tx, rx) = mpsc::channel();
+            u.worker = Some((true, rx));
+            tx.send(result).ok().unwrap();
+            u.tick(true, false)
+        };
+        assert!(reply(&mut u, Ok(Outcome::Available(info.clone(), false))).is_some());
+        assert!(u.status.can_install && !u.status.busy && u.worker.is_none());
+        assert!(u.tick(true, false).is_none() && u.worker.is_none());
+        assert!(reply(&mut u, Ok(Outcome::Available(info.clone(), true))).is_none());
+        assert!(reply(&mut u, Ok(Outcome::Current)).is_none());
+        assert!(!u.status.can_install && u.available.is_none());
+        assert!(LAUNCH.get().is_none());
+        let dir = std::env::temp_dir().join(format!(
+            "neon-stage-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(matches!(store(&info, &dir, b"MZ modified"), Err(VERIFY)));
+        assert!(!dir.exists());
+        let file = store(&info, &dir, data).unwrap();
+        assert!(fs::write(&file.path, b"MZ modified").is_err());
+        drop(file);
+        fs::write(dir.join(EXE), b"MZ modified").unwrap();
+        assert!(info.locked(&dir.join(EXE)).is_none());
+        fs::remove_file(dir.join(EXE)).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn current_is_distinct_from_incomplete_release() {
+        let mut doc =
+            serde_json::json!({"tag_name":CURRENT,"prerelease":false,"draft":false,"assets":[]});
+        assert_eq!(inspect(&serde_json::to_vec(&doc).unwrap()), Ok(None));
+        doc["tag_name"] = "v999.0.0".into();
+        assert_eq!(inspect(&serde_json::to_vec(&doc).unwrap()), Err(INVALID));
+        assert_eq!(inspect(b"invalid"), Err(INVALID));
+    }
+    #[test]
+    #[ignore = "Public GitHub integration; downloads the installer without executing it"]
+    fn public_release_and_setup_match() {
+        let bytes = fetch(None).expect("GitHub metadata");
+        let release: Release = serde_json::from_slice(&bytes).unwrap();
+        assert!(!release.draft && !release.prerelease);
+        let info = ReleaseInfo::asset(release).expect("Setup asset with SHA-256");
+        let data = fetch(Some(&info)).expect("Setup download");
+        assert!(info.verified(&data));
+        println!("{} validated {} bytes", info.tag, data.len());
+    }
+    #[test]
+    fn disabled_updater_does_not_make_requests() {
+        let mut u = Updater::default();
+        assert!(u.tick(false, false).is_none() && u.worker.is_none());
     }
 }

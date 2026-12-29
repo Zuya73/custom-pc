@@ -76,6 +76,7 @@ Name: startup; Description: "Запускать Neon Tokyo при входе в 
 Name: music; Description: "Яндекс Музыка для Google Chrome"; GroupDescription: "Дополнительный компонент"; Flags: unchecked
 
 [Files]
+Source: "{app}\neon-tokyo.exe"; DestDir: "{app}"; DestName: "neon-tokyo.previous.exe"; Flags: external ignoreversion skipifsourcedoesntexist; Check: IsNeonUpdate
 Source: "..\target\release\neon-tokyo.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\art\Neon.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\docs\THIRD_PARTY_NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
@@ -84,24 +85,25 @@ Source: "..\docs\Start.html"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\docs\showcase\desktop.png"; DestDir: "{app}\showcase"; Flags: ignoreversion
 Source: "..\docs\showcase\start-search.png"; DestDir: "{app}\showcase"; Flags: ignoreversion
 Source: "..\docs\gallery15.png"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\neon-music.exe"; DestDir: "{app}"; Tasks: music; Flags: ignoreversion
-Source: "..\music-extension\manifest.json"; DestDir: "{app}\Music"; Tasks: music; Flags: ignoreversion
-Source: "..\music-extension\player.js"; DestDir: "{app}\Music"; Tasks: music; Flags: ignoreversion
-Source: "..\music-extension\worker.js"; DestDir: "{app}\Music"; Tasks: music; Flags: ignoreversion
+Source: "..\target\release\neon-music.exe"; DestDir: "{app}"; Check: IncludeMusic; Flags: ignoreversion
+Source: "..\music-extension\manifest.json"; DestDir: "{app}\Music"; Check: IncludeMusic; Flags: ignoreversion
+Source: "..\music-extension\player.js"; DestDir: "{app}\Music"; Check: IncludeMusic; Flags: ignoreversion
+Source: "..\music-extension\worker.js"; DestDir: "{app}\Music"; Check: IncludeMusic; Flags: ignoreversion
 
 [Icons]
 Name: "{#Links}\Знакомство с Neon Tokyo"; Filename: "{app}\Start.html"
 Name: "{#Links}\Neon Tokyo"; Filename: "{app}\neon-tokyo.exe"; IconFilename: "{app}\Neon.ico"; WorkingDir: "{app}"
 Name: "{#Links}\Настройки Neon"; Filename: "{app}\neon-tokyo.exe"; Parameters: "--settings"; IconFilename: "{app}\Neon.ico"
 Name: "{#Links}\Вернуть панель Windows"; Filename: "{app}\neon-tokyo.exe"; Parameters: "--stock"; IconFilename: "{app}\Neon.ico"
-Name: "{#Links}\Подключить Яндекс Музыку"; Filename: "{app}\Music.html"; Tasks: music
+Name: "{#Links}\Подключить Яндекс Музыку"; Filename: "{app}\Music.html"; Check: IncludeMusic
 
 [Registry]
-Root: HKCU; Subkey: "{#StartupKey}"; ValueType: string; ValueName: "NeonTokyoSetup"; ValueData: """{app}\neon-tokyo.exe"""; Tasks: startup
-Root: HKCU; Subkey: "{#MusicKey}"; ValueType: string; ValueName: ""; ValueData: "{app}\ru.neontokyo.music.json"; Tasks: music
+Root: HKCU; Subkey: "{#StartupKey}"; ValueType: string; ValueName: "NeonTokyoSetup"; ValueData: """{app}\neon-tokyo.exe"""; Tasks: startup; Check: not IsNeonUpdate
+Root: HKCU; Subkey: "{#MusicKey}"; ValueType: string; ValueName: ""; ValueData: "{app}\ru.neontokyo.music.json"; Check: IncludeMusic
 
 #ifndef TestRoot
 [Run]
+Filename: "{app}\neon-tokyo.exe"; Parameters: "--installed"; WorkingDir: "{app}"; Flags: nowait; Check: IsNeonUpdate
 Filename: "{app}\neon-tokyo.exe"; Parameters: "--installed"; Description: "Запустить Neon Tokyo"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\Music.html"; Description: "Открыть инструкцию для Яндекс Музыки"; Tasks: music; Flags: shellexec nowait postinstall skipifsilent
 #endif
@@ -122,6 +124,22 @@ begin
   Result := ExpandConstant('{app}\ru.neontokyo.music.json');
 end;
 
+function IsNeonUpdate: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:NEONUPDATE|0}') = '1');
+end;
+
+function IncludeMusic: Boolean;
+var
+  Existing: String;
+begin
+  if IsNeonUpdate then begin
+    Result := RegQueryStringValue(HKCU, MusicKey, '', Existing) and
+      (CompareText(Existing, ManifestPath) = 0);
+  end else
+    Result := WizardIsTaskSelected('music');
+end;
+
 function OfferStartup: Boolean;
 var
   Names: TArrayOfString;
@@ -133,6 +151,7 @@ var
 #endif
 begin
   Result := False;
+  if IsNeonUpdate then exit;
   if RegGetValueNames(HKCU, StartupKey, Names) then
     for I := 0 to GetArrayLength(Names) - 1 do begin
       if CompareText(Names[I], StartupValue) = 0 then begin
@@ -175,11 +194,11 @@ begin
   Result := '';
   if CompareText(ExpandConstant('{app}'), ExpandConstant('{#Dest}')) <> 0 then
     Result := 'Устанавливайте Neon Tokyo в стандартную папку текущего пользователя.'
-  else if WizardIsTaskSelected('music') and RegValueExists(HKCU, MusicKey, '') and
+  else if IncludeMusic and RegValueExists(HKCU, MusicKey, '') and
     (not RegQueryStringValue(HKCU, MusicKey, '', Existing) or
     (CompareText(Existing, ManifestPath) <> 0)) then
     Result := 'Chrome использует другой модуль музыки Neon. Снимите отметку для Яндекс Музыки или сначала удалите прежнюю регистрацию.'
-  else if WizardIsTaskSelected('startup') and not OfferStartup then
+  else if not IsNeonUpdate and WizardIsTaskSelected('startup') and not OfferStartup then
     Result := 'Обнаружена другая запись автозапуска. Установите Neon без автозапуска.';
 end;
 
@@ -197,8 +216,8 @@ var
   ExePath, Json: String;
 begin
   if Step <> ssPostInstall then exit;
-  if not WizardIsTaskSelected('startup') then ClearStartup;
-  if not WizardIsTaskSelected('music') then exit;
+  if not IsNeonUpdate and not WizardIsTaskSelected('startup') then ClearStartup;
+  if not IncludeMusic then exit;
   ExePath := ExpandConstant('{app}\neon-music.exe');
   StringChangeEx(ExePath, '\', '\\', True);
   Json := '{"name":"ru.neontokyo.music","description":"Neon Tokyo music controls",' +
