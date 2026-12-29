@@ -306,7 +306,15 @@ fn popup(
             item(
                 menu,
                 0,
-                ["Часы", "Нагрузка", "Ульяновск · Яндекс Погода"][i],
+                [
+                    "Часы",
+                    "Нагрузка",
+                    &weather
+                        .value
+                        .as_ref()
+                        .map(|f| format!("{} · Яндекс Погода", f.city))
+                        .unwrap_or_else(|| "Яндекс Погода".into()),
+                ][i],
                 false,
             );
             divider(menu);
@@ -368,6 +376,7 @@ fn popup(
                         );
                     }
                 }
+                item(menu, 40, "Выбрать город…", false);
                 item(menu, 3, "Обновить прогноз", false);
                 item(menu, 4, "Открыть Яндекс Погоду", false);
                 divider(menu);
@@ -454,6 +463,7 @@ fn weather_only_polls_for_a_consumer() {
 }
 
 struct Weather {
+    choice: String,
     value: Option<Forecast>,
     pending: Option<Receiver<Result<Forecast, Failure>>>,
     error: Option<Failure>,
@@ -463,9 +473,10 @@ struct Weather {
     failures: usize,
 }
 impl Weather {
-    fn new() -> Self {
+    fn new(choice: &str) -> Self {
         Self {
-            value: Forecast::cached(),
+            choice: choice.into(),
+            value: Forecast::for_city(choice),
             pending: None,
             deadline: Instant::now(),
             offline: true,
@@ -473,6 +484,14 @@ impl Weather {
             manual: false,
             failures: 0,
         }
+    }
+    fn select(&mut self, choice: &str) -> bool {
+        if self.choice == choice {
+            return false;
+        }
+        // Dropping the receiver also prevents an outstanding response replacing the new town.
+        *self = Self::new(choice);
+        true
     }
     fn tick(&mut self) -> bool {
         let mut changed = false;
@@ -525,8 +544,14 @@ impl Weather {
                 self.offline = false;
                 changed = true;
             }
+            let choice = self.choice.clone();
             thread::spawn(move || {
-                let _ = tx.send(Forecast::update());
+                let result = Forecast::update(&choice);
+                if tx.send(result.clone()).is_ok() {
+                    if let Ok(f) = result {
+                        f.persist();
+                    }
+                }
             });
         }
         changed
@@ -698,10 +723,11 @@ impl App {
             usage: [0.; 3],
             tray,
             widgets,
+            weather: Weather::new(&cfg.weather_city),
             cfg,
             fonts: fonts.join().ok()??,
             metrics,
-            weather: Weather::new(),
+
             shell: Shell::new(),
             others: Default::default(),
             osd: crate::osd::Osd::new(),
@@ -883,7 +909,15 @@ impl App {
                 ShellExecuteW(
                     null_mut(),
                     w!("open"),
-                    wide(URL).as_ptr(),
+                    wide(
+                        &self
+                            .weather
+                            .value
+                            .as_ref()
+                            .map(Forecast::url)
+                            .unwrap_or_else(|| URL.to_string()),
+                    )
+                    .as_ptr(),
                     null(),
                     null(),
                     SW_SHOWNORMAL,
@@ -930,6 +964,10 @@ impl App {
             }
             31 => {
                 draw::events::edit();
+                return;
+            }
+            40 => {
+                self.center.show_weather(&self.cfg, &self.fonts);
                 return;
             }
             39 => {
@@ -1033,6 +1071,7 @@ impl App {
         }
     }
     fn apply_settings(&mut self) {
+        self.weather.select(&self.cfg.weather_city);
         self.schedule.invalidate();
         if !self.cfg.notifications {
             self.toast.hide()
@@ -1476,8 +1515,14 @@ impl App {
             self.repaint();
         }
         let now = draw::local();
-        let weather_changed =
-            (weather_enabled(&self.cfg) || self.weather.pending.is_some()) && self.weather.tick();
+        let selected = self.weather.select(&self.cfg.weather_city);
+        let last_error = self.weather.error;
+        let weather_changed = ((weather_enabled(&self.cfg) || self.weather.pending.is_some())
+            && self.weather.tick())
+            || selected;
+        if self.weather.error == Some(Failure::City) && self.weather.error != last_error {
+            self.notify("Город не найден · вставьте ссылку на прогноз");
+        }
         self.center.update_status(&self.updater.status);
         self.center.diagnostics(
             [self.stats.cpu_c, self.stats.gpu_c, self.stats.ram_c],
@@ -1937,8 +1982,26 @@ pub(crate) fn power_confirmed(action: usize) {
 }
 
 #[test]
+fn weather_selection_drops_late_responses() {
+    let mut state = Weather::new("Казань");
+    let (tx, rx) = mpsc::channel();
+    state.pending = Some(rx);
+    assert!(!state.select("Казань"));
+    assert!(state.pending.is_some());
+    state.error = Some(Failure::Format);
+    state.manual = true;
+    state.failures = 2;
+    assert!(state.select("Владивосток"));
+    assert!(tx.send(Err(Failure::Format)).is_err());
+    assert!(state.pending.is_none() && state.error.is_none());
+    assert!(!state.manual && state.failures == 0 && state.deadline <= Instant::now());
+    assert!(state.value.as_ref().is_none_or(|f| f.city == "Владивосток"));
+    assert!(state.select(""));
+}
+
+#[test]
 fn weather_dns_recovers_without_long_backoff() {
-    let mut state = Weather::new();
+    let mut state = Weather::new("");
     state.value = None;
     for _ in 0..6 {
         let (tx, rx) = mpsc::channel();
@@ -1957,9 +2020,9 @@ fn weather_dns_recovers_without_long_backoff() {
 }
 #[test]
 fn weather_backoff_keeps_last_reading() {
-    let mut state = Weather::new();
+    let mut state = Weather::new("");
     let day = serde_json::json!({"low":-4,"high":0,"rain":false,"snow":true,"storm":false});
-    let forecast:Forecast=serde_json::from_value(serde_json::json!({"at":crate::weather::now(),"temp":-1,"condition":"Snow","night":false,"days":[day,day,day]})).unwrap();
+    let forecast:Forecast=serde_json::from_value(serde_json::json!({"city":"Казань","at":crate::weather::now(),"temp":-1,"condition":"Snow","night":false,"days":[day,day,day]})).unwrap();
     state.value = Some(forecast.clone());
     let mut expected = -1;
     for secs in [30u64, 90, 300, 600, 600, 900, 30] {

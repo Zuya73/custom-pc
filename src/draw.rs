@@ -334,7 +334,6 @@ impl Fonts {
                             }
                         }
                     }
-                    label(&mut b, "Ульяновск", 124., 33., 21., WHITE);
                     let desc = if offline {
                         format!("кэш {}", f.at.format("%H:%M"))
                     } else if c.contains("проясн") {
@@ -342,16 +341,26 @@ impl Fonts {
                     } else {
                         f.condition.clone()
                     };
-                    let fs = (150. / desc.chars().count().max(1) as f32).clamp(10., 14.);
-                    label(
+                    let city = city_name(f);
+                    let ink = if offline { PINK } else { PALE };
+                    // Keep the icon and current temperature fixed when the title needs a second row.
+                    if weather_width(&self.semibold, city, 21. * s) <= 108. * s
+                        && weather_width(&self.semibold, &desc, 14. * s) <= 104. * s
+                    {
+                        label(&mut b, city, 125., 33., 21., WHITE);
+                        label(&mut b, &desc, 240., 34., 14., ink);
+                    } else {
+                        self.weather_label(&mut b, city, (181., 22.), 216., 18., WHITE);
+                        self.weather_label(&mut b, &desc, (181., 44.), 216., 13., ink);
+                    }
+                    self.weather_label(
                         &mut b,
-                        &desc,
-                        239.,
-                        34.,
-                        fs,
-                        if offline { PINK } else { PALE },
+                        &format!("{}C", temp(f.temp)),
+                        (345., 32.),
+                        93.,
+                        29.,
+                        PINK,
                     );
-                    label(&mut b, &format!("{}C", temp(f.temp)), 345., 32., 29., PINK);
                     for (x, y, w, h) in [
                         (25., 59., 362., 1.),
                         (145., 72., 1., 60.),
@@ -384,41 +393,103 @@ impl Fonts {
                             15.,
                             LILAC,
                         );
-                        label(
+                        self.weather_label(
                             &mut b,
                             &format!("{} / {}", temp(d.low), temp(d.high)),
-                            x,
-                            103.,
+                            (x, 103.),
+                            113.,
                             19.,
                             WHITE,
                         );
-                        label(
+                        self.weather_label(
                             &mut b,
                             d.wet(),
-                            x,
-                            129.,
+                            (x, 129.),
+                            113.,
                             14.,
                             if d.wet() == "Сухо" { PALE } else { ICE },
                         );
                     }
                 } else {
-                    label(&mut b, "Ульяновск", 206., 55., 22., WHITE);
-                    label(
-                        &mut b,
-                        if offline {
-                            "Прогноз временно недоступен"
-                        } else {
-                            "Обновление прогноза…"
-                        },
-                        206.,
-                        98.,
-                        16.,
-                        LILAC,
-                    );
+                    self.weather_notice(&mut b, offline);
                 }
             }
         }
         b
+    }
+}
+fn city_name(data: &Forecast) -> &str {
+    let city = data.city.trim();
+    if city.is_empty() {
+        "Яндекс Погода"
+    } else {
+        city
+    }
+}
+fn weather_width(font: &Font, value: &str, px: f32) -> f32 {
+    value.chars().map(|ch| advance(font, ch, px)).sum()
+}
+impl Fonts {
+    fn weather_label(
+        &self,
+        b: &mut Pixmap,
+        txt: &str,
+        center: (f32, f32),
+        width: f32,
+        size: f32,
+        ink: Ink,
+    ) {
+        let s = b.width() as f32 / 412.;
+        let font = &self.semibold;
+        let limit = width * s;
+        let mut px = size * s;
+        let measured = weather_width(font, txt, px);
+        let point = (center.0 * s, center.1 * s);
+        if measured > limit {
+            px = (px * (limit - 1.) / measured).max(12. * s);
+            if weather_width(font, txt, px) > limit {
+                let mut room = limit - advance(font, '…', px);
+                for (offset, ch) in txt.char_indices() {
+                    room -= advance(font, ch, px);
+                    if room < 0. {
+                        text(
+                            b,
+                            font,
+                            &format!("{}…", txt[..offset].trim_end()),
+                            point,
+                            px,
+                            0.,
+                            ink,
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+        text(b, font, txt, point, px, 0., ink);
+    }
+    fn weather_notice(&self, b: &mut Pixmap, offline: bool) {
+        self.weather_label(b, "Яндекс Погода", (206., 39.), 350., 22., WHITE);
+        self.weather_label(
+            b,
+            if offline {
+                "Прогноз временно недоступен"
+            } else {
+                "Обновление прогноза…"
+            },
+            (206., 77.),
+            350.,
+            16.,
+            PALE,
+        );
+        self.weather_label(
+            b,
+            "Выбрать город  ·  ПКМ по виджету",
+            (206., 114.),
+            350.,
+            15.,
+            LILAC,
+        );
     }
 }
 fn temp(n: i32) -> String {
@@ -972,7 +1043,7 @@ impl Fonts {
             }
             _ => {
                 let Some(f) = weather else {
-                    label(b, "Нет данных о погоде", 206., 76., 16., PALE);
+                    self.weather_notice(b, offline);
                     return;
                 };
                 if page == 7 {
@@ -1004,35 +1075,24 @@ impl Fonts {
                     );
                     label(b, "Ощущается", 197., 27., 14., LILAC);
                     if offline {
+                        self.weather_label(b, city_name(f), (321., 18.), 137., 13., WHITE);
                         label(
                             b,
                             &format!("кэш {}", f.at.format("%H:%M")),
-                            326.,
-                            27.,
-                            13.,
+                            321.,
+                            34.,
+                            12.,
                             PINK,
                         )
                     } else {
-                        label(b, "Ульяновск", 326., 27., 14., PINK);
+                        self.weather_label(b, city_name(f), (321., 27.), 137., 14., PINK);
                     }
                     for (n, item) in d.periods[day].iter().take(4).enumerate() {
                         let y = 53. + n as f32 * 25.;
                         label(b, ["Утро", "День", "Вечер", "Ночь"][n], 55., y, 14., PALE);
                         label(b, &temp(item.temp), 119., y, 16., WHITE);
                         label(b, &unit(item.feels, "°"), 197., y, 15., ICE);
-                        let desc = if item.condition.chars().count() > 17 {
-                            format!("{}…", item.condition.chars().take(16).collect::<String>())
-                        } else {
-                            item.condition.clone()
-                        };
-                        label(
-                            b,
-                            &desc,
-                            319.,
-                            y,
-                            if desc.chars().count() > 13 { 12. } else { 14. },
-                            PALE,
-                        );
+                        self.weather_label(b, &item.condition, (319., y), 143., 14., PALE);
                     }
                     return;
                 }
@@ -1181,6 +1241,62 @@ fn clock_noon_midnight_and_relative_dates() {
     assert_eq!(options.relative_day(2), None);
 }
 #[test]
+fn weather_detail_titles_stay_in_the_header() {
+    let fonts = Fonts::load().unwrap();
+    let day = serde_json::json!({"low":-31,"high":-20,"snow":true,"rain":false,"storm":false});
+    let mut forecast: Forecast = serde_json::from_value(serde_json::json!({
+        "at":"2026-03-20T14:00:00","city":"Омск","condition":"Снег","temp":-21,"night":false,
+        "days":[day,day,day]
+    }))
+    .unwrap();
+    forecast.details.periods[0] = vec![
+        crate::weather::Period {
+            temp: -17,
+            feels: Some(-21),
+            condition: "Продолжительный снег с сильным ветром".into()
+        };
+        4
+    ];
+    forecast.details.daylight = Some(("06:35".into(), "19:34".into()));
+    let mut long = forecast.clone();
+    long.city = "Петропавловск-Камчатский Северо-Восточный".into();
+    let mut gallery = Pixmap::new(824, 462).unwrap();
+    for (row, page) in [2, 5, 7].into_iter().enumerate() {
+        for offline in [false, true] {
+            let render = |w: &Forecast| {
+                let mut b = card_background(BoxPx::new(0, 0, 412, 154));
+                fonts.extra_card(
+                    &mut b,
+                    2,
+                    page,
+                    crate::metrics::Snapshot::default(),
+                    Some(w),
+                    offline,
+                );
+                b
+            };
+            let a = render(&forecast);
+            let b = render(&long);
+            assert!(a != b);
+            let first_row = 412 * 44 * 4;
+            assert_eq!(&a.data()[first_row..], &b.data()[first_row..]);
+            gallery.draw_pixmap(
+                412 * i32::from(offline),
+                154 * row as i32,
+                b.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+    if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
+        gallery
+            .save_png(std::path::PathBuf::from(dir).join("weather-details.png"))
+            .unwrap();
+    }
+}
+#[test]
 fn card_pages_wrap() {
     for (i, count) in [3, 5, 2].into_iter().enumerate() {
         for n in 0..count {
@@ -1198,7 +1314,7 @@ fn live_widget_pages() {
         return;
     }
     let forecast = Forecast::fetch().expect("Yandex forecast unavailable");
-    assert_eq!(forecast.at.date(), crate::weather::now().date());
+    assert_eq!(forecast.at.date(), forecast.local_now().date());
     assert!(forecast.details.periods.iter().all(|day| day.len() == 4));
     assert!(forecast.details.feels.is_some());
     assert_eq!(forecast.details.extended.iter().flatten().count(), 4);
@@ -1426,7 +1542,7 @@ fn widget_render_benchmark() {
             text(
                 &mut image,
                 &fonts.semibold,
-                "Погода в Ульяновске · Процессор 4,72 ГГц · 58 °C",
+                "Яндекс Погода · Процессор 4,72 ГГц · 58 °C",
                 (340., 40.),
                 [14., 16., 18., 21.][n % 4],
                 0.,

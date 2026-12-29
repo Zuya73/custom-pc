@@ -19,12 +19,19 @@ pub const MONTHS: [&str; 12] = [
     "декабря",
 ];
 pub const DAYS: [&str; 7] = ["ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ", "ВС"];
-pub const URL: &str = "https://yandex.ru/pogoda/ru/ulyanovsk";
+pub const URL: &str = "https://yandex.ru/pogoda/ru";
 pub fn now() -> NaiveDateTime {
-    DateTime::from(std::time::SystemTime::now()).naive_utc() + Duration::hours(4)
+    DateTime::from(std::time::SystemTime::now()).naive_utc()
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Forecast {
+    pub city: String,
+    #[serde(default)]
+    slug: String,
+    #[serde(default)]
+    choice: String,
+    #[serde(default)]
+    offset: i32,
     #[serde(skip)]
     pub from_cache: bool,
     pub at: NaiveDateTime,
@@ -90,10 +97,23 @@ impl Day {
         }
     }
 }
+#[path = "weather_city.rs"]
+mod location;
+pub use location::city_input;
 impl Forecast {
+    pub fn url(&self) -> String {
+        location::url(&self.slug)
+    }
+    pub fn local_now(&self) -> NaiveDateTime {
+        now() + Duration::seconds(i64::from(self.offset))
+    }
     fn valid_at(&self, at: NaiveDateTime) -> bool {
         let age = at - self.at;
-        self.at.date() == at.date()
+        !self.city.trim().is_empty()
+            && self.city.len() <= 400
+            && !self.city.chars().any(char::is_control)
+            && (-12 * 3600..=14 * 3600).contains(&self.offset)
+            && self.at.date() == at.date()
             && age >= Duration::zero()
             && age < Duration::hours(6)
             && !self.condition.trim().is_empty()
@@ -105,15 +125,18 @@ impl Forecast {
                 .all(|d| d.low <= d.high && d.low >= -75 && d.high <= 65)
     }
     pub fn valid(&self) -> bool {
-        self.valid_at(now())
+        self.valid_at(self.local_now())
     }
     pub fn cached() -> Option<Self> {
-        Self::read_cache(&crate::config::folder())
+        Self::for_city(&crate::config::Settings::load(crate::layer::area()).weather_city)
     }
-    fn read_cache(dir: &Path) -> Option<Self> {
+    pub fn for_city(choice: &str) -> Option<Self> {
+        Self::read_cache(&crate::config::folder(), choice)
+    }
+    fn read_cache(dir: &Path, choice: &str) -> Option<Self> {
         let mut f: Self = serde_json::from_slice(&fs::read(dir.join("weather.json")).ok()?).ok()?;
         f.from_cache = true;
-        f.valid().then_some(f)
+        (f.choice == choice && f.valid()).then_some(f)
     }
     fn store(&self, dir: &Path) -> std::io::Result<()> {
         fs::create_dir_all(dir)?;
@@ -128,13 +151,38 @@ impl Forecast {
     }
     #[cfg(test)]
     pub fn fetch() -> Option<Self> {
-        request().ok()
+        Self::update("").ok()
     }
-    pub fn update() -> Result<Self, Failure> {
-        let forecast = request()?;
-        // A write failure must not discard a valid live reading.
-        let _ = forecast.store(&crate::config::folder());
-        Ok(forecast)
+    pub fn persist(&self) {
+        let _ = self.store(&crate::config::folder());
+    }
+    pub fn update(choice: &str) -> Result<Self, Failure> {
+        let slug = location::requested(choice).ok_or(Failure::City)?;
+        let path = if slug.is_empty() {
+            "/pogoda/ru".to_owned()
+        } else {
+            format!("/pogoda/ru/{slug}")
+        };
+        let body = retry(
+            || download(&path),
+            || std::thread::sleep(std::time::Duration::from_secs(2)),
+        )
+        .map_err(|e| {
+            if !slug.is_empty() && e == Failure::Http(404) {
+                Failure::City
+            } else {
+                e
+            }
+        })?;
+        let offset = location::offset(&body).ok_or(Failure::Format)?;
+        let at = now() + Duration::seconds(i64::from(offset));
+        let mut f = parse(&body, at).ok_or(Failure::Format)?;
+        f.offset = offset;
+        f.choice = choice.to_owned();
+        if !slug.is_empty() {
+            f.slug = slug
+        }
+        f.valid_at(at).then_some(f).ok_or(Failure::Format)
     }
 }
 
@@ -143,6 +191,7 @@ pub enum Failure {
     Network(u32),
     Http(u32),
     Format,
+    City,
 }
 impl Failure {
     fn last() -> Self {
@@ -168,18 +217,10 @@ impl Failure {
             Self::Network(ERROR_WINHTTP_TIMEOUT) => "Истекло время ожидания Яндекса".into(),
             Self::Network(code) => format!("Ошибка сети · {code}"),
             Self::Http(code) => format!("Яндекс · HTTP {code}"),
+            Self::City => "Город не найден · укажите ссылку на Яндекс Погоду".into(),
             Self::Format => "Неполный ответ Яндекса".into(),
         }
     }
-}
-fn request() -> Result<Forecast, Failure> {
-    let body = retry(download, || {
-        std::thread::sleep(std::time::Duration::from_secs(2))
-    })?;
-    let at = now();
-    parse(&body, at)
-        .filter(|v| v.valid_at(at))
-        .ok_or(Failure::Format)
 }
 fn retry<T>(
     mut fetch: impl FnMut() -> Result<T, Failure>,
@@ -221,7 +262,7 @@ fn parse(page: &str, at: NaiveDateTime) -> Option<Forecast> {
         .replace("&nbsp;", " ")
         .replace('\u{a0}', " ")
         .replace("&minus;", "−");
-    let fact=Regex::new(r"(?i)Ульяновск,\s*погода сейчас:\s*([^.<,]{1,65}?)(?:[.,]|\s+закончится)[^<]{0,400}?температура воздуха\s*([−+\-]?\d+)°").ok()?.captures(&html)?;
+    let fact=Regex::new(r"(?i),\s*погода сейчас:\s*([^.<,]{1,65}?)(?:[.,]|\s+закончится)[^<]{0,400}?температура воздуха\s*([−+\-]?\d+)°").ok()?.captures(&html)?;
     let temp = num(&fact[2])?;
     let condition = fact[1]
         .trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{200c}')
@@ -329,7 +370,7 @@ fn parse(page: &str, at: NaiveDateTime) -> Option<Forecast> {
     let mut last = 0;
     let mut day = 0;
     for cap in
-        Regex::new(r"(?i)<p[^>]*>\s*(\d{2}):00:\s*([+\-−]?\d+)°,\s*([^<]{1,80}?), Ощущается как[^<]*?(?:Вероятность осадков (\d{1,3})%|</p>)")
+        Regex::new(r"(?i)<p[^>]*>\s*(?:[а-яё]{2,12},\s*)?(\d{2}):00:\s*([+\-−]?\d+)°,\s*([^<]{1,80}?), Ощущается как[^<]*?(?:Вероятность осадков (\d{1,3})%|</p>)")
             .ok()?
             .captures_iter(&html)
     {
@@ -350,6 +391,10 @@ fn parse(page: &str, at: NaiveDateTime) -> Option<Forecast> {
         days[day].include(degrees, &cap[3]);
     }
     Some(Forecast {
+        city: location::name(page)?,
+        slug: location::slug(page).unwrap_or_default(),
+        choice: String::new(),
+        offset: 0,
         from_cache: false,
         at,
         temp,
@@ -377,7 +422,8 @@ impl Drop for Request {
         }
     }
 }
-fn download() -> Result<String, Failure> {
+fn download(path: &str) -> Result<String, Failure> {
+    let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
     let started = Instant::now();
     // Synchronous WinHTTP runs only on the weather worker. Handles are closed in reverse order.
     unsafe {
@@ -395,7 +441,7 @@ fn download() -> Result<String, Failure> {
         let req = Request::new(WinHttpOpenRequest(
             host.0,
             w!("GET"),
-            w!("/pogoda/ru/ulyanovsk"),
+            path.as_ptr(),
             null(),
             null(),
             null(),
@@ -451,6 +497,35 @@ fn download() -> Result<String, Failure> {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "Uses live Yandex Weather data for four locations"]
+    fn live_city_forecasts() {
+        for (choice, city, offset) in [
+            ("", "", 0),
+            ("Казань", "Казань", 3),
+            ("Владивосток", "Владивосток", 10),
+            ("https://yandex.ru/pogoda/ru/almaty?via=test", "Алматы", 5),
+        ] {
+            let f = Forecast::update(choice).unwrap_or_else(|e| panic!("{choice}: {e:?}"));
+            assert!(f.valid() && f.details.periods.iter().all(|day| day.len() == 4));
+            assert_eq!(f.at.date(), f.local_now().date());
+            if !choice.is_empty() {
+                assert_eq!(f.city, city);
+                assert_eq!(f.offset, offset * 3600);
+                assert_eq!(
+                    f.url(),
+                    format!("{URL}/{}", location::requested(choice).unwrap())
+                );
+            }
+            eprintln!(
+                "{} {} UTC{:+} {}",
+                f.city,
+                f.at.format("%d.%m %H:%M"),
+                f.offset / 3600,
+                f.url()
+            );
+        }
+    }
+    #[test]
     fn retries_only_temporary_network_errors_once() {
         let dns = Failure::Network(ERROR_WINHTTP_NAME_NOT_RESOLVED);
         let mut attempts = 0;
@@ -503,6 +578,10 @@ mod tests {
         ));
         fs::create_dir(&dir).unwrap();
         let mut f = Forecast {
+            city: "Тест".into(),
+            slug: "test".into(),
+            choice: String::new(),
+            offset: 0,
             from_cache: false,
             at: now(),
             temp: -1,
@@ -518,20 +597,21 @@ mod tests {
             details: Details::default(),
         };
         f.store(&dir).unwrap();
-        assert_eq!(Forecast::read_cache(&dir).unwrap().temp, -1);
+        assert_eq!(Forecast::read_cache(&dir, "").unwrap().temp, -1);
+        assert!(Forecast::read_cache(&dir, "Москва").is_none());
         f.temp = 0;
         f.store(&dir).unwrap();
-        let loaded = Forecast::read_cache(&dir).unwrap();
+        let loaded = Forecast::read_cache(&dir, "").unwrap();
         assert_eq!(loaded.temp, 0);
         assert!(loaded.from_cache);
         assert!(!loaded.valid_at(f.at - Duration::seconds(1)));
         assert!(!loaded.valid_at(f.at + Duration::hours(6)));
         f.at -= Duration::days(1);
         f.store(&dir).unwrap();
-        assert!(Forecast::read_cache(&dir).is_none());
+        assert!(Forecast::read_cache(&dir, "").is_none());
         let path = dir.join("weather.json");
         fs::write(&path, b"{").unwrap();
-        assert!(Forecast::read_cache(&dir).is_none());
+        assert!(Forecast::read_cache(&dir, "").is_none());
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
     }
@@ -579,14 +659,18 @@ mod tests {
             .all(Option::is_none));
         let enriched=page.replace("Ясно. Температура воздуха −4°","Слабый снег закончится ночью, около 2:40, Температура воздуха -8°, ощущается как −13°. Скорость ветра 3 м/с, южный. Давление 762 мм рт. ст.. Влажность 68%. Восход 09:07, Закат 16:28");
         let extra = parse(
-            &(enriched + "<p>21:00: -8°, снег, Ощущается как -13°. Вероятность осадков 90%</p><p>22:00: -6°, пасмурно, Ощущается как -9°.</p>"),
+            &(enriched + "<p>21:00: -8°, снег, Ощущается как -13°. Вероятность осадков 90%</p><p>22:00: -6°, пасмурно, Ощущается как -9°.</p><p>пятница, 00:00: -3°, снег, Ощущается как -4°. Вероятность осадков 70%</p>"),
             at,
         )
         .unwrap();
         assert_eq!(extra.details.feels, Some(-13));
         assert_eq!(extra.details.hours[0], (21, -8, Some(90)));
         assert_eq!(extra.details.hours[1], (22, -6, None));
-        assert_eq!(extra.details.hourly_conditions, ["снег", "пасмурно"]);
+        assert_eq!(extra.details.hours[2], (0, -3, Some(70)));
+        assert_eq!(
+            extra.details.hourly_conditions,
+            ["снег", "пасмурно", "снег"]
+        );
         assert_eq!(extra.details.pressure, Some(762));
         assert_eq!(extra.details.direction.as_deref(), Some("Ю"));
         assert_eq!(compass("Северо-западный"), Some("СЗ"));

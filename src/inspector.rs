@@ -141,6 +141,10 @@ impl View {
         self.selected = i;
         match *a {
             Card(i) => self.session.card = i,
+            City => {
+                self.session.card = 2;
+                self.page = 1;
+            }
             Extra(i) => self.session.card = i + 4,
             Notes => self.session.card = 9,
             WinKey | Start => self.page = 1,
@@ -266,10 +270,14 @@ impl View {
                         Toggle(s.relative_days),
                     ),
                     ("Погода без виджета", Weather, Toggle(s.show_weather)),
+                    ("Город для погоды", City, Button("Выбрать")),
                 ]),
                 8 => out.push(("Игровой HUD", GameHud, Toggle(s.game_hud))),
                 9 => out.push(("Текст заметки", Notes, Button("Изменить"))),
                 _ => {}
+            }
+            if self.tab == 2 {
+                out.retain(|r| r.1 != City);
             }
             if out.len() < 5 && self.tab != 2 {
                 out.push((

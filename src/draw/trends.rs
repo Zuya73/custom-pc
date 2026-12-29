@@ -64,7 +64,14 @@ pub(super) fn week(fonts: &Fonts, b: &mut Pixmap, f: &Forecast, offline: bool) {
     let label = |b: &mut Pixmap, txt: &str, x: f32, y: f32, size: f32, c| {
         text(b, &fonts.semibold, txt, (x * s, y * s), size * s, 0., c)
     };
-    label(b, "Ульяновск", 76., 24., 16., WHITE);
+    fonts.weather_label(
+        b,
+        city_name(f),
+        if offline { (89., 24.) } else { (146., 24.) },
+        if offline { 130. } else { 244. },
+        16.,
+        WHITE,
+    );
     if offline {
         label(
             b,

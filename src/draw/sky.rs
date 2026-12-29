@@ -32,7 +32,15 @@ pub(super) fn draw(f: &Fonts, b: &mut Pixmap, w: &Forecast, offline: bool) {
             PINK,
         );
     }
-    label(b, "Ульяновск   ›", 331., 25., 14., LILAC);
+    f.weather_label(
+        b,
+        city_name(w),
+        if offline { (316., 25.) } else { (269., 25.) },
+        if offline { 113. } else { 206. },
+        14.,
+        LILAC,
+    );
+    label(b, "›", 385., 25., 16., LILAC);
     if let Some((rise, set)) = daylight(d) {
         let now = w.at.hour() * 60 + w.at.minute();
         let delta = set - rise;

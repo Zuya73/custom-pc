@@ -126,7 +126,7 @@ fn cards(f: &Fonts, b: &mut Pixmap, now: chrono::NaiveDateTime) {
         ..Default::default()
     };
     let day = |low: i32, high: i32, rain: bool| serde_json::json!({"low":low,"high":high,"rain":rain,"snow":false,"storm":false});
-    let weather=serde_json::from_value(serde_json::json!({"at":now,"temp":16,"condition":"Ясно","night":true,"days":[day(12,21,false),day(14,22,false),day(11,19,true)]})).unwrap();
+    let weather=serde_json::from_value(serde_json::json!({"city":"Казань","at":now,"temp":16,"condition":"Ясно","night":true,"days":[day(12,21,false),day(14,22,false),day(11,19,true)]})).unwrap();
     let r = Rect::new(0, 0, 344, 129);
     for i in 0..3 {
         let mut card = f.card_frame(i, r, stats, Some(&weather), false, Some(now));

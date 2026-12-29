@@ -44,7 +44,7 @@ fn forecast() -> &'static Forecast {
     EXAMPLE.get_or_init(|| {
         serde_json::from_str(
             r#"{
-        "at":"2026-03-20T20:45:00","temp":6,"condition":"Облачно","night":false,
+        "city":"Ваш город","at":"2026-03-20T20:45:00","temp":6,"condition":"Облачно","night":false,
         "days":[
           {"low":1,"high":7,"snow":false,"rain":false,"storm":false},
           {"low":2,"high":8,"snow":false,"rain":true,"storm":false},
@@ -128,7 +128,18 @@ pub(crate) fn card_sample(f: &Fonts, cfg: &Settings, i: usize) -> Pixmap {
         let s = stats();
         match i {
             0..=2 => {
-                let mut b = fonts.card_frame(i, r, s, Some(forecast()), false, Some(forecast().at));
+                let mut sample;
+                let data = if i == 2
+                    && !cfg.weather_city.is_empty()
+                    && !cfg.weather_city.starts_with("https://")
+                {
+                    sample = forecast().clone();
+                    sample.city.clone_from(&cfg.weather_city);
+                    &sample
+                } else {
+                    forecast()
+                };
+                let mut b = fonts.card_frame(i, r, s, Some(data), false, Some(data.at));
                 if i == 1 {
                     fonts.sample_bars(&mut b, &s);
                 }
@@ -208,6 +219,65 @@ fn rx7_and_history_preview() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn city_headers_keep_forecast_and_temperature_clear() {
+        let fonts = Fonts::load().unwrap();
+        let mut city = forecast().clone();
+        city.temp = -43;
+        city.city = "Щёлково".into();
+        let mut long = city.clone();
+        long.city = "Петропавловск-Камчатский Северо-Восточный".into();
+        let mut gallery = Pixmap::new(824, 462).unwrap();
+        let mut show = |pic: &Pixmap, col: i32, row: i32| {
+            gallery.draw_pixmap(
+                col * 412,
+                row * 154,
+                pic.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+        };
+        for w in [268, 412, 618] {
+            let h = (154 * w + 206) / 412;
+            let rect = Rect::new(0, 0, w, h);
+            let render = |data: Option<&Forecast>, offline: bool| {
+                fonts.card_frame(2, rect, stats(), data, offline, Some(city.at))
+            };
+            for offline in [false, true] {
+                let a = render(Some(&city), offline);
+                let b = render(Some(&long), offline);
+                assert!(a != b);
+                for (y, (left, right)) in a
+                    .data()
+                    .chunks_exact(w as usize * 4)
+                    .zip(b.data().chunks_exact(w as usize * 4))
+                    .enumerate()
+                {
+                    let start = if y >= 60 * w as usize / 412 {
+                        0
+                    } else {
+                        296 * w as usize / 412 * 4
+                    };
+                    assert_eq!(&left[start..], &right[start..]);
+                }
+                if w == 412 {
+                    show(&a, 0, i32::from(offline));
+                    show(&b, 1, i32::from(offline));
+                    show(&render(None, offline), i32::from(offline), 2);
+                }
+            }
+            let mut other_day = city.clone();
+            other_day.at += chrono::Duration::days(1);
+            assert!(render(Some(&other_day), false) != render(Some(&city), false));
+            assert!(render(None, true) != render(None, false));
+        }
+        if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
+            gallery
+                .save_png(std::path::PathBuf::from(dir).join("weather-cities.png"))
+                .unwrap();
+        }
+    }
     #[test]
     fn preview_switches_are_scoped_to_the_selected_card() {
         let fonts = Fonts::load().unwrap();

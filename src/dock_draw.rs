@@ -1081,10 +1081,101 @@ fn sky_icon(b: &mut Pixmap, condition: &str) {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeatherChip {
+    pub city: String,
+    pub temp: Option<i32>,
+    pub condition: String,
+    pub cached: bool,
+    pub url: String,
+}
+impl WeatherChip {
+    pub fn from_forecast(f: Option<&crate::weather::Forecast>) -> Self {
+        Self {
+            city: f.map_or("", |v| v.city.trim()).to_owned(),
+            temp: f.map(|v| v.temp),
+            condition: f.map_or("", |v| v.condition.as_str()).to_owned(),
+            cached: f.is_some_and(|v| v.from_cache),
+            url: f.map_or_else(|| crate::weather::URL.to_owned(), |v| v.url()),
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        if self.city.is_empty() {
+            "Погода"
+        } else {
+            &self.city
+        }
+    }
+}
+
+// Match the renderer's glyph advances, leaving room for the temperature.
+fn city_label(fonts: &Fonts, city: &str) -> (String, f32) {
+    let font = &fonts.semibold;
+    const LIMIT: f32 = 95.;
+    for size in [14., 13., 12., 11.] {
+        let mut width = 0.;
+        let mut cut = 0;
+        let dots = font.metrics('…', size).advance_width;
+        for (i, ch) in city.char_indices() {
+            width += font.metrics(ch, size).advance_width;
+            if width + dots <= LIMIT {
+                cut = i + ch.len_utf8();
+            }
+            if width > LIMIT {
+                break;
+            }
+        }
+        if width <= LIMIT {
+            return (city.into(), size);
+        }
+        if size == 11. {
+            return (format!("{}…", city[..cut].trim_end()), size);
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn weather_chip_long_city_stays_inside_pill() {
+    let fonts = Fonts::load().unwrap();
+    let mut chip = WeatherChip::from_forecast(None);
+    chip.city = "Петропавловск-Камчатский".into();
+    chip.temp = Some(-39);
+    let (label, size) = city_label(&fonts, chip.title());
+    assert!(label.ends_with('…'));
+    assert!(
+        label
+            .chars()
+            .map(|ch| fonts.semibold.metrics(ch, size).advance_width)
+            .sum::<f32>()
+            <= 95.
+    );
+    assert_eq!(city_label(&fonts, "Омск"), ("Омск".to_string(), 14.));
+    let plain = background(920, &fonts, None, false);
+    let current = background(920, &fonts, Some(&chip), false);
+    chip.cached = true;
+    let cached = background(920, &fonts, Some(&chip), false);
+    assert_ne!(current.data(), cached.data());
+    for (a, b) in plain
+        .data()
+        .as_chunks::<{ 920 * 4 }>()
+        .0
+        .iter()
+        .zip(cached.data().as_chunks::<{ 920 * 4 }>().0)
+    {
+        assert_eq!(&a[200 * 4..], &b[200 * 4..]);
+    }
+    assert_eq!(
+        background(919, &fonts, None, false).data(),
+        background(919, &fonts, Some(&chip), false).data()
+    );
+}
+
 pub fn background(
     width: i32,
     fonts: &Fonts,
-    weather: Option<(i32, &str, bool)>,
+    weather: Option<&WeatherChip>,
     highlight: bool,
 ) -> Pixmap {
     let w = width.max(1) as u32;
@@ -1125,7 +1216,7 @@ pub fn background(
         t,
         None,
     );
-    if width >= 920 && weather.is_some() {
+    if let Some(weather) = weather.filter(|_| width >= 920) {
         let p = round(8., 5., 190., 38., 16.);
         fill(
             &mut b,
@@ -1147,11 +1238,8 @@ pub fn background(
             1.2,
             t,
         );
-        sky_icon(
-            &mut b,
-            weather.map_or("", |(_, description, _)| description),
-        );
-        if let Some((temp, _, cached)) = weather {
+        sky_icon(&mut b, &weather.condition);
+        if let Some(temp) = weather.temp {
             let degrees = format!(
                 "{}{}°",
                 if temp < 0 { "−" } else { "" },
@@ -1166,24 +1254,26 @@ pub fn background(
                 0.,
                 WHITE,
             );
-            text(
-                &mut b,
-                &fonts.semibold,
-                if cached {
-                    "Ульяновск · кэш"
-                } else {
-                    "Ульяновск"
-                },
-                (144., 24.),
-                if cached { 11. } else { 14. },
-                0.1,
-                PALE,
-            );
+            let (label, size) = city_label(fonts, weather.title());
+            if weather.cached {
+                text(
+                    &mut b,
+                    &fonts.semibold,
+                    &label,
+                    (141., 17.),
+                    size.min(13.),
+                    0.,
+                    PALE,
+                );
+                text(&mut b, &fonts.semibold, "кэш", (141., 31.), 11., 0., LILAC);
+            } else {
+                text(&mut b, &fonts.semibold, &label, (141., 24.), size, 0., PALE);
+            }
         } else {
             text(
                 &mut b,
                 &fonts.semibold,
-                "Ульяновск",
+                "Погода",
                 (115., 17.),
                 13.,
                 0.,

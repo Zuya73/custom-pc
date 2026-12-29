@@ -427,6 +427,8 @@ pub struct Settings {
     #[serde(default = "enabled")]
     pub show_weather: bool,
     #[serde(default)]
+    pub weather_city: String,
+    #[serde(default)]
     pub hidden: [bool; 4],
     #[serde(default)]
     pub win_key: bool,
@@ -584,6 +586,7 @@ impl Settings {
             spectrum_decay: decay(),
             accent: 0,
             show_weather: enabled(),
+            weather_city: String::new(),
             hidden: [false, false, false, true],
             win_key: false,
             panel_mode: PanelMode::Custom,
@@ -705,6 +708,7 @@ impl Settings {
     }
     pub(crate) fn normalize(&mut self, area: Rect) {
         self.retire_cards();
+        self.weather_city = crate::weather::city_input(&self.weather_city).unwrap_or_default();
         self.protected = self.protected.filter(|r| {
             r.x.unsigned_abs() < 100000
                 && r.y.unsigned_abs() < 100000
@@ -1245,7 +1249,13 @@ mod desktop_tests {
         let s = Settings::new(a);
         let mut json = serde_json::to_value(&s).unwrap();
         let obj = json.as_object_mut().unwrap();
-        for field in ["hidden", "spectrum_height", "show_weather", "animations"] {
+        for field in [
+            "hidden",
+            "spectrum_height",
+            "show_weather",
+            "weather_city",
+            "animations",
+        ] {
             obj.remove(field);
         }
         obj.insert("spectrum_style".into(), 200.into());
@@ -1256,6 +1266,10 @@ mod desktop_tests {
         assert_eq!(saved.spectrum_decay, 60);
         assert_eq!(saved.spectrum_height, 100);
         assert!(saved.show_weather && saved.animations);
+        assert!(saved.weather_city.is_empty());
+        json["weather_city"] = "Нижний Новгород".into();
+        let restored = Settings::decode(&serde_json::to_vec(&json).unwrap(), a).unwrap();
+        assert_eq!(restored.weather_city, "Нижний Новгород");
     }
 }
 

@@ -16,6 +16,8 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+#[path = "city_dialog.rs"]
+mod city_dialog;
 #[path = "composition.rs"]
 mod composition;
 #[path = "effect_sample.rs"]
@@ -131,6 +133,7 @@ enum Action {
     Lock(usize),
     ClockFormat,
     DateFormat,
+    City,
     DayNames,
     Weight,
     Glow,
@@ -318,6 +321,7 @@ fn rows_for(tab: usize, s: &Settings, slot: usize, card: usize) -> Vec<Row> {
             {
                 list.push((name, Card(i), Toggle(!s.hidden[i])));
             }
+            list.push(("Город для погоды", City, Button("Выбрать")));
             list.push(("Расположение", Align, Button("Выровнять справа")));
         }
         3 => list.extend([
@@ -575,6 +579,7 @@ fn cycle<T: Copy + PartialEq>(choices: &[T], value: T, dir: i32) -> T {
 struct Session {
     log: journal::Page,
     point: usize,
+    city: Option<city_dialog::Editor>,
     server: Option<studio::ServerEdit>,
     redo: Vec<Settings>,
     history: std::collections::VecDeque<Settings>,
@@ -595,6 +600,7 @@ impl Session {
             card: 0,
             log: Default::default(),
             point: 0,
+            city: None,
             server: None,
             redo: Vec::new(),
             history: Default::default(),
@@ -655,6 +661,7 @@ impl Session {
             Lock(_) => return false,
             ClockFormat => s.clock_12h = !s.clock_12h,
             DateFormat => s.short_date = !s.short_date,
+            City => self.city = Some(city_dialog::Editor::new(&s.weather_city)),
             DayNames => s.relative_days = !s.relative_days,
             PickCard => self.card = cycle(&CARD_IDS, self.card, dir),
             Weight => {
@@ -1460,6 +1467,13 @@ impl View {
                     );
                 }
                 Control::Button(name) => {
+                    let city;
+                    let name = if *action == Action::City {
+                        city = city_dialog::caption(f, &cfg.weather_city);
+                        city.as_str()
+                    } else {
+                        *name
+                    };
                     let install = *action == Action::Invoke(Command::InstallUpdate);
                     let disabled = (install && !self.update.can_install)
                         || (*action == Action::Invoke(Command::CheckUpdates) && self.update.busy);
@@ -1705,6 +1719,9 @@ impl View {
         if let Some((x, y)) = self.halo.filter(|_| !self.search.open && cfg.halo > 0) {
             tools::halo(&mut b, x, y, cfg.halo);
         }
+        if let Some(city) = &self.session.city {
+            city.paint(&mut b, f);
+        }
         if let Some(server) = &self.session.server {
             server.paint(&mut b, f);
         }
@@ -1816,6 +1833,11 @@ impl Center {
         let Some(c) = char::from_u32(code).filter(|c| !c.is_control()) else {
             return;
         };
+        if let Some(city) = &mut v.session.city {
+            city.push(c);
+            self.last = None;
+            return;
+        }
         if let Some(server) = &mut v.session.server {
             server.push(c);
             self.last = None;
@@ -1834,7 +1856,11 @@ impl Center {
         let Some(v) = self.view.as_mut() else {
             return;
         };
-        if v.session.server.is_some() || v.search.open || v.session.dialog.is_some() {
+        if v.session.city.is_some()
+            || v.session.server.is_some()
+            || v.search.open
+            || v.session.dialog.is_some()
+        {
             return;
         }
         let (x, y) = local(self.rect, p);
@@ -1880,6 +1906,25 @@ impl Center {
                 }
             }
         }
+    }
+    pub fn show_weather(&mut self, cfg: &Settings, f: &Fonts) {
+        self.show(cfg, f);
+        if let Some(v) = self.view.as_mut() {
+            if v.session.dialog.is_some() {
+                return;
+            }
+            v.search.open = false;
+            v.session.server = None;
+            v.select(2);
+            v.session.card = 2;
+            let list = rows_for(2, cfg, v.session.slot, 2);
+            if let Some(i) = list.iter().position(|row| row.1 == Action::City) {
+                v.inspect(&list, i);
+            }
+            v.session.city = Some(city_dialog::Editor::new(&cfg.weather_city));
+            self.last = None;
+        }
+        self.redraw(cfg, f);
     }
     pub fn show_updates(&mut self, cfg: &Settings, f: &Fonts, status: &crate::updates::Status) {
         self.show(cfg, f);
@@ -2097,6 +2142,10 @@ impl Center {
             self.window.present(self.rect, self.alpha);
             return false;
         }
+        if v.session.city.is_some() {
+            self.last = None;
+            return city_dialog::click(&mut v.session, cfg, x, y, f);
+        }
         if v.session.server.is_some() {
             self.last = None;
             return studio::server_click(&mut v.session, cfg, x, y);
@@ -2194,6 +2243,15 @@ impl Center {
         };
         let list = rows_for(v.tab, cfg, v.session.slot, v.session.card);
         v.wake = Instant::now();
+        if v.session.city.is_some() {
+            self.last = None;
+            return city_dialog::key(
+                &mut v.session,
+                cfg,
+                key as u16,
+                unsafe { GetAsyncKeyState(VK_CONTROL as i32) } < 0,
+            );
+        }
         if v.session.server.is_some() {
             self.last = None;
             return studio::server_key(&mut v.session, cfg, key as u16);
@@ -2303,7 +2361,8 @@ impl Center {
         }
         let p = cursor();
         let (x, y) = local(self.rect, p);
-        if v.session.server.is_none()
+        if v.session.city.is_none()
+            && v.session.server.is_none()
             && !v.search.open
             && unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } < 0
         {
@@ -2354,7 +2413,10 @@ impl Center {
         } else {
             self.drag = None
         }
-        let hot = if v.search.open || unsafe { GetForegroundWindow() } != self.window.hwnd {
+        let hot = if v.session.city.is_some()
+            || v.search.open
+            || unsafe { GetForegroundWindow() } != self.window.hwnd
+        {
             None
         } else {
             v.pick(cfg, &self.displayed, x, y)
@@ -2377,7 +2439,8 @@ impl Center {
         if hot != v.hover {
             v.wake = Instant::now();
         }
-        if !v.search.open
+        if v.session.city.is_none()
+            && !v.search.open
             && cfg.animations
             && v.wake.elapsed().as_secs() < 8
             && v.pulse.elapsed().as_millis() >= 55

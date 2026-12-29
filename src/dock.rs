@@ -52,6 +52,7 @@ struct Geometry {
     set: u8,
     zoom: bool,
     temps: bool,
+    weather: bool,
     quiet: bool,
     wheel: bool,
     dividers: bool,
@@ -76,6 +77,7 @@ impl Default for Geometry {
             set: 0,
             zoom: true,
             temps: false,
+            weather: false,
             quiet: false,
             wheel: true,
             dividers: true,
@@ -102,6 +104,7 @@ impl Geometry {
             set: cfg.dock_set.min(4),
             zoom: cfg.dock_zoom,
             temps: cfg.dock_temps,
+            weather: cfg.weather_on_dock(),
             quiet: cfg.dock_quiet,
             wheel: cfg.dock_wheel,
             dividers: cfg.dock_dividers,
@@ -413,13 +416,42 @@ pub struct Dock {
     menu_mouse: Option<(i32, i32)>,
     opening: bool,
     closing: bool,
-    weather: Option<(i32, String, bool)>,
+    weather: Option<art::WeatherChip>,
     minute: chrono::NaiveDateTime,
     language: String,
     windows: Option<Vec<(usize, String)>>,
     thermal: [Option<i32>; 2],
     pending_drop: Option<std::sync::mpsc::Receiver<bool>>,
 }
+// None means hidden. A visible chip without a forecast still opens the automatic location page.
+// Compare the name on each tick, including when two cities have identical observations.
+fn sync_weather(
+    chip: &mut Option<art::WeatherChip>,
+    enabled: bool,
+    forecast: Option<&Forecast>,
+    refresh: bool,
+) -> bool {
+    if !enabled {
+        return chip.take().is_some();
+    }
+    if !refresh
+        && chip.as_ref().is_some_and(|prev| {
+            prev.temp == forecast.map(|f| f.temp)
+                && prev.city == forecast.map_or("", |f| f.city.trim())
+                && prev.cached == forecast.is_some_and(|f| f.from_cache)
+                && prev.condition == forecast.map_or("", |f| f.condition.as_str())
+        })
+    {
+        return false;
+    }
+    let next = art::WeatherChip::from_forecast(forecast);
+    if chip.as_ref() == Some(&next) {
+        return false;
+    }
+    *chip = Some(next);
+    true
+}
+
 fn same_tip(hover: Option<Hit>, old: &[dock_apps::App], next: &[dock_apps::App]) -> bool {
     let Some(Hit::Dock(i @ 2..)) = hover else {
         return hover.is_some();
@@ -933,7 +965,11 @@ impl Dock {
         self.close();
         match hit {
             Some(Hit::Shelf(fav)) => self.deck_show(fav),
-            Some(Hit::Weather) => open(crate::weather::URL),
+            Some(Hit::Weather) => open(
+                self.weather
+                    .as_ref()
+                    .map_or(crate::weather::URL, |w| w.url.as_str()),
+            ),
             Some(Hit::Dock(i)) => {
                 if let Some(app) = self.apps.list().get(i - 2) {
                     self.motion.launch(i);
@@ -1027,7 +1063,7 @@ impl Dock {
     }
     fn label(&self, h: Hit) -> Option<&str> {
         match h {
-            Hit::Weather => Some("Яндекс Погода"),
+            Hit::Weather => self.weather.as_ref().map(art::WeatherChip::title),
             Hit::Shelf(true) => Some("Избранное · приложения и папки"),
             Hit::Shelf(false) => Some("Второй ряд · перетащите значок сюда"),
             Hit::Dock(0) => Some("Пуск"),
@@ -1095,7 +1131,7 @@ impl Dock {
                 let mut bg = art::background(
                     l.logical_width,
                     fonts,
-                    self.weather.as_ref().map(|(n, s, c)| (*n, s.as_str(), *c)),
+                    self.weather.as_ref(),
                     self.hover == Some(Hit::Weather),
                 );
                 if l.geo.thermal(l.logical_width) {
@@ -1311,14 +1347,20 @@ impl Dock {
             }
         }
         // Invalidate both the backdrop and the hit target on the same frame.
-        if due || reset || forecast.is_some() != self.weather.is_some() {
-            let weather = forecast.map(|f| (f.temp, f.condition.clone(), f.from_cache));
+        if sync_weather(&mut self.weather, self.geo.weather, forecast, due || reset) {
+            self.dirty = true;
+            self.backdrop = None;
+            if self.hover == Some(Hit::Weather) {
+                self.tip.hide();
+                self.shown_tip = false;
+            }
+        }
+        if due || reset {
             let minute = draw::local();
-            if weather != self.weather || minute != self.minute {
+            if minute != self.minute {
                 self.dirty = true;
                 self.backdrop = None;
                 self.minute = minute;
-                self.weather = weather
             }
         }
         let next = Layout::configured(bar, self.apps.visible(), self.geo);
@@ -1543,6 +1585,55 @@ impl Dock {
 mod tests {
     use super::*;
     #[test]
+    fn weather_chip_scaled_hit_on_left_monitor() {
+        let bar = Rect::new(-1920, 200, 1920, 72);
+        let mut layout = Layout::new(bar, 5);
+        let p = POINT { x: -1710, y: 230 };
+        assert_eq!(layout.hit(p), None);
+        layout.show_weather = true;
+        assert_eq!(layout.hit(p), Some(Hit::Weather));
+        assert_ne!(layout.hit(POINT { x: -1600, y: 230 }), Some(Hit::Weather));
+    }
+    #[test]
+    fn weather_chip_updates_both_monitors_even_if_temperature_matches() {
+        let day = serde_json::json!({"low":1,"high":4,"rain":false,"snow":false,"storm":false});
+        let mut f: Forecast = serde_json::from_value(serde_json::json!({
+            "at":crate::weather::now(),"city":"Казань","slug":"kazan","temp":2,"condition":"Облачно",
+            "night":false,"days":[day,day,day]
+        }))
+        .unwrap();
+        let mut chips = [None, None];
+        for chip in &mut chips {
+            assert!(!sync_weather(chip, false, None, false));
+            assert!(sync_weather(chip, true, None, false));
+            let empty = chip.as_ref().unwrap();
+            assert_eq!(empty.title(), "Погода");
+            assert_eq!(empty.url, crate::weather::URL);
+            assert!(sync_weather(chip, true, Some(&f), false));
+            assert!(!sync_weather(chip, true, Some(&f), true));
+        }
+        let old_url = f.url();
+        let mut next = serde_json::to_value(&f).unwrap();
+        next["city"] = "Нижний Новгород".into();
+        next["slug"] = "nizhny-novgorod".into();
+        f = serde_json::from_value(next).unwrap();
+        assert_ne!(old_url, f.url());
+        for chip in &mut chips {
+            assert!(sync_weather(chip, true, Some(&f), false));
+            assert_eq!(chip.as_ref().unwrap().title(), f.city);
+            assert_eq!(chip.as_ref().unwrap().url, f.url());
+        }
+        f.from_cache = true;
+        for chip in &mut chips {
+            assert!(sync_weather(chip, true, Some(&f), false));
+            assert!(chip.as_ref().unwrap().cached);
+            assert!(sync_weather(chip, true, None, false));
+            assert!(sync_weather(chip, false, None, false));
+            assert!(chip.is_none());
+        }
+    }
+
+    #[test]
     fn progress_updates_do_not_dismiss_tooltips() {
         let old = [dock_apps::test_pin(0)];
         let mut next = old.clone();
@@ -1570,7 +1661,12 @@ mod tests {
     #[test]
     fn tray_hover_keeps_base_and_replaces_open_state() {
         let fonts = Fonts::load().unwrap();
-        let base = art::background(1280, &fonts, Some((-7, "Снег", false)), false);
+        let base = art::background(
+            1280,
+            &fonts,
+            Some(&art::WeatherChip::from_forecast(None)),
+            false,
+        );
         let mut cache = Backdrop {
             base: base.clone(),
             tray: None,
@@ -1802,7 +1898,17 @@ fn render_local_panel() {
     );
     assert!(!list.is_empty());
     let l = Layout::new(Rect::new(0, 1392, 2560, 48), list.len());
-    let mut bg = art::background(2560, &fonts, Some((-7, "Облачно", false)), false);
+    let mut bg = art::background(
+        2560,
+        &fonts,
+        Some(&art::WeatherChip {
+            city: "Казань".into(),
+            condition: "Облачно".into(),
+            temp: Some(-7),
+            ..art::WeatherChip::from_forecast(None)
+        }),
+        false,
+    );
     part(
         &mut bg,
         &art::dock(&fonts, list, &mut art::Motion::new(), true),
