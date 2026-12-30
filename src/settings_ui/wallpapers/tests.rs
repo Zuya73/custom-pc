@@ -305,6 +305,19 @@ fn partial_gallery_pages_and_keyboard_wrap() {
 }
 
 #[test]
+fn span_is_visible_on_first_page_and_can_be_reverted() {
+    let mut b = browser(1);
+    let last = b.projects[0].draft.len() - 1;
+    assert!(last < ROWS);
+    let (x, y) = center(Target::Prop(last));
+    assert_eq!(b.target(x, y), Some(Target::Prop(last)));
+    assert_eq!(b.projects[0].draft[last], Value::Switch(false));
+    click(&mut b, Target::Prop(last));
+    assert_eq!(b.projects[0].draft[last], Value::Switch(true));
+    click(&mut b, Target::Undo);
+    assert_eq!(b.projects[0].draft[last], Value::Switch(false));
+}
+#[test]
 fn drafts_follow_each_photo_and_undo_restores_the_original() {
     let mut b = browser(2);
     let toggle = b.projects[0]

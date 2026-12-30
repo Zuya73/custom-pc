@@ -4,6 +4,7 @@ fn plain() -> Style {
     Style {
         speed: 100,
         auto_pause: true,
+        span: false,
         rain: 0,
         glow: 0,
         reflections: 0,

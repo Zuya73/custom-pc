@@ -13,7 +13,7 @@ mod tests;
 
 pub(super) const TAB: usize = 42;
 const COUNT: usize = 4;
-const ROWS: usize = 7;
+const ROWS: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Target {
@@ -35,7 +35,7 @@ fn rect(t: Target) -> [i32; 4] {
         Scene(i) => [228 + (i % COUNT) as i32 * 131, 382, 121, 94],
         Grid(d) => [682 + 22 * d, 342, 36, 32],
         Page(d) => [1104 + 22 * d, 84, 36, 32],
-        Prop(i) => [768, 126 + (i % ROWS) as i32 * 54, 394, 50],
+        Prop(i) => [768, 126 + (i % ROWS) as i32 * 48, 394, 44],
         Reload => [455, 342, 112, 32],
         Add => [561, 493, 178, 40],
         Pause => [227, 493, 132, 40],

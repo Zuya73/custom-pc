@@ -63,6 +63,8 @@ struct Style {
     brightness: u8,
     color: [u8; 3],
     auto_pause: bool,
+    #[serde(default)]
+    span: bool,
 }
 impl Default for Style {
     fn default() -> Self {
@@ -74,6 +76,7 @@ impl Default for Style {
             brightness: 100,
             color: [230, 77, 202],
             auto_pause: true,
+            span: false,
         }
     }
 }
@@ -102,11 +105,15 @@ impl Style {
                 label: "Пауза под развёрнутым окном".into(),
                 value: Value::Switch(self.auto_pause),
             },
+            Control {
+                label: "Растянуть на все экраны".into(),
+                value: Value::Switch(self.span),
+            },
         ]
     }
     fn read(v: &[Value]) -> Option<Self> {
         use Value::*;
-        let [Number { current: a, .. }, Number { current: b, .. }, Number { current: c, .. }, Number { current: d, .. }, Number { current: e, .. }, Color(color), Switch(auto_pause)] =
+        let [Number { current: a, .. }, Number { current: b, .. }, Number { current: c, .. }, Number { current: d, .. }, Number { current: e, .. }, Color(color), Switch(auto_pause), Switch(span)] =
             v
         else {
             return None;
@@ -123,6 +130,7 @@ impl Style {
                 brightness: *e as u8,
                 color: *color,
                 auto_pause: *auto_pause,
+                span: *span,
             }
             .bounded(),
         )

@@ -151,7 +151,7 @@ fn property(
         },
     );
     if changed || hot {
-        tile(b, x, y + 12, 3, 26, if changed { PINK } else { LILAC });
+        tile(b, x, y + 9, 3, 26, if changed { PINK } else { LILAC });
     }
     let left = x + 16;
     let right = x + w - 16;
@@ -173,7 +173,7 @@ fn property(
                 b,
                 f,
                 name,
-                (left, y + 16, right - left - width - 12),
+                (left, y + 14, right - left - width - 12),
                 14.,
                 tone,
             );
@@ -182,7 +182,7 @@ fn property(
                 f,
                 &value,
                 right - width,
-                y + 16,
+                y + 14,
                 14.,
                 if changed { PINK } else { ICE },
             );
@@ -192,7 +192,7 @@ fn property(
             } else {
                 0.
             };
-            let cy = (y + 36) as f32;
+            let cy = (y + 32) as f32;
             let cx = left as f32;
             fill(
                 b,
@@ -214,8 +214,8 @@ fn property(
             circle(b, cx + k * track, cy, if hot { 6. } else { 5. }, WHITE, t);
         }
         Value::Switch(on) => {
-            caption(b, f, name, (left, y + 25, w - 100), 14., tone);
-            let pill = round((right - 44) as f32, (y + 14) as f32, 44., 22., 11.);
+            caption(b, f, name, (left, y + h / 2, w - 100), 14., tone);
+            let pill = round((right - 44) as f32, (y + h / 2 - 11) as f32, 44., 22., 11.);
             let paint = if on {
                 gradient((right - 44) as f32, y as f32, 44., 0., &[LILAC, PINK])
             } else {
@@ -225,24 +225,24 @@ fn property(
             circle(
                 b,
                 (right - if on { 11 } else { 33 }) as f32,
-                (y + 25) as f32,
+                (y + h / 2) as f32,
                 8.,
                 if on { WHITE } else { PALE },
                 t,
             );
         }
         Value::Color([r, g, blue]) => {
-            caption(b, f, name, (left, y + 25, w - 156), 14., tone);
+            caption(b, f, name, (left, y + h / 2, w - 156), 14., tone);
             label(
                 b,
                 f,
                 &format!("#{r:02X}{g:02X}{blue:02X}"),
                 right - 113,
-                y + 25,
+                y + h / 2,
                 13.,
                 PALE,
             );
-            let swatch = round((right - 36) as f32, (y + 13) as f32, 36., 24., 7.);
+            let swatch = round((right - 36) as f32, (y + h / 2 - 12) as f32, 36., 24., 7.);
             // Preserve the actual property color even when a Neon theme is active.
             let mut paint = Paint::default();
             paint.set_color_rgba8(r, g, blue, 255);

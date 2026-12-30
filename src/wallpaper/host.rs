@@ -15,6 +15,8 @@ use windows_sys::{
     },
 };
 
+mod layout;
+pub(super) type Screen = (i32, i32, u32, u32);
 const CLASS: *const u16 = w!("NeonTokyoWallpaperHost");
 
 unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -282,6 +284,9 @@ impl Host {
         self.extent
     }
 
+    pub(super) fn screens(&self) -> Option<Vec<Screen>> {
+        layout::monitors(self.hwnd, self.extent)
+    }
     pub(super) fn pump(&self) -> bool {
         unsafe {
             let mut msg: MSG = mem::zeroed();
@@ -325,7 +330,10 @@ impl Host {
                 || !scan.all_covered
         }
     }
-    pub(super) fn present_bgra(&mut self, frame: &Pixmap) -> bool {
+    pub(super) fn present_bgra<'a>(
+        &mut self,
+        frames: impl IntoIterator<Item = (&'a [Screen], &'a Pixmap)>,
+    ) -> bool {
         unsafe {
             if GetWindowThreadProcessId(self.hwnd, null_mut()) != GetCurrentThreadId() {
                 return false;
@@ -334,9 +342,17 @@ impl Host {
             if dc.is_null() {
                 return false;
             }
-            let lines = blit(dc, frame, self.extent);
+            // Publish the first frame only once every screen is ready.
+            let mut painted = false;
+            let ok = frames.into_iter().all(|(screens, frame)| {
+                screens.iter().all(|&screen| {
+                    let lines = blit(dc, frame, screen);
+                    painted = true;
+                    lines != 0 && lines != GDI_ERROR
+                })
+            });
             ReleaseDC(self.hwnd, dc);
-            if lines == 0 || lines == GDI_ERROR {
+            if !ok || !painted {
                 return false;
             }
             if !self.painted {
@@ -415,7 +431,7 @@ unsafe extern "system" fn check_monitor(
 
 // Feed opaque, top-down BGRX directly to GDI. RGBA bitfields would force
 // a slow kernel conversion of every pixel even when there is no scaling.
-unsafe fn blit(dc: HDC, frame: &Pixmap, (width, height): (u32, u32)) -> i32 {
+unsafe fn blit(dc: HDC, frame: &Pixmap, (x, y, width, height): Screen) -> i32 {
     let (w, h) = (frame.width() as i32, frame.height() as i32);
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -432,8 +448,8 @@ unsafe fn blit(dc: HDC, frame: &Pixmap, (width, height): (u32, u32)) -> i32 {
     if width == w as u32 && height == h as u32 {
         return SetDIBitsToDevice(
             dc,
-            0,
-            0,
+            x,
+            y,
             width,
             height,
             0,
@@ -448,8 +464,8 @@ unsafe fn blit(dc: HDC, frame: &Pixmap, (width, height): (u32, u32)) -> i32 {
     SetStretchBltMode(dc, COLORONCOLOR);
     StretchDIBits(
         dc,
-        0,
-        0,
+        x,
+        y,
         width as i32,
         height as i32,
         0,
@@ -529,12 +545,22 @@ mod tests {
             let prev = SelectObject(dc, bmp);
             assert!(!prev.is_null());
             for size in [4, 8] {
-                assert!(blit(dc, &frame, (size, size)) > 0);
+                assert!(blit(dc, &frame, (0, 0, size, size)) > 0);
                 assert_eq!(GetPixel(dc, 0, 0), 13 | (91 << 8) | (172 << 16));
                 assert_eq!(
                     GetPixel(dc, 0, size as i32 - 1),
                     25 | (15 << 8) | (37 << 16)
                 );
+            }
+            // The TV starts partway across the virtual desktop. Both native and
+            // scaled blits must leave the neighbouring display untouched.
+            frame.fill(tiny_skia::Color::from_rgba8(8, 24, 76, 255));
+            for size in [4, 3] {
+                assert!(blit(dc, &frame, (4, 2, size, size)) > 0);
+                assert_eq!(GetPixel(dc, 4, 2), 76 | (24 << 8) | (8 << 16));
+                for (x, y) in [(3, 2), (4, 1), (4, 6)] {
+                    assert_eq!(GetPixel(dc, x, y), 25 | (15 << 8) | (37 << 16));
+                }
             }
             SelectObject(dc, prev);
             DeleteObject(bmp);
@@ -634,7 +660,8 @@ mod tests {
         let mut image = Pixmap::new(1280, 720).unwrap();
         image.fill(tiny_skia::Color::from_rgba8(37, 15, 25, 255));
         assert!(host.pump());
-        assert!(host.present_bgra(&image));
+        let screens = [(0, 0, host.extent.0, host.extent.1)];
+        assert!(host.present_bgra([(screens.as_slice(), &image)]));
         assert!(host.pump());
         assert!(desktop.behind_icons(hwnd));
         assert_eq!(size(hwnd), Some(host.size()));
@@ -709,7 +736,7 @@ mod tests {
                     let start = Instant::now();
                     let frame = effects.frame(&style, n as f32 * 0.03);
                     let rt = start.elapsed();
-                    assert!(blit(dc, frame, extent) > 0);
+                    assert!(blit(dc, frame, (0, 0, extent.0, extent.1)) > 0);
                     GdiFlush();
                     if n >= 8 {
                         gaps.push(start - previous);

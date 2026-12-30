@@ -1,5 +1,30 @@
 use super::*;
 #[test]
+fn old_profiles_default_to_separate_screens_and_span_is_opt_in() {
+    let mut json = serde_json::to_value(Style::default()).unwrap();
+    json.as_object_mut().unwrap().remove("span");
+    let style: Style = serde_json::from_value(json).unwrap();
+    assert!(!style.span);
+    let mut controls = style
+        .controls()
+        .into_iter()
+        .map(|c| c.value)
+        .collect::<Vec<_>>();
+    *controls.last_mut().unwrap() = Value::Switch(true);
+    let span = Style::read(&controls).unwrap();
+    assert_eq!(
+        span,
+        Style {
+            span: true,
+            ..style
+        }
+    );
+    assert_eq!(
+        serde_json::from_slice::<Style>(&serde_json::to_vec(&span).unwrap()).unwrap(),
+        span
+    );
+}
+#[test]
 fn preset_and_safe_names() {
     let scene = sample();
     let mut v: Vec<_> = scene.controls.into_iter().map(|c| c.value).collect();

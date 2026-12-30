@@ -1,6 +1,11 @@
 //! Single owner for desktop windows. UI submissions wait for a rendered first
 //! frame on a helper thread. No window handle or mutable bitmap crosses threads.
-use super::{catalog, effects::Effects, host::Host, Profile};
+use super::{
+    catalog,
+    effects::Effects,
+    host::{Host, Screen},
+    Profile,
+};
 use crate::pacing::{period, Clock};
 use std::{
     sync::{
@@ -70,27 +75,47 @@ pub(crate) fn disable() -> Response {
     request(Action::Disable)
 }
 
+struct Output {
+    destinations: Vec<Screen>,
+    effects: Effects,
+}
+
+// Equal resolutions share the same crop and animation buffers. Scale down
+// only if the combined cost of all distinct frame buffers exceeds 4K.
+fn plan(screens: &[Screen], (w, h): (u32, u32), span: bool) -> Vec<(Vec<Screen>, (u32, u32))> {
+    let mut groups = std::collections::BTreeMap::new();
+    if span {
+        groups.insert((w, h), vec![(0, 0, w, h)]);
+    } else {
+        for &s in screens {
+            groups.entry((s.2, s.3)).or_default().push(s);
+        }
+    }
+    let pixels: f64 = groups
+        .keys()
+        .map(|&(w, h)| f64::from(w) * f64::from(h))
+        .sum();
+    let budget = ((3840. * 2160.) / pixels).sqrt().min(1.);
+    groups
+        .into_iter()
+        .map(|((w, h), destinations)| {
+            let scale = budget.min(16384. / f64::from(w.max(h)));
+            let fit = |n: u32| (f64::from(n) * scale).floor().max(1.) as u32;
+            (destinations, (fit(w), fit(h)))
+        })
+        .collect()
+}
+
 struct Desktop {
     host: Host,
-    effects: Effects,
+    outputs: Vec<Output>,
+    screens: Vec<Screen>,
+    layout_at: Instant,
     time: f32,
     last: Option<Instant>,
     check_at: Instant,
     visible: bool,
     clock: Clock,
-}
-
-// Keep the existing 4K pixel budget, independent of how monitors are arranged.
-// In particular a 2560+1920 desktop fits at native resolution without a stretch.
-fn surface_size(w: u32, h: u32) -> (u32, u32) {
-    let scale = ((3840. * 2160.) / (w as f64 * h as f64))
-        .sqrt()
-        .min(16384. / w.max(h) as f64)
-        .min(1.);
-    (
-        (w as f64 * scale).round().max(1.) as u32,
-        (h as f64 * scale).round().max(1.) as u32,
-    )
 }
 
 impl Desktop {
@@ -99,17 +124,24 @@ impl Desktop {
         let source =
             catalog::decode(&path, 5120).ok_or("Не удалось открыть фото. Выберите другое")?;
         let host = Host::create()?;
-        let (w, h) = host.size();
-        if w == 0 || h == 0 {
-            return Err("Нет доступного монитора".into());
+        let screens = host
+            .screens()
+            .ok_or("Windows меняет расположение экранов")?;
+        let mut outputs = Vec::new();
+        for (destinations, (w, h)) in plan(&screens, host.size(), profile.style.span) {
+            let effects = Effects::desktop(&source, w, h, profile.style.brightness)
+                .ok_or("Недостаточно памяти для обоев")?;
+            outputs.push(Output {
+                destinations,
+                effects,
+            });
         }
-        let (w, h) = surface_size(w, h);
-        let effects = Effects::desktop(&source, w, h, profile.style.brightness)
-            .ok_or("Недостаточно памяти для обоев")?;
         drop(source);
         let mut d = Self {
             host,
-            effects,
+            outputs,
+            screens,
+            layout_at: Instant::now() + Duration::from_secs(1),
             time: 0.,
             last: None,
             check_at: Instant::now(),
@@ -127,13 +159,29 @@ impl Desktop {
             self.time +=
                 (now - last).as_secs_f32().min(0.08) * f32::from(profile.style.speed) / 100.;
         }
-        let presented = self
-            .host
-            .present_bgra(self.effects.frame(&profile.style, self.time));
+        let time = self.time;
+        let frames = self.outputs.iter_mut().map(|out| {
+            (
+                out.destinations.as_slice(),
+                out.effects.frame(&profile.style, time),
+            )
+        });
+        let presented = self.host.present_bgra(frames);
         self.clock.advance(now, period(30), None);
         presented
     }
 
+    // The total desktop size can stay the same when displays swap places.
+    // Check on paused and static wallpapers too, without polling every frame.
+    fn same_layout(&mut self, now: Instant) -> bool {
+        if now < self.layout_at {
+            return true;
+        }
+        self.layout_at = now + Duration::from_secs(1);
+        self.host
+            .screens()
+            .is_none_or(|current| current == self.screens)
+    }
     fn animate(&mut self, profile: &Profile, now: Instant) -> bool {
         if profile.paused || !profile.style.animated() {
             return false;
@@ -186,15 +234,15 @@ fn worker(rx: Receiver<Message>) {
         if desktop.is_none() && current.enabled && start >= retry {
             desktop = Desktop::open(&current).ok();
             publish(&desktop, &current);
-            retry = Instant::now() + Duration::from_secs(10);
+            retry = Instant::now() + Duration::from_secs(3);
         }
         if let Some(d) = &mut desktop {
-            let alive = d.host.pump();
+            let alive = d.host.pump() && d.same_layout(start);
             let animate = alive && d.animate(&current, start);
             if !alive || (animate && d.clock.due() && !d.render(&current)) {
                 desktop = None;
                 publish(&desktop, &current);
-                retry = Instant::now() + Duration::from_secs(2);
+                retry = Instant::now() + Duration::from_millis(350);
             } else if animate {
                 // A window message can wake the timer early. Only paint on a
                 // real deadline, and check queued commands on every wakeup.
@@ -225,10 +273,34 @@ fn worker(rx: Receiver<Message>) {
 }
 
 #[test]
-fn display_layout_budget() {
-    for (w, h) in [(4480, 1440), (2560, 1440), (1920, 3240), (3840, 2160)] {
-        assert_eq!(surface_size(w, h), (w, h));
-    }
-    assert_eq!(surface_size(7680, 4320), (3840, 2160));
-    assert_eq!(surface_size(65536, 1), (16384, 1));
+fn separate_monitor_and_tv_preserve_their_own_frames() {
+    let a = (0, 0, 2560, 1440);
+    let b = (2560, 0, 1920, 1080);
+    let d = (4480, 1440);
+    let independent = plan(&[a, b], d, false);
+    assert_eq!(
+        independent,
+        vec![(vec![b], (1920, 1080)), (vec![a], (2560, 1440))]
+    );
+    assert_eq!(plan(&[a, b], d, true), vec![(vec![(0, 0, 4480, 1440)], d)]);
+    assert_ne!(
+        independent,
+        plan(&[(1920, 0, 2560, 1440), (0, 360, 1920, 1080)], d, false)
+    );
+}
+
+#[test]
+fn duplicate_resolutions_share_a_frame_and_distinct_sizes_share_a_budget() {
+    let screens = [(0, 0, 3840, 2160), (3840, 0, 3840, 2160)];
+    assert_eq!(
+        plan(&screens, (7680, 2160), false),
+        vec![(screens.to_vec(), (3840, 2160))]
+    );
+    let outputs = plan(&[screens[0], (3840, 120, 2160, 3840)], (6000, 3960), false);
+    assert_eq!(outputs.len(), 2);
+    assert!(outputs.iter().map(|(_, (w, h))| w * h).sum::<u32>() <= 3840 * 2160);
+    assert_eq!(
+        plan(&[(0, 0, 65536, 1)], (65536, 1), false)[0].1,
+        (16384, 1)
+    );
 }
