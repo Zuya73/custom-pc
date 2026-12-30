@@ -163,11 +163,16 @@ impl View {
             Transform::identity(),
         );
         self.draw_sidebar(&mut b, f);
-        self.draw_header(&mut b, f);
-        self.draw_rows(&mut b, f, cfg, list);
-        self.draw_inspector(&mut b, f, cfg, list);
-        self.draw_page(&mut b, f, cfg);
-        self.draw_footer(&mut b, f, cfg);
+        if self.tab == wallpapers::TAB {
+            self.wallpapers
+                .draw(&mut b, f, self.hover == Some(Hit::Close));
+        } else {
+            self.draw_header(&mut b, f);
+            self.draw_rows(&mut b, f, cfg, list);
+            self.draw_inspector(&mut b, f, cfg, list);
+            self.draw_page(&mut b, f, cfg);
+            self.draw_footer(&mut b, f, cfg);
+        }
         if let Some((x, y)) = self.halo.filter(|_| !self.search.open && cfg.halo > 0) {
             halo(&mut b, x, y, cfg.halo);
         }

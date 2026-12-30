@@ -40,6 +40,7 @@ pub(super) const TABS: &[(&str, &str)] = &[
         "Игровые серверы",
         "Проверка — по клику на странице «Серверы» в карточке «Игры».",
     ),
+    ("Живые обои", "Фото, дождь, рябь и световые эффекты"),
 ];
 pub(super) fn rows(id: usize, s: &Settings, i: usize) -> Vec<Row> {
     match id {
@@ -154,6 +155,7 @@ pub(super) fn rows(id: usize, s: &Settings, i: usize) -> Vec<Row> {
                 Button("Отвязать"),
             ),
         ],
+        wallpapers::TAB => vec![("Живые обои", New(220), Button("Фото и анимация"))],
         40 => vec![
             ("Чистый рабочий стол", New(200), Toggle(s.clear_desktop)),
             (
@@ -746,7 +748,7 @@ mod tests {
     #[test]
     fn all_new_controls_are_present() {
         let cfg = Settings::new(Rect::new(0, 0, 1920, 1080));
-        for n in 32..42 {
+        for n in 32..32 + TABS.len() {
             assert!(rows(n, &cfg, 0).len() <= 7);
         }
         for (index, _) in THEMES.iter().enumerate() {

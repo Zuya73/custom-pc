@@ -348,6 +348,7 @@ pub fn run(smoke: bool) -> bool {
             app.sync_cursor();
             crate::feedback::configure(&app.cfg);
         }
+        let _wallpaper = (!smoke && !app.safe).then(crate::wallpaper::start);
         let started = Instant::now();
         let mut pending_move = None;
         let mut clock = crate::pacing::Clock::new();

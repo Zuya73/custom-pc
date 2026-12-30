@@ -78,6 +78,7 @@ UninstallAppRunningError=Закройте Neon Tokyo через его знач�
 Name: startup; Description: "Запускать Neon Tokyo при входе в Windows"; GroupDescription: "Автозагрузка"; Flags: unchecked; Check: OfferStartup
 
 [Files]
+Source: "..\assets\wallpapers\Mazda RX-7.jpg"; DestDir: "{app}\Wallpapers"; Flags: onlyifdoesntexist
 Source: "{app}\neon-tokyo.exe"; DestDir: "{app}"; DestName: "neon-tokyo.previous.exe"; Flags: external ignoreversion skipifsourcedoesntexist; Check: IsNeonUpdate
 Source: "..\target\release\neon-tokyo.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\art\Neon.ico"; DestDir: "{app}"; Flags: ignoreversion

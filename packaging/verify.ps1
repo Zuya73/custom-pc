@@ -61,6 +61,7 @@ try {
         $shortcut.Save()
     }
     Set-LegacyFixture
+    Assert-Neon ((Get-FileHash "$app\Wallpapers\Mazda RX-7.jpg").Hash -eq (Get-FileHash 'assets\wallpapers\Mazda RX-7.jpg').Hash) 'Missing or invalid bundled wallpaper'
     $before = (Get-FileHash "$app\neon-tokyo.exe").Hash
     [IO.File]::WriteAllText("$app\Music\personal.txt",'keep')
     $locked = [IO.File]::Open($hostFile, 'Open', 'Read', 'None')

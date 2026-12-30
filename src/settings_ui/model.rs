@@ -5,8 +5,8 @@ pub(super) const PER_PAGE: usize = 11;
 // IDs 23 and 37 are retired. Keep all other routes stable.
 const TOTAL: usize = TABS.len() + new_settings::TABS.len() + studio::TABS.len() - 2;
 pub(super) const ORDER: [usize; TOTAL] = [
-    0, 32, 4, 20, 33, 35, 26, 17, 30, 39, 12, 2, 10, 13, 22, 16, 34, 15, 27, 5, 14, 40, 1, 21, 25,
-    36, 18, 11, 3, 24, 38, 29, 28, 19, 41, 6, 31, 7, 8, 9,
+    0, 32, 42, 4, 20, 33, 35, 26, 17, 30, 12, 2, 10, 13, 22, 16, 34, 15, 27, 5, 14, 40, 1, 21, 25,
+    36, 18, 11, 3, 24, 38, 29, 28, 19, 41, 6, 31, 7, 39, 8, 9,
 ];
 pub(super) fn tab_name(tab: usize) -> &'static str {
     if tab >= 32 {

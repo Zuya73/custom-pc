@@ -43,6 +43,7 @@ mod shell;
 mod tray_guard;
 mod tray_icons;
 mod visualizer;
+mod wallpaper;
 mod weather;
 mod winkey;
 fn preview() {

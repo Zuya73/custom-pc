@@ -189,8 +189,23 @@ pub(super) fn choose_path(
     layout: bool,
     font: bool,
 ) -> Result<PathBuf, &'static str> {
+    select_path(owner, save, app, layout, font, false)
+}
+pub(super) fn choose_photo(owner: HWND) -> Result<PathBuf, &'static str> {
+    select_path(owner, false, false, false, false, true)
+}
+fn select_path(
+    owner: HWND,
+    save: bool,
+    app: bool,
+    layout: bool,
+    font: bool,
+    photo: bool,
+) -> Result<PathBuf, &'static str> {
     let mut buf = vec![0u16; 32768];
-    let filter = crate::layer::wide(if font {
+    let filter = crate::layer::wide(if photo {
+        "Фото (*.jpg, *.png, *.webp)\0*.jpg;*.jpeg;*.png;*.webp\0"
+    } else if font {
         "TrueType (*.ttf)\0*.ttf\0"
     } else if app {
         "Приложения (*.exe)\0*.exe\0"
@@ -212,14 +227,18 @@ pub(super) fn choose_path(
         nFilterIndex: 1,
         lpstrFile: buf.as_mut_ptr(),
         nMaxFile: buf.len() as u32,
-        lpstrDefExt: if font {
+        lpstrDefExt: if photo {
+            w!("jpg")
+        } else if font {
             w!("ttf")
         } else if app {
             w!("exe")
         } else {
             w!("json")
         },
-        lpstrTitle: if font {
+        lpstrTitle: if photo {
+            w!("Добавить фото в библиотеку Neon")
+        } else if font {
             w!("Шрифт Neon Tokyo (.ttf)")
         } else if app {
             w!("Выберите приложение (.exe) без запуска")

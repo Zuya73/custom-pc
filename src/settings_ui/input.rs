@@ -45,6 +45,12 @@ impl Center {
             self.trying = self.window.present(self.rect, 0);
             return;
         }
+        if v.tab == wallpapers::TAB {
+            if v.wallpapers.down(x, y) {
+                self.last = None;
+            }
+            return;
+        }
         if v.compare.is_some() && (756..1168).contains(&x) && (86..236).contains(&y) {
             v.split_drag = true;
             v.compare = Some((x - 756).clamp(0, 412));
@@ -100,6 +106,15 @@ impl Center {
         if v.search.open {
             self.last = None;
             return v.search_click(cfg, x, y);
+        }
+        if v.tab == wallpapers::TAB && v.wallpapers.finish_drag(x) {
+            self.last = None;
+            return false;
+        }
+        if v.tab == wallpapers::TAB && x >= 209 && !matches!(hit(x, y, &[]), Some(Hit::Close)) {
+            v.wallpapers.click(x, y, self.window.hwnd);
+            self.last = None;
+            return false;
         }
         if let Some(done) = studio::click(v, cfg, x, y) {
             self.last = None;
@@ -226,6 +241,10 @@ impl Center {
         }
         if v.search.open {
             v.search_key(cfg, key as u16);
+            self.last = None;
+            return false;
+        }
+        if v.tab == wallpapers::TAB && v.wallpapers.key(key as u16, self.window.hwnd) {
             self.last = None;
             return false;
         }

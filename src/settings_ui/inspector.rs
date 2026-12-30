@@ -208,7 +208,7 @@ impl View {
     pub(super) fn details(&self, s: &Settings, list: &[Row]) -> Vec<Row> {
         use Action::*;
         use Control::*;
-        if self.tab == 31 {
+        if matches!(self.tab, 31 | wallpapers::TAB) {
             return Vec::new();
         }
         let source = |tab| rows_for(tab, s, self.session.slot, self.session.card);
@@ -363,6 +363,9 @@ impl View {
         self.page = (self.page + 1) % n.max(1);
     }
     pub(super) fn pick(&self, s: &Settings, list: &[Row], x: i32, y: i32) -> Option<Hit> {
+        if self.tab == wallpapers::TAB && x >= 209 {
+            return hit(x, y, &[]).filter(|h| matches!(h, Hit::Close | Hit::Try));
+        }
         if let Some(h) = hit(x, y, list) {
             if self.tab == 31 && h == Hit::Compare {
                 return None;

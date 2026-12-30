@@ -131,9 +131,13 @@ fn load() -> Option<Pixmap> {
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
     }
-    let result = engine()
-        .and_then(|d| thumbnail(&d))
+    let result = crate::wallpaper::current()
         .and_then(|p| decode(&p))
+        .or_else(|| {
+            engine()
+                .and_then(|d| thumbnail(&d))
+                .and_then(|p| decode(&p))
+        })
         .or_else(|| {
             decode(
                 &PathBuf::from(std::env::var_os("APPDATA")?)
@@ -229,6 +233,6 @@ fn local_thumbnail() {
 }
 
 pub(crate) fn wallpaper_id() -> Option<String> {
-    let p = thumbnail(&engine()?)?;
+    let p = crate::wallpaper::current().or_else(|| thumbnail(&engine()?))?;
     Some(p.to_string_lossy().to_lowercase())
 }

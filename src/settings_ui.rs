@@ -35,6 +35,7 @@ mod studio;
 mod tests;
 mod theme_file;
 mod tools;
+mod wallpapers;
 
 use geometry::{bounds, fit_image, hit, local, refit, Hit};
 #[cfg(test)]
@@ -85,6 +86,7 @@ struct Diagnostics {
 
 /// Per-window state shared by input, drawing and the inspector.
 struct View {
+    wallpapers: wallpapers::Browser,
     search: tools::Search,
     nav: usize,
     compare: Option<i32>,
@@ -109,6 +111,7 @@ struct View {
 impl View {
     fn new(cfg: &Settings) -> Self {
         Self {
+            wallpapers: Default::default(),
             search: Default::default(),
             nav: 0,
             compare: None,
@@ -133,6 +136,7 @@ impl View {
     }
     fn select(&mut self, tab: usize) {
         self.session.editor.cancel();
+        self.wallpapers.unfocus();
         self.slider = None;
         let position = ORDER.iter().position(|t| *t == tab).unwrap_or_default();
         let tab = ORDER[position];
@@ -449,6 +453,16 @@ impl Center {
             self.window.present(self.rect, self.alpha);
             self.last = None;
         }
+        if v.tab == wallpapers::TAB
+            && (v.wallpapers.poll()
+                || v.wallpapers.animate(
+                    !v.search.open
+                        && cfg.animations
+                        && unsafe { GetForegroundWindow() } == self.window.hwnd,
+                ))
+        {
+            self.last = None;
+        }
         if v.tab == 31 && v.session.log.refresh() {
             self.last = None;
         }
@@ -508,6 +522,16 @@ impl Center {
             }
         } else {
             self.drag = None
+        }
+        if v.tab == wallpapers::TAB
+            && v.wallpapers.motion(
+                x,
+                y,
+                unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } < 0,
+                !v.search.open && unsafe { GetForegroundWindow() } == self.window.hwnd,
+            )
+        {
+            self.last = None;
         }
         let hot = if v.session.city.is_some()
             || v.search.open
