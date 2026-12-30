@@ -17,9 +17,17 @@ pub fn gb(bytes: u64) -> String {
     let gib = bytes as f64 / 1_073_741_824.;
     format!("{gib:.1}").trim_end_matches(".0").replace('.', ",")
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuTemperatureSource {
+    HwInfo,
+    CoreTemp,
+    RyzenMaster,
+}
+
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Snapshot {
     pub cpu_c: Option<i32>,
+    pub cpu_source: Option<CpuTemperatureSource>,
     pub gpu_c: Option<i32>,
     pub ram_c: Option<i32>,
     pub dimms: [Option<i32>; 2],

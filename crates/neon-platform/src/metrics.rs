@@ -1,6 +1,7 @@
 //! Demand-driven sampling. Public readings have no Win32 handles.
-pub use neon_core::metrics::{gb, memory_usage, Memory, Snapshot, Thermal};
+pub use neon_core::metrics::{gb, memory_usage, CpuTemperatureSource, Memory, Snapshot, Thermal};
 use std::time::{Duration, Instant};
+mod cpu_temp;
 mod gpu;
 mod system;
 // The UI requests one sample at a time. A suspended game or a sleeping PC
@@ -73,6 +74,7 @@ fn suspended_feed_discards_stale_readings_and_limits_requests() {
 pub struct Metrics {
     system: system::Sampler,
     gpu: gpu::Gpu,
+    cpu_temp: cpu_temp::Sampler,
 }
 impl Default for Metrics {
     fn default() -> Self {
@@ -84,11 +86,16 @@ impl Metrics {
         Self {
             system: system::Sampler::new(),
             gpu: gpu::Gpu::default(),
+            cpu_temp: cpu_temp::Sampler::default(),
         }
     }
     pub fn sample(&mut self) -> Snapshot {
         let mut s = self.system.sample();
         self.gpu.sample(&mut s);
+        if let Some((source, degrees)) = self.cpu_temp.sample() {
+            s.cpu_source = Some(source);
+            s.cpu_c = Some(degrees);
+        }
         s
     }
     pub fn worker() -> Feed {
@@ -109,6 +116,7 @@ impl Metrics {
             while let Ok(epoch) = work.recv() {
                 if epoch != last_epoch {
                     metrics.system = system::Sampler::new();
+                    metrics.cpu_temp.invalidate();
                     last_epoch = epoch;
                 }
                 let mut s = metrics.sample();
@@ -135,7 +143,13 @@ impl Metrics {
                 s.traffic = traffic;
                 s.history = history;
                 let loading = s.usage[0].is_none() && started.elapsed() < Duration::from_secs(30);
-                let interval = Duration::from_millis(if loading { 500 } else { 2000 });
+                let interval = Duration::from_millis(if loading {
+                    500
+                } else if s.cpu_source.is_some() {
+                    1000
+                } else {
+                    2000
+                });
                 if tx.send((epoch, s, interval)).is_err() {
                     break;
                 }

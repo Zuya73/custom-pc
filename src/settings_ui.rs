@@ -81,6 +81,7 @@ pub(crate) fn choose_game() -> Option<String> {
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct Diagnostics {
     temperatures: [Option<i32>; 3],
+    cpu_source: Option<crate::metrics::CpuTemperatureSource>,
     audio: bool,
     weather: bool,
 }
@@ -258,12 +259,14 @@ impl Center {
     pub(crate) fn diagnostics(
         &mut self,
         temperatures: [Option<i32>; 3],
+        cpu_source: Option<crate::metrics::CpuTemperatureSource>,
         audio: bool,
         weather: bool,
     ) {
         if let Some(v) = self.view.as_mut() {
             let diag = Diagnostics {
                 temperatures,
+                cpu_source,
                 audio,
                 weather,
             };

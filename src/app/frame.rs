@@ -66,6 +66,7 @@ impl App {
         self.center.update_status(&self.updater.status);
         self.center.diagnostics(
             [self.stats.cpu_c, self.stats.gpu_c, self.stats.ram_c],
+            self.stats.cpu_source,
             self.audio.lock().unwrap().ready,
             self.weather.value.is_some() && !self.weather.offline,
         );

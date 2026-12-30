@@ -687,15 +687,14 @@ impl View {
                     if state { ICE } else { MUTED },
                 );
             }
-            label(
-                b,
-                f,
-                "В центре показаны текущие температуры, справа — пороги.",
-                230,
-                419,
-                13.,
-                MUTED,
-            );
+            use crate::metrics::CpuTemperatureSource::*;
+            let hint = match self.diag.cpu_source {
+                Some(HwInfo) => "CPU · HWiNFO · температура процессора",
+                Some(CoreTemp) => "CPU · Core Temp · самое горячее ядро",
+                Some(RyzenMaster) => "CPU · AMD Ryzen Master SDK",
+                None => "CPU · запустите Core Temp или включите Shared Memory в HWiNFO.",
+            };
+            label(b, f, hint, 230, 419, 13., MUTED);
             label(b, f, &self.usage.caption, 230, 444, 13., MUTED);
         }
         if self.tab == 30 {

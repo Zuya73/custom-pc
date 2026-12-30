@@ -1,4 +1,49 @@
 use super::*;
+
+#[test]
+#[ignore = "renders live CPU readings with local Windows fonts and a sensor provider"]
+fn live_cpu_temperature_cards() {
+    let mut fonts = Fonts::load().unwrap();
+    let mut metrics = crate::metrics::Metrics::new();
+    let mut stats = metrics.sample();
+    for _ in 0..15 {
+        if stats.cpu_c.is_some() && stats.ghz.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        stats = metrics.sample();
+    }
+    println!(
+        "{:?} {:?} °C, {:?} GHz",
+        stats.cpu_source, stats.cpu_c, stats.ghz
+    );
+    assert!(stats.cpu_c.is_some() && stats.ghz.is_some());
+    for gauge in [false, true] {
+        fonts.options.gauge = gauge;
+        let render = |s| fonts.card(1, BoxPx::new(0, 0, 412, 154), s, None, false);
+        let card = render(stats);
+        for variant in [
+            crate::metrics::Snapshot {
+                cpu_c: None,
+                cpu_source: None,
+                ..stats
+            },
+            crate::metrics::Snapshot { ghz: None, ..stats },
+        ] {
+            assert_ne!(card.data(), render(variant).data());
+        }
+        if let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") {
+            let file = if gauge {
+                "cpu-dials.png"
+            } else {
+                "cpu-bars.png"
+            };
+            card.save_png(std::path::Path::new(&dir).join(file))
+                .unwrap();
+        }
+    }
+}
+
 #[test]
 fn clock_noon_midnight_and_relative_dates() {
     let at = chrono::NaiveDate::from_ymd_opt(2026, 3, 20)

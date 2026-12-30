@@ -317,14 +317,19 @@ pub(super) fn overview(f: &Fonts, b: &mut Pixmap, s: &crate::metrics::Snapshot) 
                 if value.len() > 3 { 20. } else { 24. },
                 WHITE,
             );
-            label(
-                b,
-                temp.as_deref().or(info).unwrap_or_default(),
-                x,
-                121.,
-                if temp.is_some() { 16. } else { 12. },
-                PALE,
-            );
+            if let (Some(degrees), Some(detail)) = (temp.as_deref(), info) {
+                label(b, degrees, x, 114., 15., ink);
+                label(b, detail, x, 131., 12., PALE);
+            } else {
+                label(
+                    b,
+                    temp.as_deref().or(info).unwrap_or_default(),
+                    x,
+                    121.,
+                    if temp.is_some() { 16. } else { 12. },
+                    PALE,
+                );
+            }
         } else {
             let y = 25. + 32. * n as f32;
             circle(b, 29., y + 4., 3.2, ink, t);
