@@ -213,6 +213,10 @@ pub(crate) fn apply(scene: &Scene, values: &[Value]) -> Result<(), String> {
     })
 }
 
+pub(crate) fn animated(values: &[Value]) -> bool {
+    Style::read(values).is_some_and(Style::animated)
+}
+
 pub(crate) struct Preview {
     renderer: effects::Effects,
     time: f32,

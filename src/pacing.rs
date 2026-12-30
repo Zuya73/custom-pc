@@ -8,6 +8,28 @@ use windows_sys::Win32::{Foundation::*, System::Threading::*, UI::WindowsAndMess
 pub fn period(fps: u32) -> Duration {
     Duration::from_secs_f64(1. / fps.clamp(30, 165) as f64)
 }
+// Correct ordinary timer jitter, but never squeeze two frames together
+// to catch up with an old deadline after a long message or a stall.
+fn next_frame(previous: Instant, start: Instant, now: Instant, frame: Duration) -> Instant {
+    (previous + frame)
+        .max(start + frame - frame / 8)
+        .max(now + Duration::from_micros(250))
+}
+#[test]
+fn no_catchup_burst() {
+    let t = Instant::now();
+    for fps in [30, 60, 120, 165] {
+        let p = period(fps);
+        let slight = t + p / 16;
+        assert_eq!(next_frame(t, slight, slight, p), t + p);
+        for delay in [p - p / 16, p * 6] {
+            let start = t + delay;
+            let deadline = next_frame(t, start, start + p / 4, p);
+            assert!(deadline >= start + p - p / 8 && deadline <= start + p);
+            assert!(next_frame(t, start, start + p * 2, p) > start + p * 2);
+        }
+    }
+}
 pub struct Clock {
     timer: HANDLE,
     deadline: Instant,
@@ -45,8 +67,8 @@ impl Clock {
         self.earliest = start + frame;
         self.deadline = if let Some(delay) = idle {
             now + delay
-        } else if self.animating && self.deadline + frame > now {
-            self.deadline + frame
+        } else if self.animating {
+            next_frame(self.deadline, start, now, frame)
         } else {
             self.earliest.max(now + Duration::from_micros(250))
         };

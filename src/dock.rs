@@ -12,6 +12,7 @@ mod input;
 mod layout;
 mod monitors;
 pub(crate) mod preview;
+mod raster;
 mod render;
 mod sync;
 #[cfg(test)]
@@ -111,6 +112,7 @@ pub struct Dock {
     pub acrylic: bool,
     glass: crate::glass::Glass,
     bar: Layer,
+    raster: raster::BarRaster,
     menu: Layer,
     overflow: crate::overflow::Popup,
     expanded: bool,
@@ -177,6 +179,7 @@ impl Dock {
             acrylic: true,
             glass: Default::default(),
             bar: drop_bar(secondary),
+            raster: Default::default(),
             menu,
             overflow: crate::overflow::Popup::new(),
             expanded: false,
@@ -296,6 +299,7 @@ impl Dock {
 
         self.overflow.hide();
         self.bar.hide();
+        self.raster = Default::default();
         self.preview.hide();
         self.tip.hide();
         self.shown_tip = false;

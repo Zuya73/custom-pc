@@ -27,7 +27,9 @@ fn caption(
     label(b, f, s, x, y, size, ink);
 }
 
-fn picture(b: &mut Pixmap, preview: Option<&Pixmap>, area: [i32; 4], selected: bool, hover: bool) {
+const HERO: [i32; 4] = [227, 84, 513, 248];
+
+fn picture_base(b: &mut Pixmap, area: [i32; 4]) {
     let [x, y, w, h] = area.map(|v| v as f32);
     let t = Transform::identity();
     let path = round(x, y, w, h, if w > 200. { 16. } else { 11. });
@@ -43,6 +45,12 @@ fn picture(b: &mut Pixmap, preview: Option<&Pixmap>, area: [i32; 4], selected: b
         ),
         t,
     );
+}
+
+fn picture(b: &mut Pixmap, preview: Option<&Pixmap>, area: [i32; 4], selected: bool, hover: bool) {
+    let [x, y, w, h] = area.map(|v| v as f32);
+    let t = Transform::identity();
+    let path = round(x, y, w, h, if w > 200. { 16. } else { 11. });
     if let Some(img) = preview {
         let (iw, ih) = (img.width() as f32, img.height() as f32);
         let k = (w / iw).max(h / ih);
@@ -310,6 +318,55 @@ impl Browser {
         self.button(b, f, make(-1), "‹", n > 1);
         self.button(b, f, make(1), "›", n > 1);
     }
+    pub(in crate::settings_ui) fn draw_backdrop(&self, b: &mut Pixmap, f: &Fonts) {
+        picture_base(b, HERO);
+        for (i, project) in self
+            .projects
+            .iter()
+            .enumerate()
+            .skip(self.grid * COUNT)
+            .take(COUNT)
+        {
+            let t = Target::Scene(i);
+            let r = rect(t);
+            picture_base(b, r);
+            let scene = &project.scene;
+            picture(
+                b,
+                scene.preview.as_ref(),
+                r,
+                i == self.selected,
+                self.hover == Some(t),
+            );
+            if scene.active {
+                circle(
+                    b,
+                    (r[0] + 13) as f32,
+                    (r[1] + 13) as f32,
+                    7.,
+                    [13, 10, 23, 223],
+                    Transform::identity(),
+                );
+                circle(
+                    b,
+                    (r[0] + 13) as f32,
+                    (r[1] + 13) as f32,
+                    3.8,
+                    ICE,
+                    Transform::identity(),
+                );
+            }
+            caption(
+                b,
+                f,
+                &scene.title,
+                (r[0] + 9, r[1] + 77, r[2] - 18),
+                12.,
+                WHITE,
+            );
+        }
+    }
+
     pub(in crate::settings_ui) fn draw(&self, b: &mut Pixmap, f: &Fonts, close: bool) {
         label(b, f, "Живые обои", 229, 32, 22., WHITE);
         tile(b, 484, 16, 108, 31, [68, 44, 96, 230]);
@@ -340,13 +397,12 @@ impl Browser {
             "Настройки для выбранного фото"
         };
         label(b, f, hint, 768, 61, 14., if changed { PINK } else { MUTED });
-        let hero = [227, 84, 513, 248];
         picture(
             b,
             self.frame
                 .as_ref()
                 .or_else(|| project.and_then(|p| p.scene.preview.as_ref())),
-            hero,
+            HERO,
             false,
             false,
         );
@@ -366,50 +422,6 @@ impl Browser {
                 self.grid,
                 self.projects.len().div_ceil(COUNT),
             );
-            for (i, project) in self
-                .projects
-                .iter()
-                .enumerate()
-                .skip(self.grid * COUNT)
-                .take(COUNT)
-            {
-                let t = Target::Scene(i);
-                let r = rect(t);
-                let scene = &project.scene;
-                picture(
-                    b,
-                    scene.preview.as_ref(),
-                    r,
-                    i == self.selected,
-                    self.hover == Some(t),
-                );
-                if scene.active {
-                    circle(
-                        b,
-                        (r[0] + 13) as f32,
-                        (r[1] + 13) as f32,
-                        7.,
-                        [13, 10, 23, 223],
-                        Transform::identity(),
-                    );
-                    circle(
-                        b,
-                        (r[0] + 13) as f32,
-                        (r[1] + 13) as f32,
-                        3.8,
-                        ICE,
-                        Transform::identity(),
-                    );
-                }
-                caption(
-                    b,
-                    f,
-                    &scene.title,
-                    (r[0] + 9, r[1] + 77, r[2] - 18),
-                    12.,
-                    WHITE,
-                );
-            }
             label(b, f, "Свойства", 768, 100, 16., WHITE);
             self.pager(
                 b,

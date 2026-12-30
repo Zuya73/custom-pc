@@ -4,7 +4,8 @@ use super::Style;
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
 pub(super) struct Effects {
-    source: Pixmap,
+    // Only the editable RGBA preview needs the original after applying brightness.
+    source: Option<Pixmap>,
     base: Pixmap,
     output: Pixmap,
     brightness: u8,
@@ -15,6 +16,19 @@ pub(super) struct Effects {
 
 impl Effects {
     pub(super) fn new(source: &Pixmap, width: u32, height: u32) -> Option<Self> {
+        Self::build(source, width, height, None)
+    }
+
+    pub(super) fn desktop(
+        source: &Pixmap,
+        width: u32,
+        height: u32,
+        brightness: u8,
+    ) -> Option<Self> {
+        Self::build(source, width, height, Some(brightness))
+    }
+
+    fn build(source: &Pixmap, width: u32, height: u32, desktop: Option<u8>) -> Option<Self> {
         if width == 0
             || height == 0
             || width > 16384
@@ -44,41 +58,58 @@ impl Effects {
         // Composite transparent PNGs onto black. All later blends are opaque.
         for pixel in photo.data_mut().as_chunks_mut::<4>().0 {
             pixel[3] = 255;
+            if desktop.is_some() {
+                pixel.swap(0, 2);
+            }
         }
         let count = (width as usize * height as usize / 1750).clamp(72, 4800);
+        let lamps = emitters(&photo);
+        let road = Road::new(&photo);
+        let brightness = desktop.unwrap_or(100).clamp(30, 130);
+        if brightness != 100 {
+            let lut = brightness_lut(brightness);
+            for p in photo.data_mut().as_chunks_mut::<4>().0 {
+                *p = adjust(*p, &lut);
+            }
+        }
         Some(Self {
-            lamps: emitters(&photo),
-            road: Road::new(&photo),
+            lamps,
+            road,
             drops: (0..count).map(Drop::new).collect(),
-            base: photo.clone(),
-            source: photo,
+            source: desktop.is_none().then(|| photo.clone()),
+            base: photo,
             output: Pixmap::new(width, height)?,
-            brightness: 100,
+            brightness,
         })
     }
 
     pub(super) fn frame(&mut self, style: &Style, time: f32) -> &Pixmap {
         let light = style.brightness.clamp(30, 130);
-        if light != self.brightness {
-            self.brightness = light;
-            let lut: [u8; 256] =
-                std::array::from_fn(|i| ((i * light as usize + 50) / 100).min(255) as u8);
-            for (p, s) in self
-                .base
-                .data_mut()
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(self.source.data().as_chunks::<4>().0)
-            {
-                *p = [
-                    lut[s[0] as usize],
-                    lut[s[1] as usize],
-                    lut[s[2] as usize],
-                    255,
-                ];
+        let mut native_style;
+        let style = if let Some(source) = &self.source {
+            if light != self.brightness {
+                self.brightness = light;
+                let lut = brightness_lut(light);
+                for (p, s) in self
+                    .base
+                    .data_mut()
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(source.data().as_chunks::<4>().0)
+                {
+                    *p = adjust(*s, &lut);
+                }
             }
-        }
+            style
+        } else {
+            // Desktop style changes replace the surface. The static photo, lights
+            // and reflections already use native BGR order, only swap the tint.
+            debug_assert_eq!(light, self.brightness);
+            native_style = *style;
+            native_style.color.swap(0, 2);
+            &native_style
+        };
         if style.glow == 0 && style.rain == 0 && style.reflections == 0 {
             return &self.base;
         }
@@ -88,7 +119,7 @@ impl Effects {
         let pixels = self.output.data_mut().as_chunks_mut::<4>().0;
         if style.glow > 0 {
             for lamp in &self.lamps {
-                lamp.paint(pixels, w, style, time);
+                lamp.paint(pixels, style, time);
             }
         }
         if style.reflections > 0 {
@@ -101,6 +132,14 @@ impl Effects {
     }
 }
 
+fn brightness_lut(light: u8) -> [u8; 256] {
+    std::array::from_fn(|i| ((i * light as usize + 50) / 100).min(255) as u8)
+}
+
+fn adjust([r, g, b, _]: [u8; 4], lut: &[u8; 256]) -> [u8; 4] {
+    [lut[r as usize], lut[g as usize], lut[b as usize], 255]
+}
+
 fn noise(seed: usize) -> f32 {
     let n = (seed as u32).wrapping_mul(0x9e3779b9);
     let n = (n ^ (n >> 16)).wrapping_mul(0x85ebca6b);
@@ -108,9 +147,7 @@ fn noise(seed: usize) -> f32 {
 }
 
 struct Lamp {
-    x: usize,
-    y: usize,
-    width: usize,
+    spans: Vec<(usize, usize)>,
     mask: Vec<u8>,
     color: [u8; 3],
     phase: f32,
@@ -158,20 +195,31 @@ fn emitters(photo: &Pixmap) -> Vec<Lamp> {
         let right = (x + radius + 1).min(w);
         let bottom = (y + radius + 1).min(h);
         let mut mask = Vec::with_capacity((right - left) * (bottom - top));
+        let mut spans = Vec::with_capacity(bottom - top);
         let power = (score as f32 / 255.).min(1.) * 92.;
         for py in top..bottom {
+            let start = mask.len();
             let dy = py.abs_diff(y) as f32 / radius as f32;
             for px in left..right {
                 let dx = px.abs_diff(x) as f32 / radius as f32;
                 let v = (1. - dx * dx - dy * dy).max(0.);
                 mask.push((v.powi(4) * power) as u8);
             }
+            // The fourth-power falloff leaves most of the square exactly zero.
+            let row = &mask[start..];
+            if let Some(first) = row.iter().position(|&m| m != 0) {
+                let end = row.iter().rposition(|&m| m != 0).unwrap() + 1;
+                let len = end - first;
+                spans.push((py * w + left + first, len));
+                mask.copy_within(start + first..start + end, start);
+                mask.truncate(start + len);
+            } else {
+                mask.truncate(start);
+            }
         }
         let [r, g, b, _] = pixels[i];
         lights.push(Lamp {
-            x: left,
-            y: top,
-            width: right - left,
+            spans,
             mask,
             color: [r, g, b],
             phase: noise(i + 27) * std::f32::consts::TAU,
@@ -182,7 +230,7 @@ fn emitters(photo: &Pixmap) -> Vec<Lamp> {
 }
 
 impl Lamp {
-    fn paint(&self, pixels: &mut [[u8; 4]], w: usize, style: &Style, t: f32) {
+    fn paint(&self, pixels: &mut [[u8; 4]], style: &Style, t: f32) {
         let pulse = 0.65
             + 0.25 * (t * self.rate + self.phase).sin()
             + 0.1 * (t * 2.7 + self.phase * 3.).sin();
@@ -190,10 +238,14 @@ impl Lamp {
         let rgb: [u16; 3] = std::array::from_fn(|i| {
             ((self.color[i] as f32 * 0.52 + style.color[i] as f32 * 0.48) * gain) as u16
         });
-        for (dy, mask) in self.mask.chunks_exact(self.width).enumerate() {
-            let first = (self.y + dy) * w + self.x;
-            for (p, &m) in pixels[first..first + self.width].iter_mut().zip(mask) {
-                for j in 0..3 {
+        let [r, g, b] = rgb;
+        let rgb = [r, g, b, 0];
+        let mut rest = self.mask.as_slice();
+        for &(first, len) in &self.spans {
+            let (mask, tail) = rest.split_at(len);
+            rest = tail;
+            for (p, &m) in pixels[first..first + len].iter_mut().zip(mask) {
+                for j in 0..4 {
                     p[j] = p[j].saturating_add(((u16::from(m) * rgb[j]) >> 8) as u8);
                 }
             }
@@ -253,16 +305,20 @@ impl Road {
             let wave = (phase + t * 1.52).sin() * 0.59 + (phase * 2.4 - t * 2.17).sin() * 0.4;
             let offset = (self.margin as f32 * (1. + wave * depth)) as usize;
             let light = power * fade * (0.76 + 0.2 * (phase * 1.3 - t * 2.1).cos());
-            let gain = style
+            let [r, g, b] = style
                 .color
                 .map(|c| ((132. + c as f32 * 0.48) * light) as u16);
+            if r | g | b == 0 {
+                continue;
+            }
+            let gain = [r, g, b, 0];
             let idx = start + i * w;
             let src = i * stride + offset;
             for (p, q) in pixels[idx..idx + w]
                 .iter_mut()
                 .zip(&self.strip[src..src + w])
             {
-                for j in 0..3 {
+                for j in 0..4 {
                     p[j] = p[j].saturating_add(((u16::from(q[j]) * gain[j]) >> 8) as u8);
                 }
             }

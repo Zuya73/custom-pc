@@ -10,7 +10,8 @@ use crate::{
     palette::THEMES,
 };
 use neon_core::desktop::CARDS;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+const PREVIEW_FRAME: Duration = Duration::from_nanos(1_000_000_000 / 30);
 use tiny_skia::{Pixmap, Transform};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT},
@@ -94,8 +95,10 @@ struct View {
     slider: Option<tools::Slider>,
     phase: f32,
     pulse: Instant,
+    next_preview: Option<Instant>,
     wake: Instant,
     cache: inspector::Cache,
+    backdrop: render::Backdrop,
     usage: layout_editor::Usage,
     diag: Diagnostics,
     update: crate::updates::Status,
@@ -119,8 +122,10 @@ impl View {
             slider: None,
             phase: 0.,
             pulse: Instant::now(),
+            next_preview: None,
             wake: Instant::now(),
             cache: Default::default(),
+            backdrop: Default::default(),
             usage: Default::default(),
             diag: Diagnostics::default(),
             update: Default::default(),
@@ -203,6 +208,9 @@ impl Center {
         }
     }
     pub(crate) fn invalidate(&mut self) {
+        if let Some(view) = self.view.as_mut() {
+            view.backdrop = Default::default();
+        }
         self.last = None;
     }
     pub(crate) fn update_status(&mut self, status: &crate::updates::Status) {
@@ -438,13 +446,25 @@ impl Center {
             }
             let img = fit_image(img, self.rect);
             self.window.upload(self.rect, &img, self.alpha);
-            self.last = Some(cfg.clone());
+            if self.last.as_ref() != Some(cfg) {
+                self.last = Some(cfg.clone());
+            }
         }
+    }
+    // A live preview needs its own wakeup between idle polls. Don't run the
+    // whole shell at the monitor's refresh rate just to update one preview.
+    pub(crate) fn preview_delay(&self) -> Option<Duration> {
+        let next = self.view.as_ref()?.next_preview?;
+        Some(
+            next.saturating_duration_since(Instant::now())
+                .max(Duration::from_micros(250)),
+        )
     }
     pub(crate) fn tick(&mut self, cfg: &Settings, f: &Fonts) -> bool {
         let Some(v) = self.view.as_mut() else {
             return false;
         };
+        v.next_preview = None;
         if self.trying {
             if unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } < 0 {
                 return true;
@@ -453,14 +473,7 @@ impl Center {
             self.window.present(self.rect, self.alpha);
             self.last = None;
         }
-        if v.tab == wallpapers::TAB
-            && (v.wallpapers.poll()
-                || v.wallpapers.animate(
-                    !v.search.open
-                        && cfg.animations
-                        && unsafe { GetForegroundWindow() } == self.window.hwnd,
-                ))
-        {
+        if v.tab == wallpapers::TAB && v.wallpapers.poll() {
             self.last = None;
         }
         if v.tab == 31 && v.session.log.refresh() {
@@ -514,6 +527,7 @@ impl Center {
             }
             if (0..W - 55).contains(&x)
                 && (0..74).contains(&y)
+                && !v.wallpapers.dragging()
                 && hit(x, y, &[]).is_none()
                 && unsafe { WindowFromPoint(p) } == self.window.hwnd
             {
@@ -523,15 +537,14 @@ impl Center {
         } else {
             self.drag = None
         }
-        if v.tab == wallpapers::TAB
-            && v.wallpapers.motion(
-                x,
-                y,
-                unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } < 0,
-                !v.search.open && unsafe { GetForegroundWindow() } == self.window.hwnd,
-            )
-        {
-            self.last = None;
+        let mut repaint = false;
+        if v.tab == wallpapers::TAB {
+            // Sample the pointer first so the effects and thumb share the same draft.
+            let active = !v.search.open && unsafe { GetForegroundWindow() } == self.window.hwnd;
+            let held = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } < 0;
+            let moved = v.wallpapers.motion(x, y, held, active);
+            repaint = v.wallpapers.animate(active && cfg.animations) || moved;
+            v.next_preview = v.wallpapers.next_frame;
         }
         let hot = if v.session.city.is_some()
             || v.search.open
@@ -552,7 +565,7 @@ impl Center {
             .then_some((x, y));
             if point != v.halo {
                 v.halo = point;
-                self.last = None;
+                repaint = true;
             }
             v.halo_time = Instant::now();
         }
@@ -563,16 +576,19 @@ impl Center {
             && !v.search.open
             && cfg.animations
             && v.wake.elapsed().as_secs() < 8
-            && v.pulse.elapsed().as_millis() >= 55
             && unsafe { GetForegroundWindow() } == self.window.hwnd
             && v.animates(cfg, &self.displayed)
             && crate::motion::animations_enabled()
         {
-            v.phase += v.pulse.elapsed().as_secs_f32().min(0.10);
-            v.pulse = Instant::now();
-            self.last = None;
+            if v.pulse.elapsed() >= PREVIEW_FRAME {
+                v.phase += v.pulse.elapsed().as_secs_f32().min(0.10);
+                v.pulse = Instant::now();
+                repaint = true;
+            }
+            let next = v.pulse + PREVIEW_FRAME;
+            v.next_preview = Some(v.next_preview.unwrap_or(next).min(next));
         }
-        if hot != v.hover || self.last.as_ref() != Some(cfg) {
+        if repaint || hot != v.hover || self.last.as_ref() != Some(cfg) {
             v.hover = hot;
             self.redraw(cfg, f);
         }
@@ -585,6 +601,6 @@ impl Center {
             }
             self.opening = alpha < 255;
         }
-        self.opening
+        self.opening || self.view.as_ref().is_some_and(|v| v.wallpapers.dragging())
     }
 }

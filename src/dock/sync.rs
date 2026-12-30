@@ -89,15 +89,17 @@ impl Dock {
         }
         self.host = shell;
         self.host_pid = shell_pid;
-        let monitor = bounds(shell)
+        let shell_bounds = bounds(shell);
+        let monitor = shell_bounds
             .map(|r| monitor_rect(r, true))
             .unwrap_or_else(screen);
         if unsafe { IsWindow(self.bar.hwnd) } == 0 {
             self.bar = drop_bar(shell != find("Shell_TrayWnd"));
+            self.raster = Default::default();
             self.dirty = true;
         }
         let active = unsafe { GetForegroundWindow() };
-        let Some(bar) = bounds(shell).filter(|r| {
+        let Some(bar) = shell_bounds.filter(|r| {
             visible(shell)
                 && r.x == monitor.x
                 && r.w == monitor.w

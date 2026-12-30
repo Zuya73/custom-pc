@@ -177,7 +177,7 @@ thread_local! {static HEAD:std::cell::Cell<ThermalHead>=const{std::cell::Cell::n
 pub(super) fn thermal_head(b: &mut Pixmap) {
     let ((head, visible), at) = HEAD.get();
     let Some(at) = at else { return };
-    let k = at.elapsed().as_secs_f32() / 0.32;
+    let k = crate::motion::scaled(at.elapsed().as_secs_f32()) / 0.32;
     if k >= 1. || !crate::motion::animations_enabled() {
         return;
     }
@@ -359,8 +359,12 @@ pub(super) fn overview(f: &Fonts, b: &mut Pixmap, s: &crate::metrics::Snapshot) 
         }
     }
 }
+mod dial;
 pub(super) fn bars(b: &mut Pixmap, values: [f32; 4], order: u8, gauge: bool) {
     let t = crate::draw::card_overlay(b);
+    if gauge {
+        return dial::paint(b, t, values, order);
+    }
     for n in 0..4 {
         let j = metric(n, order);
         let value = values[j].clamp(0., 100.);
@@ -368,30 +372,15 @@ pub(super) fn bars(b: &mut Pixmap, values: [f32; 4], order: u8, gauge: bool) {
             continue;
         }
         let ink = TINT[j];
-        if gauge {
-            let x = 65. + 94. * n as f32;
-            for k in 0..=(value * 0.3).round() as usize {
-                tick(
-                    b,
-                    t,
-                    x,
-                    k as f32 / 30.,
-                    if k % 5 == 0 { 32. } else { 36. },
-                    if k >= 26 { [255, 69, 105, 255] } else { ink },
-                );
-            }
-            tick(b, t, x, value / 100., 30., WHITE);
-        } else {
-            let mut dim = ink;
-            dim[3] = 145;
-            let w = (2.01 * value).max(4.);
-            fill(
-                b,
-                &round(108., 35. + 32. * n as f32, w, 4., 2.),
-                &gradient(108., 0., w, 0., &[dim, ink]),
-                t,
-            );
-        }
+        let mut dim = ink;
+        dim[3] = 145;
+        let w = (2.01 * value).max(4.);
+        fill(
+            b,
+            &round(108., 35. + 32. * n as f32, w, 4., 2.),
+            &gradient(108., 0., w, 0., &[dim, ink]),
+            t,
+        );
     }
 }
 pub(super) fn loads(f: &Fonts, b: &mut Pixmap, s: &crate::metrics::Snapshot) {

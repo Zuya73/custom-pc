@@ -90,6 +90,9 @@ pub(super) struct Browser {
     preview: Option<wallpaper::Preview>,
     frame: Option<Pixmap>,
     frame_at: Option<Instant>,
+    pub(super) next_frame: Option<Instant>,
+    rendered: Vec<Value>,
+    revision: u64,
 }
 
 fn turn(current: usize, direction: i32, pages: usize) -> usize {
@@ -97,6 +100,18 @@ fn turn(current: usize, direction: i32, pages: usize) -> usize {
 }
 
 impl Browser {
+    pub(super) fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    pub(super) fn thumbnail_key(&self) -> (u64, usize, usize, Option<usize>) {
+        let hovered = match self.hover {
+            Some(Target::Scene(i)) => Some(i),
+            _ => None,
+        };
+        (self.revision, self.grid, self.selected, hovered)
+    }
+
     fn changed(&self) -> bool {
         self.projects
             .get(self.selected)
@@ -126,21 +141,34 @@ impl Browser {
         });
     }
     pub(super) fn animate(&mut self, active: bool) -> bool {
+        self.next_frame = None;
         let Some(p) = self.projects.get(self.selected) else {
             return false;
         };
-        let dt = self.frame_at.map_or(0., |t| t.elapsed().as_secs_f32());
-        let animate = active
-            && crate::motion::animations_enabled()
-            && !(p.scene.active && wallpaper::paused() && !p.edited());
-        if self.frame_at.is_some() && (!animate || dt < 0.05) {
-            return false;
-        }
         let Some(preview) = &mut self.preview else {
             return false;
         };
-        self.frame = preview.frame(&p.draft, dt.min(0.1));
-        self.frame_at = Some(Instant::now());
+        let now = Instant::now();
+        let dt = self.frame_at.map_or(0., |t| (now - t).as_secs_f32());
+        let unchanged = self.frame_at.is_some() && self.rendered == p.draft;
+        let animate = active
+            && crate::motion::animations_enabled()
+            && wallpaper::animated(&p.draft)
+            && !(p.scene.active && wallpaper::paused() && !p.edited());
+        if unchanged {
+            if !animate {
+                return false;
+            }
+            self.next_frame = self.frame_at.map(|t| t + PREVIEW_FRAME);
+            if self.next_frame.is_some_and(|t| now < t) {
+                return false;
+            }
+        }
+        self.next_frame = animate.then_some(now + PREVIEW_FRAME);
+        // Editing must not reset the clock, nor advance paused effects.
+        self.frame = preview.frame(&p.draft, if animate { dt.min(0.1) } else { 0. });
+        self.frame_at = Some(now);
+        self.rendered.clone_from(&p.draft);
         true
     }
     pub(super) fn poll(&mut self) -> bool {
@@ -159,6 +187,12 @@ impl Browser {
             Ok(r) => r,
         };
         self.pending = None;
+        if matches!(
+            reply,
+            Ok(Reply::Library(_) | Reply::Imported(..) | Reply::Disabled | Reply::Applied)
+        ) {
+            self.revision = self.revision.wrapping_add(1);
+        }
         self.status = match reply {
             Err(s) => s,
             Ok(Reply::Disabled) => {
@@ -187,7 +221,6 @@ impl Browser {
             Ok(Reply::Color(i, color)) => {
                 if let Some(rgb) = color {
                     self.projects[self.selected].draft[i] = Value::Color(rgb);
-                    self.frame_at = None;
                 }
                 self.hint()
             }
@@ -295,7 +328,6 @@ impl Browser {
             return false;
         }
         *current = next;
-        self.frame_at = None;
         self.status = self.hint();
         true
     }
@@ -339,7 +371,6 @@ impl Browser {
         if self.pending.is_some() {
             return;
         }
-        self.frame_at = None;
         if t == Reload {
             self.scan();
             return;
@@ -488,7 +519,6 @@ impl Browser {
                         step,
                     } = &mut p.draft[i]
                     {
-                        self.frame_at = None;
                         *current = (*current + f64::from(d) * *step).clamp(*min, *max);
                         self.status = self.hint();
                     } else {

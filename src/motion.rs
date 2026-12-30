@@ -5,6 +5,9 @@ pub fn configure(c: &crate::config::Settings) {
     ANIMATIONS.set(c.animations);
     TIMING.set((c.motion_speed.clamp(50, 200) as f32 / 100., c.motion_curve));
 }
+pub fn scaled(elapsed: f32) -> f32 {
+    elapsed * TIMING.get().0
+}
 pub fn fraction(t: f32) -> f32 {
     let (rate, curve) = TIMING.get();
     let x = (t * rate).clamp(0., 1.);

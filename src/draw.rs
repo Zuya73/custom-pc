@@ -419,32 +419,14 @@ fn temp(n: i32) -> String {
     }
 }
 
-pub(crate) fn meters(
-    b: &mut Pixmap,
-    values: [f32; 3],
-    cfg: &crate::config::Settings,
-    vram: Option<crate::metrics::Memory>,
-) {
-    crate::palette::with_card(cfg, 1, false, || {
-        if card_page(1) == 4 {
-            trends::thermal_head(b);
-            return;
-        }
-        if card_page(1) != 0 {
-            return;
-        }
-        let [a, c, d] = values;
-        trends::bars(
-            b,
-            [
-                a,
-                c,
-                d,
-                crate::metrics::memory_usage(vram).unwrap_or_default() as f32,
-            ],
-            cfg.metric_order,
-            cfg.gauge,
-        )
+pub(crate) fn monitor_page() -> usize {
+    card_page(1)
+}
+pub(crate) fn meters(b: &mut Pixmap, values: [f32; 4], cfg: &crate::config::Settings) {
+    crate::palette::with_card(cfg, 1, false, || match monitor_page() {
+        0 => trends::bars(b, values, cfg.metric_order, cfg.gauge),
+        4 => trends::thermal_head(b),
+        _ => (),
     })
 }
 impl Fonts {

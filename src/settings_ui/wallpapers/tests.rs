@@ -30,6 +30,175 @@ fn center(t: Target) -> (i32, i32) {
     (x + w / 2, y + h / 2)
 }
 
+fn gallery(s: &Settings) -> View {
+    let mut v = View::new(s);
+    v.select(TAB);
+    v.wallpapers = browser(COUNT);
+    for (i, p) in v.wallpapers.projects.iter_mut().enumerate() {
+        let mut photo = Pixmap::new(512, 288).unwrap();
+        for (j, rgba) in photo
+            .data_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            rgba.copy_from_slice(&[j as u8, (j / 512) as u8, (i * 52) as u8, 255]);
+        }
+        Arc::get_mut(&mut p.scene).unwrap().preview = Some(photo);
+    }
+    v.wallpapers.choose(0);
+    v
+}
+
+#[test]
+fn static_photo_has_no_periodic_repaints() {
+    let s = Settings::new(Rect::new(0, 0, 1920, 1080));
+    let mut b = gallery(&s).wallpapers;
+    for i in 1..=3 {
+        b.slide(i, 0);
+    }
+    assert!(!wallpaper::animated(&b.projects[0].draft));
+    assert!(b.animate(true));
+    assert!(b.next_frame.is_none());
+    b.frame_at = Some(Instant::now() - Duration::from_secs(1));
+    assert!(!b.animate(true));
+    assert!(b.slide(1, 960));
+    assert!(b.animate(true));
+    assert!(!b.animate(false));
+}
+
+#[test]
+fn preview_wakeups_stop_on_focus_loss() {
+    let s = Settings::new(Rect::new(0, 0, 1920, 1080));
+    let mut b = gallery(&s).wallpapers;
+    assert!(b.animate(true));
+    if crate::motion::animations_enabled()
+        && wallpaper::animated(&b.projects[0].draft)
+        && !wallpaper::paused()
+    {
+        assert_eq!(b.next_frame, b.frame_at.map(|t| t + PREVIEW_FRAME));
+    }
+    assert!(!b.animate(false));
+    assert!(b.next_frame.is_none());
+}
+#[test]
+fn paused_preview_redraws_only_for_a_new_draft() {
+    let s = Settings::new(Rect::new(0, 0, 1920, 1080));
+    let mut b = gallery(&s).wallpapers;
+    assert!(b.animate(false));
+    assert!(!b.animate(false));
+    assert!(b.next_frame.is_none());
+    let before = b.frame.clone().unwrap();
+    let key = b.thumbnail_key();
+    let (x, y) = center(Target::Prop(4));
+    assert!(b.down(x, y));
+    assert!(b.dragging());
+    assert!(b.motion(x - 100, y, true, true));
+    assert!(b.animate(false));
+    assert_eq!(b.rendered, b.projects[0].draft);
+    assert!(before.data() != b.frame.as_ref().unwrap().data());
+    assert!(!b.motion(x - 100, y, true, true));
+    assert!(!b.animate(false));
+    assert_eq!(b.thumbnail_key(), key);
+    assert!(b.finish_drag(x - 100));
+    assert!(!b.dragging());
+    assert!(!b.animate(false));
+    click(&mut b, Target::Scene(1));
+    assert_ne!(b.thumbnail_key(), key);
+    assert!(b.animate(false));
+}
+
+#[test]
+#[ignore = "renders with local Windows fonts"]
+fn cached_settings_match_fresh_frames() {
+    let mut s = Settings::new(Rect::new(0, 0, 1920, 1080));
+    let f = Fonts::load().unwrap();
+    let mut v = gallery(&s);
+    let check = |v: &mut View, s: &Settings| {
+        let draw = |v: &View| v.draw(s, &f, &rows_for(v.tab, s, 1, 0));
+        let cached = draw(v);
+        v.backdrop = Default::default();
+        let cold = draw(v);
+        assert!(cached.data() == cold.data(), "stale frame on tab {}", v.tab);
+    };
+    check(&mut v, &s);
+    v.wallpapers.hover = Some(Target::Scene(1));
+    check(&mut v, &s);
+    v.wallpapers.choose(1);
+    v.wallpapers.animate(false);
+    check(&mut v, &s);
+    v.wallpapers.slide(2, 810);
+    v.wallpapers.animate(false);
+    check(&mut v, &s);
+    let (tx, rx) = mpsc::channel();
+    v.wallpapers.pending = Some(rx);
+    assert!(tx.send(Ok(Reply::Applied)).is_ok());
+    assert!(v.wallpapers.poll());
+    check(&mut v, &s);
+    v.select(3);
+    check(&mut v, &s);
+    v.hover = Some(Hit::Tab(1));
+    check(&mut v, &s);
+    s.radius = 3;
+    s.accent = 9;
+    crate::palette::preview(&s, || check(&mut v, &s));
+    check(&mut v, &s);
+}
+
+#[test]
+#[ignore = "Release CPU benchmark, synthetic photos, no desktop changes"]
+fn bench_settings_frames() {
+    let area = Rect::new(0, 0, 1920, 1080);
+    let cfg = Settings::new(area);
+    let f = Fonts::load().unwrap();
+    let measure = |name: &str, mut draw: Box<dyn FnMut(i32) -> Pixmap + '_>| {
+        let mut times = Vec::new();
+        for i in 0..110 {
+            let start = Instant::now();
+            let img = std::hint::black_box(draw(i));
+            let us = start.elapsed().as_micros();
+            if i >= 10 {
+                times.push(us);
+            }
+            if i == 109 {
+                let sum: u64 = img.data().iter().map(|&x| u64::from(x)).sum();
+                println!("{name}: checksum {sum}");
+            }
+        }
+        times.sort_unstable();
+        println!("{name}: p50={} us p95={} us", times[49], times[94]);
+    };
+    let mut v = gallery(&cfg);
+    for drag in [false, true] {
+        measure(
+            if drag { "gallery slider" } else { "gallery" },
+            Box::new(|i| {
+                let b = &mut v.wallpapers;
+                if drag {
+                    b.slide(1, 785 + (i * 7) % 360);
+                }
+                b.frame = b
+                    .preview
+                    .as_mut()
+                    .unwrap()
+                    .frame(&b.projects[0].draft, 0.05);
+                v.draw(&cfg, &f, &rows_for(TAB, &cfg, 1, 0))
+            }),
+        );
+    }
+    v.select(3);
+    let mut slider = tools::Slider::begin(&cfg, Action::Height, 0, false).unwrap();
+    measure(
+        "spectrum slider",
+        Box::new(|i| {
+            slider.motion(&cfg, 243 + (i * 18) % 252, area);
+            let s = &slider.draft;
+            crate::palette::preview(s, || v.draw(s, &f, &rows_for(3, s, 1, 0)))
+        }),
+    );
+}
+
 fn click(b: &mut Browser, t: Target) {
     let (x, y) = center(t);
     assert_eq!(b.target(x, y), Some(t));

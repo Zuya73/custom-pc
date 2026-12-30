@@ -303,90 +303,36 @@ impl Host {
             if IsWindowVisible(self.hwnd) == 0 {
                 return false;
             }
-            let front = GetForegroundWindow();
-            if front.is_null()
-                || front == self.desktop.parent
-                || front == GetAncestor(self.desktop.def_view, GA_ROOT)
-                || IsWindowVisible(front) == 0
-                || IsIconic(front) != 0
-            {
+            let mut viewport: RECT = mem::zeroed();
+            if GetWindowRect(self.hwnd, &mut viewport) == 0 {
                 return true;
             }
-            let mut cover: RECT = mem::zeroed();
-            let mut desktop: RECT = mem::zeroed();
-            // Maximized windows leave the taskbar strip uncovered. On a
-            // multi-display desktop keep rendering if another display is visible.
-            if GetWindowRect(front, &mut cover) == 0 || GetWindowRect(self.hwnd, &mut desktop) == 0
-            {
-                return true;
-            }
-            let mut monitor: MONITORINFO = mem::zeroed();
-            monitor.cbSize = mem::size_of::<MONITORINFO>() as u32;
-            if GetMonitorInfoW(
-                MonitorFromWindow(front, MONITOR_DEFAULTTONEAREST),
-                &mut monitor,
-            ) != 0
-            {
-                let full = monitor.rcMonitor;
-                if desktop.left >= full.left
-                    && desktop.top >= full.top
-                    && desktop.right <= full.right
-                    && desktop.bottom <= full.bottom
-                {
-                    if IsZoomed(front) != 0 {
-                        return false;
-                    }
-                    desktop = monitor.rcWork;
-                }
-            }
-            cover.left > desktop.left
-                || cover.top > desktop.top
-                || cover.right < desktop.right
-                || cover.bottom < desktop.bottom
+            let mut scan = Coverage {
+                shell: self.desktop.parent,
+                icons: GetAncestor(self.desktop.def_view, GA_ROOT),
+                all_covered: false,
+            };
+            // rcWork and WindowFromPoint use screen coordinates, including
+            // negative coordinates on monitors to the left of the primary.
+            EnumDisplayMonitors(
+                null_mut(),
+                &viewport,
+                Some(check_monitor),
+                std::ptr::addr_of_mut!(scan) as LPARAM,
+            ) == 0
+                || !scan.all_covered
         }
     }
-
-    pub(super) fn present(&mut self, frame: &Pixmap) -> bool {
-        let (width, height) = self.extent;
-        let (w, h) = (frame.width() as i32, frame.height() as i32);
+    pub(super) fn present_bgra(&mut self, frame: &Pixmap) -> bool {
         unsafe {
             if GetWindowThreadProcessId(self.hwnd, null_mut()) != GetCurrentThreadId() {
                 return false;
             }
-            // Explicit masks let GDI read tiny-skia's top-down opaque RGBA without
-            // allocating a second frame or swizzling every pixel on the CPU.
-            let info = BITMAPV4HEADER {
-                bV4Size: mem::size_of::<BITMAPV4HEADER>() as u32,
-                bV4Width: w,
-                bV4Height: -h,
-                bV4Planes: 1,
-                bV4BitCount: 32,
-                bV4V4Compression: BI_BITFIELDS,
-                bV4RedMask: 0x000000ff,
-                bV4GreenMask: 0x0000ff00,
-                bV4BlueMask: 0x00ff0000,
-                ..mem::zeroed()
-            };
             let dc = GetDC(self.hwnd);
             if dc.is_null() {
                 return false;
             }
-            SetStretchBltMode(dc, COLORONCOLOR);
-            let lines = StretchDIBits(
-                dc,
-                0,
-                0,
-                width as i32,
-                height as i32,
-                0,
-                0,
-                w,
-                h,
-                frame.data().as_ptr().cast(),
-                std::ptr::addr_of!(info).cast(),
-                DIB_RGB_COLORS,
-                SRCCOPY,
-            );
+            let lines = blit(dc, frame, self.extent);
             ReleaseDC(self.hwnd, dc);
             if lines == 0 || lines == GDI_ERROR {
                 return false;
@@ -402,6 +348,117 @@ impl Host {
             true
         }
     }
+}
+
+struct Coverage {
+    shell: HWND,
+    icons: HWND,
+    all_covered: bool,
+}
+
+fn contains(outer: RECT, inner: RECT) -> bool {
+    outer.left <= inner.left
+        && outer.top <= inner.top
+        && outer.right >= inner.right
+        && outer.bottom >= inner.bottom
+}
+
+// A secondary monitor may be covered by an application without keyboard focus.
+// Stop as soon as any work area is visible or a monitor can't be queried.
+unsafe extern "system" fn check_monitor(
+    monitor: HMONITOR,
+    _: HDC,
+    _: *mut RECT,
+    data: LPARAM,
+) -> BOOL {
+    let scan = &mut *(data as *mut Coverage);
+    scan.all_covered = false;
+    let mut info: MONITORINFO = mem::zeroed();
+    info.cbSize = mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(monitor, &mut info) == 0 {
+        return 0;
+    }
+    let area = info.rcWork;
+    let x = area.left + (area.right - area.left) / 2;
+    let y = area.top + (area.bottom - area.top) / 2;
+    for pt in [
+        POINT { x, y },
+        POINT {
+            x: area.left + 16,
+            y,
+        },
+        POINT {
+            x: area.right - 16,
+            y,
+        },
+    ] {
+        let top = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+        if top.is_null()
+            || top == scan.shell
+            || top == scan.icons
+            || IsWindowVisible(top) == 0
+            || IsIconic(top) != 0
+            || GetWindowLongW(top, GWL_EXSTYLE) as u32 & (WS_EX_TRANSPARENT | WS_EX_LAYERED) != 0
+        {
+            continue;
+        }
+        let mut cover: RECT = mem::zeroed();
+        if GetWindowRect(top, &mut cover) != 0 && contains(cover, area) {
+            scan.all_covered = true;
+            return 1;
+        }
+    }
+    0
+}
+
+// Feed opaque, top-down BGRX directly to GDI. RGBA bitfields would force
+// a slow kernel conversion of every pixel even when there is no scaling.
+unsafe fn blit(dc: HDC, frame: &Pixmap, (width, height): (u32, u32)) -> i32 {
+    let (w, h) = (frame.width() as i32, frame.height() as i32);
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..mem::zeroed()
+        },
+        ..mem::zeroed()
+    };
+    if width == w as u32 && height == h as u32 {
+        return SetDIBitsToDevice(
+            dc,
+            0,
+            0,
+            width,
+            height,
+            0,
+            0,
+            0,
+            height,
+            frame.data().as_ptr().cast(),
+            &info,
+            DIB_RGB_COLORS,
+        );
+    }
+    SetStretchBltMode(dc, COLORONCOLOR);
+    StretchDIBits(
+        dc,
+        0,
+        0,
+        width as i32,
+        height as i32,
+        0,
+        0,
+        w,
+        h,
+        frame.data().as_ptr().cast(),
+        &info,
+        DIB_RGB_COLORS,
+        SRCCOPY,
+    )
 }
 impl Drop for Host {
     fn drop(&mut self) {
@@ -421,6 +478,68 @@ impl Drop for Host {
 mod tests {
     use super::*;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    #[test]
+    fn coverage_respects_negative_origins_and_taskbar() {
+        let left = RECT {
+            left: -1920,
+            top: 180,
+            right: 0,
+            bottom: 1212,
+        };
+        let right = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1392,
+        };
+        let maximized = RECT {
+            left: -1928,
+            top: 172,
+            right: 8,
+            bottom: 1220,
+        };
+        assert!(contains(maximized, left));
+        assert!(!contains(maximized, right));
+        assert!(!contains(
+            RECT {
+                right: -1,
+                ..maximized
+            },
+            left
+        ));
+        let across = RECT {
+            left: -1920,
+            ..right
+        };
+        assert!(contains(across, left) && contains(across, right));
+    }
+
+    #[test]
+    fn native_and_stretched_bgrx_keep_orientation_and_channels() {
+        let mut frame = Pixmap::new(4, 4).unwrap();
+        frame.fill(tiny_skia::Color::from_rgba8(37, 15, 25, 255));
+        frame.data_mut()[..4].copy_from_slice(&[172, 91, 13, 255]);
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            assert!(!dc.is_null());
+            let bmp = CreateBitmap(8, 8, 1, 32, null());
+            assert!(!bmp.is_null());
+            let prev = SelectObject(dc, bmp);
+            assert!(!prev.is_null());
+            for size in [4, 8] {
+                assert!(blit(dc, &frame, (size, size)) > 0);
+                assert_eq!(GetPixel(dc, 0, 0), 13 | (91 << 8) | (172 << 16));
+                assert_eq!(
+                    GetPixel(dc, 0, size as i32 - 1),
+                    25 | (15 << 8) | (37 << 16)
+                );
+            }
+            SelectObject(dc, prev);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+        }
+    }
+
     #[test]
     #[ignore = "read-only check of an installed Neon wallpaper"]
     fn installed_wallpaper() {
@@ -456,9 +575,9 @@ mod tests {
         let desktop = host.desktop;
         let hwnd = host.hwnd;
         let mut image = Pixmap::new(1280, 720).unwrap();
-        image.fill(tiny_skia::Color::from_rgba8(25, 15, 37, 255));
+        image.fill(tiny_skia::Color::from_rgba8(37, 15, 25, 255));
         assert!(host.pump());
-        assert!(host.present(&image));
+        assert!(host.present_bgra(&image));
         assert!(host.pump());
         assert!(desktop.behind_icons(hwnd));
         assert_eq!(size(hwnd), Some(host.size()));
@@ -469,7 +588,7 @@ mod tests {
             assert!(!dc.is_null());
             let pixel = GetPixel(dc, 20, 20);
             ReleaseDC(hwnd, dc);
-            assert_eq!(pixel, 25 | (15 << 8) | (37 << 16), "RGBA to COLORREF");
+            assert_eq!(pixel, 25 | (15 << 8) | (37 << 16), "BGRA to COLORREF");
             let styles = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             assert_eq!(
                 styles & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_LAYERED),
@@ -489,6 +608,80 @@ mod tests {
             assert_eq!(IsWindow(hwnd), 0);
             assert_eq!(GetAncestor(list, GA_PARENT), desktop.def_view);
             assert_eq!(pid(desktop.worker), desktop.shell);
+        }
+    }
+    #[test]
+    #[ignore = "CPU timing with an offscreen GDI surface"]
+    fn offscreen() {
+        use super::super::{catalog, effects::Effects, Style};
+        use crate::pacing::{period, Clock};
+        use std::time::Instant;
+        let paced = std::env::var_os("NEON_WALLPAPER_PACING").is_some();
+        let photo = catalog::decode(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("assets/wallpapers/Mazda RX-7.jpg")
+                .as_path(),
+            5120,
+        )
+        .unwrap();
+        for (w, h, extent) in [
+            (2560, 1440, (2560, 1440)),
+            (3840, 1234, (4480, 1440)),
+            (4480, 1440, (4480, 1440)),
+        ] {
+            let style = Style::default();
+            let mut effects = Effects::desktop(&photo, w, h, style.brightness).unwrap();
+            let mut render = Vec::new();
+            let mut full = Vec::new();
+            let mut gaps = Vec::new();
+            let mut clock = Clock::new();
+            let mut previous = Instant::now();
+            unsafe {
+                let dc = CreateCompatibleDC(null_mut());
+                assert!(!dc.is_null());
+                let bmp = CreateBitmap(extent.0 as i32, extent.1 as i32, 1, 32, null());
+                assert!(!bmp.is_null());
+                let prev = SelectObject(dc, bmp);
+                assert!(!prev.is_null());
+                for n in 0..128 {
+                    if paced {
+                        while !clock.due() {
+                            clock.wait();
+                        }
+                    }
+                    let start = Instant::now();
+                    let frame = effects.frame(&style, n as f32 * 0.03);
+                    let rt = start.elapsed();
+                    assert!(blit(dc, frame, extent) > 0);
+                    GdiFlush();
+                    if n >= 8 {
+                        gaps.push(start - previous);
+                        render.push(rt);
+                        full.push(start.elapsed());
+                    }
+                    previous = start;
+                    if paced {
+                        clock.advance(start, period(30), None);
+                    }
+                }
+                SelectObject(dc, prev);
+                DeleteObject(bmp);
+                DeleteDC(dc);
+            }
+            render.sort_unstable();
+            full.sort_unstable();
+            println!(
+                "{w}x{h} to {extent:?}: effects median {:?} p95 {:?}, with GDI median {:?} p95 {:?}",
+                render[60], render[114], full[60], full[114]
+            );
+            if paced {
+                gaps.sort_unstable();
+                println!(
+                    "interval mean {:?} p95 {:?}",
+                    gaps.iter().sum::<Duration>() / 120,
+                    gaps[114]
+                );
+            }
         }
     }
 }

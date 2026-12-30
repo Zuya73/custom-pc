@@ -1,6 +1,7 @@
 //! Single owner for desktop windows. UI submissions wait for a rendered first
 //! frame on a helper thread. No window handle or mutable bitmap crosses threads.
 use super::{catalog, effects::Effects, host::Host, Profile};
+use crate::pacing::{period, Clock};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -73,8 +74,25 @@ struct Desktop {
     host: Host,
     effects: Effects,
     time: f32,
-    last: Instant,
+    last: Option<Instant>,
+    check_at: Instant,
+    visible: bool,
+    clock: Clock,
 }
+
+// Keep the existing 4K pixel budget, independent of how monitors are arranged.
+// In particular a 2560+1920 desktop fits at native resolution without a stretch.
+fn surface_size(w: u32, h: u32) -> (u32, u32) {
+    let scale = ((3840. * 2160.) / (w as f64 * h as f64))
+        .sqrt()
+        .min(16384. / w.max(h) as f64)
+        .min(1.);
+    (
+        (w as f64 * scale).round().max(1.) as u32,
+        (h as f64 * scale).round().max(1.) as u32,
+    )
+}
+
 impl Desktop {
     fn open(profile: &Profile) -> Result<Self, String> {
         let path = profile.path().ok_or("Проверьте имя файла обоев")?;
@@ -85,18 +103,18 @@ impl Desktop {
         if w == 0 || h == 0 {
             return Err("Нет доступного монитора".into());
         }
-        let scale = (3840. / w as f64).min(2160. / h as f64).min(1.);
-        let effects = Effects::new(
-            &source,
-            (w as f64 * scale).round() as u32,
-            (h as f64 * scale).round() as u32,
-        )
-        .ok_or("Недостаточно памяти для обоев")?;
+        let (w, h) = surface_size(w, h);
+        let effects = Effects::desktop(&source, w, h, profile.style.brightness)
+            .ok_or("Недостаточно памяти для обоев")?;
+        drop(source);
         let mut d = Self {
             host,
             effects,
             time: 0.,
-            last: Instant::now(),
+            last: None,
+            check_at: Instant::now(),
+            visible: true,
+            clock: Clock::new(),
         };
         if !d.render(profile) {
             return Err("Ошибка отображения обоев".into());
@@ -105,11 +123,26 @@ impl Desktop {
     }
     fn render(&mut self, profile: &Profile) -> bool {
         let now = Instant::now();
-        self.time +=
-            (now - self.last).as_secs_f32().min(0.08) * f32::from(profile.style.speed) / 100.;
-        self.last = now;
-        self.host
-            .present(self.effects.frame(&profile.style, self.time))
+        if let Some(last) = self.last.replace(now) {
+            self.time +=
+                (now - last).as_secs_f32().min(0.08) * f32::from(profile.style.speed) / 100.;
+        }
+        let presented = self
+            .host
+            .present_bgra(self.effects.frame(&profile.style, self.time));
+        self.clock.advance(now, period(30), None);
+        presented
+    }
+
+    fn animate(&mut self, profile: &Profile, now: Instant) -> bool {
+        if profile.paused || !profile.style.animated() {
+            return false;
+        }
+        if profile.style.auto_pause && now >= self.check_at {
+            self.visible = self.host.visible();
+            self.check_at = now + Duration::from_millis(160);
+        }
+        !profile.style.auto_pause || self.visible
     }
 }
 fn publish(desktop: &Option<Desktop>, profile: &Profile) {
@@ -157,29 +190,25 @@ fn worker(rx: Receiver<Message>) {
         }
         if let Some(d) = &mut desktop {
             let alive = d.host.pump();
-            let animate = alive
-                && !current.paused
-                && current.style.animated()
-                && (!current.style.auto_pause || d.host.visible());
-            delay = if animate {
-                Duration::from_micros(33333)
-            } else {
-                Duration::from_millis(180)
-            };
-            if !alive || (animate && !d.render(&current)) {
+            let animate = alive && d.animate(&current, start);
+            if !alive || (animate && d.clock.due() && !d.render(&current)) {
                 desktop = None;
                 publish(&desktop, &current);
                 retry = Instant::now() + Duration::from_secs(2);
+            } else if animate {
+                // A window message can wake the timer early. Only paint on a
+                // real deadline, and check queued commands on every wakeup.
+                d.clock.wait();
+                delay = Duration::ZERO;
+            } else {
+                d.last = None;
+                delay = Duration::from_millis(180);
             }
         }
         if current.enabled && desktop.is_none() {
             delay = retry.saturating_duration_since(Instant::now());
         }
-        match rx.recv_timeout(
-            delay
-                .saturating_sub(start.elapsed())
-                .max(Duration::from_millis(1)),
-        ) {
+        match rx.recv_timeout(delay) {
             Ok((Action::Quit, tx)) => {
                 drop(desktop.take());
                 publish(&desktop, &current);
@@ -193,4 +222,13 @@ fn worker(rx: Receiver<Message>) {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
+}
+
+#[test]
+fn display_layout_budget() {
+    for (w, h) in [(4480, 1440), (2560, 1440), (1920, 3240), (3840, 2160)] {
+        assert_eq!(surface_size(w, h), (w, h));
+    }
+    assert_eq!(surface_size(7680, 4320), (3840, 2160));
+    assert_eq!(surface_size(65536, 1), (16384, 1));
 }

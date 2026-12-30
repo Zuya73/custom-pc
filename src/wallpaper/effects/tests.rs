@@ -65,6 +65,28 @@ fn effects_are_independent_and_repeatable() {
 }
 
 #[test]
+fn desktop_bgrx_matches_preview_pixel_for_pixel() {
+    let image = source();
+    let mut preview = Effects::new(&image, 191, 107).unwrap();
+    for light in [100, 30, 130] {
+        let s = Style {
+            brightness: light,
+            color: [15, 73, 247],
+            ..Style::default()
+        };
+        let mut desktop = Effects::desktop(&image, 191, 107, light).unwrap();
+        assert!(desktop.source.is_none());
+        for t in [0., 0.63, 847.] {
+            let rgba = preview.frame(&s, t).data().as_chunks::<4>().0;
+            let bgra = desktop.frame(&s, t).data().as_chunks::<4>().0;
+            for (&[r, g, b, a], native) in rgba.iter().zip(bgra) {
+                assert_eq!(*native, [b, g, r, a]);
+            }
+        }
+    }
+}
+
+#[test]
 fn odd_and_single_pixel_dimensions() {
     let image = source();
     let s = Style {

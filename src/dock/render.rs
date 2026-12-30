@@ -194,7 +194,7 @@ impl Dock {
                 None,
             );
         }
-        fit_image(bg, l.bar)
+        bg
     }
     pub fn animate(&mut self, fonts: &Fonts) -> bool {
         self.flyout.effects = self.effects;
@@ -292,9 +292,11 @@ impl Dock {
         }
         if self.dirty || moving {
             let b = self.paint_bar(fonts, if moving { 1. - (1. - k).powi(3) } else { 1. });
-            if !self.bar.upload(r, &b, 255) {
-                self.hide();
-                return false;
+            if let Some(frame) = self.raster.update(b, r) {
+                if !self.bar.upload(r, frame, 255) {
+                    self.hide();
+                    return false;
+                }
             }
             self.dirty = moving;
         }

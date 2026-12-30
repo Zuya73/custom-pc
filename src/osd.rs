@@ -279,9 +279,24 @@ impl Drop for Worker {
     }
 }
 
+fn overlay_progress(initial: f32, elapsed: f32, duration: f32) -> f32 {
+    (initial + crate::motion::scaled(elapsed) / 0.18)
+        .min(crate::motion::scaled(duration - elapsed) / 0.18)
+        .clamp(0., 1.)
+}
+#[test]
+fn volume_steps_reverse_fade_without_flashing() {
+    let fading = overlay_progress(0., 1.54, 1.6);
+    assert!(fading > 0. && fading < 1.);
+    assert_eq!(overlay_progress(fading, 0., 1.6), fading);
+    assert!(overlay_progress(fading, 0.01, 1.6) > fading);
+    assert_eq!(overlay_progress(fading, 0.5, 1.6), 1.);
+    assert_eq!(overlay_progress(fading, 1.6, 1.6), 0.);
+}
 struct Overlay {
     event: Event,
-    shown: Instant,
+    initial_progress: f32,
+    progress: f32,
     changed: Instant,
     rect: Rect,
     alpha: u8,
@@ -296,7 +311,7 @@ impl Overlay {
     fn position(&self, animated: bool) -> f32 {
         if let Event::Volume((level, _)) = self.event {
             let u = if animated {
-                (self.changed.elapsed().as_secs_f32() / 0.075).min(1.)
+                (crate::motion::scaled(self.changed.elapsed().as_secs_f32()) / 0.075).min(1.)
             } else {
                 1.
             };
@@ -354,7 +369,7 @@ impl Osd {
             let now = Instant::now();
             let a = area();
             let rect = Rect::new(a.x + (a.w - 336) / 2, a.y + 28, 336, 76).fit(a);
-            let mut shown = now;
+            let mut initial_progress = 0.;
             let mut from = if let Event::Volume((value, _)) = event {
                 value as f32
             } else {
@@ -362,13 +377,14 @@ impl Osd {
             };
             if let Some(view) = &self.view {
                 if matches!(event, Event::Volume(_)) && matches!(view.event, Event::Volume(_)) {
-                    shown = view.shown;
+                    initial_progress = view.progress;
                     from = view.position(crate::motion::animations_enabled());
                 }
             }
             self.view = Some(Overlay {
                 event,
-                shown,
+                initial_progress,
+                progress: initial_progress,
                 changed: now,
                 from,
                 rect,
@@ -389,27 +405,29 @@ impl Osd {
         }
         let animated = crate::motion::animations_enabled();
         let progress = if animated {
-            (view.shown.elapsed().as_secs_f32().min(duration - elapsed) / 0.18).clamp(0., 1.)
+            overlay_progress(view.initial_progress, elapsed, duration)
         } else {
             1.
         };
+        view.progress = progress;
         let ease = 1. - (1. - progress).powi(3);
         let pos = Rect {
             y: view.rect.y - ((1. - ease) * 12.).round() as i32,
             ..view.rect
         };
         let alpha = (ease * 255.).max(1.) as u8;
-        let pulse = device && animated && elapsed < 0.7;
+        let motion = crate::motion::scaled(elapsed);
+        let pulse = device && animated && motion < 0.7;
         let moving = animated && matches!(view.event,Event::Volume((v,_)) if v as f32!=view.from);
         if dirty || pulse || moving {
             let position = view.position(animated);
-            if elapsed >= 0.075 {
+            if motion >= 0.075 || !animated {
                 view.from = position;
             }
             let img = paint(
                 f,
                 &view.event,
-                if pulse { elapsed / 0.7 } else { 1. },
+                if pulse { motion / 0.7 } else { 1. },
                 position,
             );
             self.layer.upload(pos, &img, alpha);

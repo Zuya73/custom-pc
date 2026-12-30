@@ -79,7 +79,7 @@ struct App {
     wall_pending: Option<mpsc::Receiver<Option<[u8; 3]>>>,
     images: [Option<tiny_skia::Pixmap>; 3],
     fades: [Option<Fade>; 3],
-    usage: [f32; 3],
+    usage: [f32; 4],
     tray: Tray,
     widgets: [Layer; 3],
     extras: crate::extras::Extras,
@@ -160,7 +160,7 @@ impl App {
             wall_pending: None,
             images: Default::default(),
             fades: Default::default(),
-            usage: [0.; 3],
+            usage: [0.; 4],
             tray,
             widgets,
             weather: Weather::new(&cfg.weather_city),
@@ -495,7 +495,11 @@ pub fn run(smoke: bool) -> bool {
                 } else if switching || active || animating || app.shell.tracking() {
                     None
                 } else {
-                    Some(Duration::from_millis(45))
+                    Some(
+                        app.center
+                            .preview_delay()
+                            .unwrap_or(Duration::from_millis(45)),
+                    )
                 };
                 if idle.is_none() {
                     if let Some(prev) = last_animation.replace(frame_start) {

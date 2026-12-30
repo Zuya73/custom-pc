@@ -116,6 +116,7 @@ pub struct Launcher {
     custom: collections::Collections,
     creating: Option<(PathBuf, String)>,
     frame: Instant,
+    hovered_slot: Option<usize>,
     hits: Vec<(Hit, [i32; 4])>,
     dirty: bool,
     loading: bool,
@@ -168,6 +169,7 @@ impl Launcher {
             custom: Default::default(),
             creating: None,
             frame: Instant::now(),
+            hovered_slot: None,
             hits: Vec::new(),
             dirty: true,
             loading: true,
@@ -203,6 +205,7 @@ impl Launcher {
         self.pins = 0;
         self.group = 0;
         self.magnification = [0.; 8];
+        self.hovered_slot = None;
         self.creating = None;
         self.dragging = false;
         self.focus = search;
@@ -254,12 +257,20 @@ impl Launcher {
     }
     pub fn animate(&mut self, mouse: Option<(i32, i32)>, enabled: bool) -> bool {
         let now = Instant::now();
-        let k = 1. - (-24. * now.duration_since(self.frame).as_secs_f32().min(0.025)).exp();
+        let elapsed = now.duration_since(self.frame).as_secs_f32();
         self.frame = now;
         let slot = mouse.and_then(|(x, y)| {
             self.pin(x, y)
                 .map(|_| ((x - 30).max(0) as usize * self.columns / 648).min(self.columns - 1))
         });
+        // Time spent idle before entering a pin is not animation time.
+        let cap = if slot != self.hovered_slot {
+            1. / 120.
+        } else {
+            0.04
+        };
+        self.hovered_slot = slot;
+        let k = 1. - (-24. * crate::motion::scaled(elapsed.min(cap))).exp();
         let mut changed = false;
         for (i, v) in self.magnification.iter_mut().enumerate() {
             let goal = if enabled && slot == Some(i) {

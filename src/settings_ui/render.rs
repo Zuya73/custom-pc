@@ -139,8 +139,46 @@ fn grid_preview(b: &mut Pixmap, f: &Fonts, cfg: &Settings) {
     );
 }
 
+// One immutable background per open settings window. The halo, modal layers,
+// inspector, active controls and live image always go onto a fresh copy.
+#[derive(Default)]
+pub(super) struct Backdrop(std::cell::RefCell<Option<(BackdropKey, Pixmap)>>);
+
+#[derive(PartialEq)]
+struct BackdropKey {
+    font: usize,
+    nav: usize,
+    tab: usize,
+    hover: Option<usize>,
+    radius: f32,
+    accent: u8,
+    colors: [Ink; 6],
+    gradient: Vec<[u8; 3]>,
+    thumbnails: Option<(u64, usize, usize, Option<usize>)>,
+}
+
 impl View {
-    pub(super) fn draw(&self, cfg: &Settings, f: &Fonts, list: &[Row]) -> Pixmap {
+    fn backdrop(&self, cfg: &Settings, f: &Fonts) -> Pixmap {
+        let key = BackdropKey {
+            font: f.semibold.file_hash(),
+            nav: self.nav,
+            tab: self.tab,
+            hover: match self.hover {
+                Some(Hit::Tab(i)) if i != self.tab => Some(i),
+                _ => None,
+            },
+            radius: crate::palette::radius(17.),
+            accent: cfg.accent,
+            colors: [ICE, LILAC, PINK, PALE, MUTED, [38, 23, 56, 255]].map(crate::palette::map),
+            gradient: crate::palette::detail().2,
+            thumbnails: (self.tab == wallpapers::TAB).then(|| self.wallpapers.thumbnail_key()),
+        };
+        let mut slot = self.backdrop.0.borrow_mut();
+        if let Some((old, b)) = &*slot {
+            if old == &key {
+                return b.clone();
+            }
+        }
         let mut b = Pixmap::new(W as u32, H as u32).unwrap();
         let base = round(2., 2., (W - 4) as f32, (H - 4) as f32, 21.);
         fill(
@@ -163,6 +201,15 @@ impl View {
             Transform::identity(),
         );
         self.draw_sidebar(&mut b, f);
+        if self.tab == wallpapers::TAB {
+            self.wallpapers.draw_backdrop(&mut b, f);
+        }
+        *slot = Some((key, b.clone()));
+        b
+    }
+
+    pub(super) fn draw(&self, cfg: &Settings, f: &Fonts, list: &[Row]) -> Pixmap {
+        let mut b = self.backdrop(cfg, f);
         if self.tab == wallpapers::TAB {
             self.wallpapers
                 .draw(&mut b, f, self.hover == Some(Hit::Close));
