@@ -293,6 +293,8 @@ impl Host {
                 DispatchMessageW(&msg);
             }
             GetWindowThreadProcessId(self.hwnd, null_mut()) == GetCurrentThreadId()
+                && GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0
+                && size(self.hwnd) == Some(self.extent)
                 && size(self.desktop.parent) == Some(self.extent)
                 && self.desktop.behind_icons(self.hwnd)
         }
@@ -568,6 +570,61 @@ mod tests {
             );
         }
     }
+    // A window can be fully opaque and correctly placed, yet never reach the
+    // compositor. Sample only exposed desktop points, never application windows.
+    #[test]
+    #[ignore = "read-only check requiring exposed desktop space and active Neon wallpaper"]
+    fn composed_wallpaper() {
+        unsafe {
+            let root = FindWindowW(w!("Progman"), null());
+            let desktop = Desktop::locate(root, pid(GetShellWindow())).unwrap();
+            let list = FindWindowExW(desktop.def_view, null_mut(), w!("SysListView32"), null());
+            let host = FindWindowExW(desktop.parent, null_mut(), CLASS, null());
+            assert!(!list.is_null() && !host.is_null() && desktop.behind_icons(host));
+            let (w, h) = size(host).unwrap();
+            let mut origin = POINT { x: 0, y: 0 };
+            assert_ne!(ClientToScreen(host, &mut origin), 0);
+            let surface = GetDC(host);
+            let screen = GetDC(null_mut());
+            assert!(!surface.is_null() && !screen.is_null());
+            let (mut samples, mut matches, mut nonblack) = (0, 0, 0);
+            for y in (17..h as i32).step_by(101) {
+                for x in (23..w as i32).step_by(131) {
+                    let pt = POINT {
+                        x: origin.x + x,
+                        y: origin.y + y,
+                    };
+                    if WindowFromPoint(pt) != list {
+                        continue;
+                    }
+                    let src = GetPixel(surface, x, y);
+                    let dst = GetPixel(screen, pt.x, pt.y);
+                    if src == CLR_INVALID || dst == CLR_INVALID || WindowFromPoint(pt) != list {
+                        continue;
+                    }
+                    samples += 1;
+                    if src != 0 {
+                        nonblack += 1;
+                    }
+                    if [0, 8, 16]
+                        .iter()
+                        .all(|i| ((src >> i) as u8).abs_diff((dst >> i) as u8) <= 12)
+                    {
+                        matches += 1;
+                    }
+                }
+            }
+            ReleaseDC(null_mut(), screen);
+            ReleaseDC(host, surface);
+            println!("composed wallpaper {matches}/{samples} exposed points match");
+            assert!(samples >= 12, "uncover part of the desktop before testing");
+            assert!(
+                nonblack > 0 && matches * 2 > samples,
+                "wallpaper missing behind icons"
+            );
+        }
+    }
+
     #[test]
     #[ignore = "interactive Windows desktop: briefly shows a test wallpaper behind icons"]
     fn real_desktop_stack() {

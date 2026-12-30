@@ -68,35 +68,39 @@ https://crates.io/crates/crc32fast/1.5.6
   [4] LICENSE-APACHE
   [21] LICENSE-MIT
 
+embed-manifest 1.5.1  |  MIT
+https://crates.io/crates/embed-manifest/1.5.1
+  [22] LICENSE
+
 equivalent 1.0.3  |  Apache-2.0 OR MIT
 https://crates.io/crates/equivalent/1.0.3
   [11] LICENSE-APACHE
-  [22] LICENSE-MIT
+  [23] LICENSE-MIT
 
 fdeflate 0.3.7  |  MIT OR Apache-2.0
 https://crates.io/crates/fdeflate/0.3.7
-  [23] LICENSE-APACHE
-  [24] LICENSE-MIT
+  [24] LICENSE-APACHE
+  [25] LICENSE-MIT
 
 flate2 1.2.0  |  MIT OR Apache-2.0
 https://crates.io/crates/flate2/1.2.0
   [11] LICENSE-APACHE
-  [25] LICENSE-MIT
+  [26] LICENSE-MIT
 
 foldhash 0.1.5  |  Zlib
 https://crates.io/crates/foldhash/0.1.5
-  [26] LICENSE
+  [27] LICENSE
 
 fontdue 0.9.5  |  MIT OR Apache-2.0 OR Zlib
 https://crates.io/crates/fontdue/0.9.5
-  [27] LICENSE-APACHE
-  [28] LICENSE-MIT
-  [29] LICENSE-ZLIB
+  [28] LICENSE-APACHE
+  [29] LICENSE-MIT
+  [30] LICENSE-ZLIB
 
 hashbrown 0.15.5  |  MIT OR Apache-2.0
 https://crates.io/crates/hashbrown/0.15.5
   [11] LICENSE-APACHE
-  [30] LICENSE-MIT
+  [31] LICENSE-MIT
 
 itoa 1.0.19  |  MIT OR Apache-2.0
 https://crates.io/crates/itoa/1.0.19
@@ -105,7 +109,7 @@ https://crates.io/crates/itoa/1.0.19
 
 libm 0.2.16  |  MIT
 https://crates.io/crates/libm/0.2.16
-  [31] LICENSE.txt
+  [32] LICENSE.txt
 
 log 0.4.35  |  MIT OR Apache-2.0
 https://crates.io/crates/log/0.4.35
@@ -120,17 +124,17 @@ https://crates.io/crates/memchr/2.8.4
 
 miniz_oxide 0.8.9  |  MIT OR Zlib OR Apache-2.0
 https://crates.io/crates/miniz_oxide/0.8.9
-  [32] LICENSE
-  [23] LICENSE-APACHE.md
-  [33] LICENSE-MIT.md
-  [34] LICENSE-ZLIB.md
+  [33] LICENSE
+  [24] LICENSE-APACHE.md
+  [34] LICENSE-MIT.md
+  [35] LICENSE-ZLIB.md
 
 miniz_oxide 0.9.1  |  MIT OR Zlib OR Apache-2.0
 https://crates.io/crates/miniz_oxide/0.9.1
-  [32] LICENSE
-  [23] LICENSE-APACHE.md
-  [33] LICENSE-MIT.md
-  [34] LICENSE-ZLIB.md
+  [33] LICENSE
+  [24] LICENSE-APACHE.md
+  [34] LICENSE-MIT.md
+  [35] LICENSE-ZLIB.md
 
 num-complex 0.4.6  |  MIT OR Apache-2.0
 https://crates.io/crates/num-complex/0.4.6
@@ -150,12 +154,12 @@ https://crates.io/crates/num-traits/0.2.19
 png 0.17.16  |  MIT OR Apache-2.0
 https://crates.io/crates/png/0.17.16
   [11] LICENSE-APACHE
-  [35] LICENSE-MIT
+  [36] LICENSE-MIT
 
 primal-check 0.3.4  |  MIT OR Apache-2.0
 https://crates.io/crates/primal-check/0.3.4
   [11] LICENSE-APACHE
-  [36] LICENSE-MIT
+  [37] LICENSE-MIT
 
 proc-macro2 1.0.113  |  MIT OR Apache-2.0
 https://crates.io/crates/proc-macro2/1.0.113
@@ -185,7 +189,7 @@ https://crates.io/crates/regex-syntax/0.8.12
 rustfft 6.4.1  |  MIT OR Apache-2.0
 https://crates.io/crates/rustfft/6.4.1
   [4] LICENSE-APACHE
-  [37] LICENSE-MIT
+  [38] LICENSE-MIT
 
 serde 1.0.230  |  MIT OR Apache-2.0
 https://crates.io/crates/serde/1.0.230
@@ -209,21 +213,21 @@ https://crates.io/crates/serde_json/1.0.157
 
 simd-adler32 0.3.10  |  MIT
 https://crates.io/crates/simd-adler32/0.3.10
-  [38] LICENSE.md
+  [39] LICENSE.md
 
 sirocco 0.4.3  |  MIT OR Apache-2.0
 https://crates.io/crates/sirocco/0.4.3
   [4] LICENSE-APACHE
-  [39] LICENSE-MIT
+  [40] LICENSE-MIT
 
 strength_reduce 0.2.4  |  MIT OR Apache-2.0
 https://crates.io/crates/strength_reduce/0.2.4
   [4] LICENSE-APACHE
-  [37] LICENSE-MIT
+  [38] LICENSE-MIT
 
 strict-num 0.1.1  |  MIT
 https://crates.io/crates/strict-num/0.1.1
-  [40] LICENSE
+  [41] LICENSE
 
 syn 2.0.119  |  MIT OR Apache-2.0
 https://crates.io/crates/syn/2.0.119
@@ -237,76 +241,76 @@ https://crates.io/crates/syn/3.0.12
 
 tiny-skia 0.11.4  |  BSD-3-Clause
 https://crates.io/crates/tiny-skia/0.11.4
-  [41] LICENSE
+  [42] LICENSE
 
 tiny-skia-path 0.11.4  |  BSD-3-Clause
 https://crates.io/crates/tiny-skia-path/0.11.4
-  [41] LICENSE
+  [42] LICENSE
 
 transpose 0.2.3  |  MIT OR Apache-2.0
 https://crates.io/crates/transpose/0.2.3
-  [42] LICENSE-APACHE
-  [43] LICENSE-MIT
+  [43] LICENSE-APACHE
+  [44] LICENSE-MIT
 
 ttf-parser 0.25.1  |  MIT OR Apache-2.0
 https://crates.io/crates/ttf-parser/0.25.1
   [11] LICENSE-APACHE
-  [44] LICENSE-MIT
+  [45] LICENSE-MIT
 
 unicode-ident 1.0.27  |  (MIT OR Apache-2.0) AND Unicode-3.0
 https://crates.io/crates/unicode-ident/1.0.27
   [9] LICENSE-APACHE
   [3] LICENSE-MIT
-  [45] LICENSE-UNICODE
+  [46] LICENSE-UNICODE
 
 windows 0.58.0  |  MIT OR Apache-2.0
 https://crates.io/crates/windows/0.58.0
-  [46] license-apache-2.0
-  [47] license-mit
+  [47] license-apache-2.0
+  [48] license-mit
 
 windows-core 0.58.0  |  MIT OR Apache-2.0
 https://crates.io/crates/windows-core/0.58.0
-  [46] license-apache-2.0
-  [47] license-mit
+  [47] license-apache-2.0
+  [48] license-mit
 
 windows-implement 0.58.0  |  MIT OR Apache-2.0
 https://crates.io/crates/windows-implement/0.58.0
-  [46] license-apache-2.0
-  [47] license-mit
+  [47] license-apache-2.0
+  [48] license-mit
 
 windows-interface 0.58.0  |  MIT OR Apache-2.0
 https://crates.io/crates/windows-interface/0.58.0
-  [46] license-apache-2.0
-  [47] license-mit
+  [47] license-apache-2.0
+  [48] license-mit
 
 windows-result 0.2.0  |  MIT OR Apache-2.0
 https://crates.io/crates/windows-result/0.2.0
-  [46] license-apache-2.0
-  [47] license-mit
+  [47] license-apache-2.0
+  [48] license-mit
 
 windows-strings 0.1.0  |  MIT OR Apache-2.0
 https://crates.io/crates/windows-strings/0.1.0
-  [46] license-apache-2.0
-  [47] license-mit
+  [47] license-apache-2.0
+  [48] license-mit
 
 windows-sys 0.59.0  |  MIT OR Apache-2.0
 https://crates.io/crates/windows-sys/0.59.0
-  [46] license-apache-2.0
-  [47] license-mit
+  [47] license-apache-2.0
+  [48] license-mit
 
 windows-targets 0.52.6  |  MIT OR Apache-2.0
 https://crates.io/crates/windows-targets/0.52.6
-  [46] license-apache-2.0
-  [47] license-mit
+  [47] license-apache-2.0
+  [48] license-mit
 
 windows_x86_64_gnu 0.52.6  |  MIT OR Apache-2.0
 https://crates.io/crates/windows_x86_64_gnu/0.52.6
-  [46] license-apache-2.0
-  [47] license-mit
+  [47] license-apache-2.0
+  [48] license-mit
 
 zlib-rs 0.6.10  |  Zlib
 https://crates.io/crates/zlib-rs/0.6.10
-  [48] LICENSE
+  [49] LICENSE
 
 zmij 1.0.23  |  MIT
 https://crates.io/crates/zmij/1.0.23
@@ -1752,6 +1756,32 @@ SOFTWARE.
 
 ======================== [22] ========================
 
+MIT License
+
+Copyright (c) 2021, 2022, 2025, 2026 Carey Evans
+
+All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+======================== [23] ========================
+
 Copyright (c) 2016--2023
 
 Permission is hereby granted, free of charge, to any
@@ -1778,7 +1808,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-======================== [23] ========================
+======================== [24] ========================
 
 
                                  Apache License
@@ -1958,37 +1988,9 @@ DEALINGS IN THE SOFTWARE.
 
    END OF TERMS AND CONDITIONS
 
-======================== [24] ========================
-
-MIT License
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
 ======================== [25] ========================
 
-Copyright (c) 2014-2026 Alex Crichton
+MIT License
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -2016,6 +2018,34 @@ DEALINGS IN THE SOFTWARE.
 
 ======================== [26] ========================
 
+Copyright (c) 2014-2026 Alex Crichton
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+======================== [27] ========================
+
 Copyright (c) 2024 Orson Peters
 
 This software is provided 'as-is', without any express or implied warranty. In
@@ -2036,7 +2066,7 @@ the following restrictions:
 
 3. This notice may not be removed or altered from any source distribution.
 
-======================== [27] ========================
+======================== [28] ========================
 
                                  Apache License
                            Version 2.0, January 2004
@@ -2215,7 +2245,7 @@ the following restrictions:
 
    END OF TERMS AND CONDITIONS
 
-======================== [28] ========================
+======================== [29] ========================
 
 MIT License
 
@@ -2239,7 +2269,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-======================== [29] ========================
+======================== [30] ========================
 
 Zlib License
 
@@ -2263,7 +2293,7 @@ the following restrictions:
 
 3. This notice may not be removed or altered from any source distribution.
 
-======================== [30] ========================
+======================== [31] ========================
 
 Copyright (c) 2016 Amanieu d'Antras
 
@@ -2291,7 +2321,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-======================== [31] ========================
+======================== [32] ========================
 
 rust-lang/libm as a whole is available for use under the MIT license:
 
@@ -2552,34 +2582,6 @@ have been licensed under extremely permissive terms.
 
 Copyright notices are retained in src/* files where relevant.
 
-======================== [32] ========================
-
-MIT License
-
-Copyright 2013-2014 RAD Game Tools and Valve Software
-Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
-Copyright (c) 2017 Frommi
-Copyright (c) 2017-2024 oyvindln
-
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
 ======================== [33] ========================
 
 MIT License
@@ -2588,6 +2590,7 @@ Copyright 2013-2014 RAD Game Tools and Valve Software
 Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
 Copyright (c) 2017 Frommi
 Copyright (c) 2017-2024 oyvindln
+
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -2609,6 +2612,33 @@ SOFTWARE.
 
 ======================== [34] ========================
 
+MIT License
+
+Copyright 2013-2014 RAD Game Tools and Valve Software
+Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
+Copyright (c) 2017 Frommi
+Copyright (c) 2017-2024 oyvindln
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+======================== [35] ========================
+
 Copyright 2013-2014 RAD Game Tools and Valve Software
 Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
 Copyright (c) 2020 Frommi
@@ -2624,7 +2654,7 @@ Permission is granted to anyone to use this software for any purpose, including 
 
 3. This notice may not be removed or altered from any source distribution.
 
-======================== [35] ========================
+======================== [36] ========================
 
 Copyright (c) 2015 nwin
 
@@ -2652,7 +2682,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-======================== [36] ========================
+======================== [37] ========================
 
 Copyright (c) 2014 Huon Wilson
 
@@ -2680,7 +2710,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-======================== [37] ========================
+======================== [38] ========================
 
 Copyright (c) 2015 The RustFFT Developers
 
@@ -2702,7 +2732,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-======================== [38] ========================
+======================== [39] ========================
 
 MIT License
 
@@ -2726,7 +2756,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-======================== [39] ========================
+======================== [40] ========================
 
 MIT License
 
@@ -2755,7 +2785,7 @@ ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-======================== [40] ========================
+======================== [41] ========================
 
 Copyright (c) 2022 Yevhenii Reizner
 
@@ -2777,7 +2807,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-======================== [41] ========================
+======================== [42] ========================
 
 Copyright (c) 2011 Google Inc. All rights reserved.
 Copyright (c) 2020 Yevhenii Reizner All rights reserved.
@@ -2810,7 +2840,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-======================== [42] ========================
+======================== [43] ========================
 
                               Apache License
                         Version 2.0, January 2004
@@ -3014,7 +3044,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-======================== [43] ========================
+======================== [44] ========================
 
 Copyright (c) 2022 The transpose Developers
 
@@ -3042,7 +3072,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-======================== [44] ========================
+======================== [45] ========================
 
 Copyright (c) 2018 Yevhenii Reizner
 
@@ -3064,7 +3094,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-======================== [45] ========================
+======================== [46] ========================
 
 UNICODE LICENSE V3
 
@@ -3106,7 +3136,7 @@ not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
-======================== [46] ========================
+======================== [47] ========================
 
                                  Apache License
                            Version 2.0, January 2004
@@ -3310,7 +3340,7 @@ authorization of the copyright holder.
    See the License for the specific language governing permissions and
    limitations under the License.
 
-======================== [47] ========================
+======================== [48] ========================
 
     MIT License
 
@@ -3334,7 +3364,7 @@ authorization of the copyright holder.
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE
 
-======================== [48] ========================
+======================== [49] ========================
 
 (C) 2024 Trifecta Tech Foundation
 

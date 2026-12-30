@@ -13,6 +13,10 @@ try {
     $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build"+[char]31+"--remap-path-prefix=$pwd=/neon"
     cargo build --locked --release --bin neon-tokyo
     if ($LASTEXITCODE) { throw 'Release build failed' }
+    if (!('NeonManifestCheck' -as [type])) {
+        Add-Type -Path "$PSScriptRoot\ManifestCheck.cs" -ReferencedAssemblies System.Xml
+    }
+    [NeonManifestCheck]::Verify((Join-Path $pwd 'target\release\neon-tokyo.exe'))
     & "$PSScriptRoot\notices.ps1" -Check
     if (!( 'NeonArt' -as [type])) {
         Add-Type -Path "$PSScriptRoot\Art.cs" -ReferencedAssemblies System.Drawing

@@ -55,6 +55,11 @@ fn cargo_dependency_boundaries() {
         };
         for dependency in package["dependencies"].as_array().unwrap() {
             let dep = dependency["name"].as_str().unwrap();
+            if name == "neon-tokyo" && dep == "embed-manifest" {
+                assert_eq!(dependency["kind"], "build");
+                assert!(!dependency["path"].is_string());
+                continue;
+            }
             if name == "neon-tokyo" && dep == "syn" && dependency["kind"] == "dev" {
                 continue;
             }
