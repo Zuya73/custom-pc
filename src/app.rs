@@ -193,11 +193,13 @@ impl App {
         app.repaint();
         Some(app)
     }
-    fn save(&self) {
+    fn save(&self) -> bool {
         if !self.safe && self.profiles.persistent(&self.cfg).save().is_err() {
             crate::health::record(crate::health::Event::SaveFailed);
             eprintln!("Не удалось сохранить настройки");
+            return false;
         }
+        true
     }
     fn show(&mut self) {
         self.front = Instant::now() + Duration::from_secs(8);
@@ -368,9 +370,7 @@ pub fn run(smoke: bool) -> bool {
             app.dock.animate(&app.fonts);
         }
         app.tray.add();
-        if !smoke && !app.safe {
-            crate::updates::healthy();
-        }
+        let mut startup = crate::updates::Startup::pending();
         'ui: loop {
             // Bound input bursts without starving animation. PeekMessage also
             // dispatches sent messages when the posted queue is empty.
@@ -419,6 +419,15 @@ pub fn run(smoke: bool) -> bool {
                 }
                 if last.elapsed() >= Duration::from_millis(40) {
                     app.tick();
+                    if let Some(check) = &mut startup {
+                        if !app.normal_session || app.widgets.iter().any(|w| IsWindow(w.hwnd) == 0)
+                        {
+                            break 'ui;
+                        }
+                        if check.tick(Instant::now()) {
+                            startup = None;
+                        }
+                    }
                     last = Instant::now();
                 } else if app.cfg.panel_mode == PanelMode::Classic && app.shell.tracking() {
                     app.shell.tick(&app.cfg);

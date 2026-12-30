@@ -3,6 +3,9 @@
 #endif
 
 #ifdef TestRoot
+  #ifdef TestBinary
+    #define AppBinary TestBinary
+  #endif
   #define Dest TestRoot + "\Приложение"
   #define Links TestRoot + "\Меню"
   #define StartupKey "Software\NeonTokyo.SetupTests\" + TestId + "\Startup"
@@ -14,6 +17,9 @@
   #define StartupKey "Software\Microsoft\Windows\CurrentVersion\Run"
   #define MusicKey "Software\Google\Chrome\NativeMessagingHosts\ru.neontokyo.music"
   #define Product "Zuya73.NeonTokyo"
+#endif
+#ifndef AppBinary
+  #define AppBinary "..\target\release\neon-tokyo.exe"
 #endif
 
 [Setup]
@@ -80,7 +86,7 @@ Name: startup; Description: "Запускать Neon Tokyo при входе в 
 [Files]
 Source: "..\assets\wallpapers\Mazda RX-7.jpg"; DestDir: "{app}\Wallpapers"; Flags: onlyifdoesntexist
 Source: "{app}\neon-tokyo.exe"; DestDir: "{app}"; DestName: "neon-tokyo.previous.exe"; Flags: external ignoreversion skipifsourcedoesntexist; Check: IsNeonUpdate
-Source: "..\target\release\neon-tokyo.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#AppBinary}"; DestDir: "{app}"; DestName: "neon-tokyo.exe"; Flags: ignoreversion
 Source: "..\target\art\Neon.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\docs\THIRD_PARTY_NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\docs\Start.html"; DestDir: "{app}"; Flags: ignoreversion
@@ -99,7 +105,6 @@ Root: HKCU; Subkey: "{#StartupKey}"; ValueType: string; ValueName: "NeonTokyoSet
 
 #ifndef TestRoot
 [Run]
-Filename: "{app}\neon-tokyo.exe"; Parameters: "--installed"; WorkingDir: "{app}"; Flags: nowait; Check: IsNeonUpdate
 Filename: "{app}\neon-tokyo.exe"; Parameters: "--installed"; Description: "Запустить Neon Tokyo"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
 #endif
 
@@ -137,6 +142,8 @@ function Plain(Path: String): Boolean;
 begin
   Result := (Attributes(Path) and $400) = 0; // No reparse points
 end;
+
+#include "Health.iss"
 
 function RegisteredHere: Boolean;
 var
@@ -315,6 +322,7 @@ begin
     Result := 'Закройте вкладки прежнего плеера и повторите установку.'
   else if not IsNeonUpdate and WizardIsTaskSelected('startup') and not OfferStartup then
     Result := 'Обнаружена другая запись автозапуска. Установите Neon без автозапуска.';
+  if (Result = '') and WatchUpdate then Result := PrepareRecovery;
 end;
 
 procedure ClearStartup;
@@ -329,8 +337,18 @@ end;
 procedure CurStepChanged(Step: TSetupStep);
 begin
   if Step <> ssPostInstall then exit;
-  CleanupLegacy;
-  if not IsNeonUpdate and not WizardIsTaskSelected('startup') then ClearStartup;
+  if RecoveryArmed then begin
+    try
+      CleanupLegacy;
+      StartUpdatedApp;
+    except
+      Log('Neon update failed: ' + GetExceptionMessage);
+      RecoverUpdate;
+    end;
+  end else begin
+    CleanupLegacy;
+    if not IsNeonUpdate and not WizardIsTaskSelected('startup') then ClearStartup;
+  end;
 end;
 
 procedure CurUninstallStepChanged(Step: TUninstallStep);

@@ -263,10 +263,16 @@ impl App {
         let message = match cmd {
             CheckUpdates | InstallUpdate => {
                 if cmd == CheckUpdates {
-                    self.updater.check();
+                    self.updater.check(self.cfg.auto_update);
                 } else if self.updater.status.can_install {
-                    self.save();
-                    self.updater.install();
+                    if let Err(message) = crate::updates::installed() {
+                        self.updater.status.message = message.into();
+                    } else if !self.save() {
+                        self.updater.status.message =
+                            "Не удалось сохранить настройки. Обновление отложено.".into();
+                    } else {
+                        self.updater.install();
+                    }
                 }
                 self.center.update_status(&self.updater.status);
                 return;

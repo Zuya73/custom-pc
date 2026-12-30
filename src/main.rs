@@ -143,6 +143,10 @@ fn main() {
         return;
     }
     let message = |s: &str| unsafe {
+        // The installer needs the process to exit immediately on a failed launch.
+        if arg == "--update-ready" {
+            return;
+        }
         MessageBoxW(
             null_mut(),
             layer::wide(s).as_ptr(),

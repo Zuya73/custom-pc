@@ -29,6 +29,7 @@ const EXE: &str = "NeonTokyo-Setup-x64.exe";
 const LIMIT: usize = 64 * 1024 * 1024;
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const RETRY_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 struct Http(*mut c_void);
 impl Http {
@@ -271,7 +272,12 @@ fn store(info: &ReleaseInfo, dir: &Path, bytes: &[u8]) -> Result<Verified, Probl
     }
     fs::create_dir_all(dir).map_err(|_| DISK)?;
     let path = dir.join(EXE);
-    let temp = dir.join(format!("setup-{}.part", std::process::id()));
+    // A previous run may have been interrupted and Windows may reuse its PID.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| DISK)?
+        .as_nanos();
+    let temp = dir.join(format!("setup-{}-{stamp}.part", std::process::id()));
     let mut f = File::create_new(&temp).map_err(|_| DISK)?;
     let write = f.write_all(bytes).and_then(|_| f.sync_all());
     drop(f);
@@ -293,30 +299,49 @@ enum Job {
     Check { manual: bool, preload: bool },
     Install(ReleaseInfo),
 }
+enum Preload {
+    Skipped,
+    Cached,
+    Failed(Problem),
+}
 enum Outcome {
     Current,
-    Available(ReleaseInfo, bool),
+    Available(ReleaseInfo, Preload),
     Ready(Verified),
 }
 impl Job {
     fn run(&self) -> Result<Outcome, Problem> {
-        let dir = crate::config::folder();
-        let cache = dir.join("Updates");
-        let latest = latest()?;
+        self.resolve(latest()?, |info| {
+            stage(info, &crate::config::folder().join("Updates"))
+        })
+    }
+    fn resolve(
+        &self,
+        latest: Option<ReleaseInfo>,
+        prepare: impl FnOnce(&ReleaseInfo) -> Result<Verified, Problem>,
+    ) -> Result<Outcome, Problem> {
         match self {
             Self::Check { preload, .. } => {
                 let Some(info) = latest else {
                     return Ok(Outcome::Current);
                 };
-                let cached = *preload && stage(&info, &cache).is_ok();
-                Ok(Outcome::Available(info, cached))
+                // A download failure doesn't invalidate the verified release metadata.
+                let state = if *preload {
+                    match prepare(&info) {
+                        Ok(_) => Preload::Cached,
+                        Err(problem) => Preload::Failed(problem),
+                    }
+                } else {
+                    Preload::Skipped
+                };
+                Ok(Outcome::Available(info, state))
             }
             Self::Install(chosen) => {
                 if latest.as_ref() != Some(chosen) {
                     return Err(RECHECK);
                 }
                 // Inno checks legacy file ownership and locks before replacing anything.
-                Ok(Outcome::Ready(stage(chosen, &cache)?))
+                Ok(Outcome::Ready(prepare(chosen)?))
             }
         }
     }
@@ -327,9 +352,16 @@ pub struct Updater {
     next: Option<Instant>,
     worker: Option<(bool, Receiver<Result<Outcome, Problem>>)>,
     available: Option<ReleaseInfo>,
+    preload_skipped: bool,
     pub status: Status,
 }
 impl Updater {
+    fn due(&self, now: Instant, preload: bool) -> bool {
+        // Enabling preloading after a check should not cost another six hours.
+        // Failures always respect their retry delay.
+        (preload && self.preload_skipped) || self.next.is_none_or(|t| t <= now)
+    }
+
     fn start(&mut self, job: Job) {
         if self.worker.is_some() {
             return;
@@ -349,17 +381,15 @@ impl Updater {
             let _ = tx.send(job.run());
         });
     }
-    pub fn check(&mut self) {
+    pub fn check(&mut self, preload: bool) {
         self.start(Job::Check {
             manual: true,
-            preload: false,
+            preload,
         });
     }
     pub fn install(&mut self) {
         if let Some(info) = &self.available {
             self.start(Job::Install(info.clone()));
-        } else {
-            self.check()
         }
     }
     pub fn tick(&mut self, enabled: bool, preload: bool) -> Option<String> {
@@ -371,27 +401,43 @@ impl Updater {
                 Ok(v) => v,
             };
             let (background, _) = self.worker.take()?;
-            self.next = Some(
-                now + if result.is_err() {
-                    Duration::from_secs(30 * 60)
-                } else {
-                    CHECK_INTERVAL
-                },
+            let retry = matches!(
+                result,
+                Err(_) | Ok(Outcome::Available(_, Preload::Failed(_)))
             );
+            let delay = if retry {
+                RETRY_INTERVAL
+            } else {
+                CHECK_INTERVAL
+            };
+            self.next = enabled.then_some(now + delay);
+            self.preload_skipped = matches!(result, Ok(Outcome::Available(_, Preload::Skipped)));
             let mut note = None;
             let message = match result {
                 Ok(Outcome::Current) => {
                     self.available = None;
                     "Установлена последняя версия".to_owned()
                 }
-                Ok(Outcome::Available(info, cached)) => {
+                Ok(Outcome::Available(info, state)) => {
                     if (enabled || !background) && self.available.as_ref() != Some(&info) {
                         note = Some(format!("Neon {} · Настройки → Обновления", info.tag));
                     }
-                    let message = if cached {
-                        format!("Версия {} загружена", info.tag)
-                    } else {
-                        format!("Доступна версия {}", info.tag)
+                    let message = match state {
+                        Preload::Skipped => format!("Доступна версия {}", info.tag),
+                        Preload::Cached => format!("Версия {} загружена", info.tag),
+                        Preload::Failed(problem) => {
+                            let reason = match problem {
+                                DISK => "Ошибка записи",
+                                VERIFY => "Ошибка SHA-256",
+                                _ => "Сбой загрузки",
+                            };
+                            let retry = if enabled {
+                                " · повтор через 30 мин"
+                            } else {
+                                ""
+                            };
+                            format!("{} · {reason}{retry}", info.tag)
+                        }
                     };
                     self.available = Some(info);
                     message
@@ -423,7 +469,7 @@ impl Updater {
         }
         if !enabled {
             self.next = None;
-        } else if self.next.is_none_or(|t| t <= now) {
+        } else if self.due(now, preload) {
             self.start(Job::Check {
                 manual: false,
                 preload,
@@ -460,29 +506,101 @@ pub fn after_exit() {
 fn ready_event(pid: u32) -> Vec<u16> {
     wide(&format!("Local\\NeonTokyoUpdateReady-{pid}"))
 }
-pub fn healthy() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let mut args = std::env::args().skip(1);
-        if args.next().as_deref() != Some("--update-ready") {
-            return;
-        }
-        let Some(pid) = args.next().and_then(|s| s.parse::<u32>().ok()) else {
-            return;
-        };
-        unsafe {
-            let event = OpenEventW(EVENT_MODIFY_STATE, 0, ready_event(pid).as_ptr());
-            if !event.is_null() {
-                SetEvent(event);
-                CloseHandle(event);
-            }
-        }
-    });
-}
+mod startup;
+pub(crate) use startup::{installed, Startup};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn reply(
+        u: &mut Updater,
+        background: bool,
+        result: Result<Outcome, Problem>,
+    ) -> Option<String> {
+        let (tx, rx) = mpsc::channel();
+        u.worker = Some((background, rx));
+        tx.send(result).ok().unwrap();
+        u.tick(true, false)
+    }
+
+    #[test]
+    fn stable_minor_versions_compare_numerically() {
+        assert!(version("v1.10.0").unwrap() > version("1.9.99").unwrap());
+        let mut doc = serde_json::json!({"tag_name":"v1.10.0","draft":false,"prerelease":false,
+            "assets":[{"name":EXE,"size":12345,"digest":format!("sha256:{}", "ab".repeat(32))}]});
+        let info = ReleaseInfo::asset(serde_json::from_value(doc.clone()).unwrap()).unwrap();
+        assert_eq!(info.tag, "v1.10.0");
+        assert_eq!(info.sha, [0xab; 32]);
+        assert_eq!(
+            inspect(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+            (version(CURRENT).unwrap() < [1, 10, 0]).then_some(info)
+        );
+        doc["tag_name"] = "v999.10.0".into();
+        let file = doc["assets"][0].clone();
+        doc["assets"].as_array_mut().unwrap().push(file);
+        assert_eq!(inspect(&serde_json::to_vec(&doc).unwrap()), Err(INVALID));
+    }
+
+    #[test]
+    fn failed_preload_keeps_offer_and_retries_without_installing() {
+        let info = ReleaseInfo {
+            tag: "v999.0.0".into(),
+            size: 20,
+            sha: [0; 32],
+        };
+        for manual in [true, false] {
+            let mut u = Updater::default();
+            let job = Job::Check {
+                manual,
+                preload: true,
+            };
+            for (i, problem) in [NETWORK, DISK, VERIFY].into_iter().enumerate() {
+                let result = job.resolve(Some(info.clone()), |_| Err(problem));
+                let before = Instant::now();
+                assert_eq!(reply(&mut u, !manual, result).is_some(), i == 0);
+                assert_eq!(u.available.as_ref(), Some(&info));
+                assert!(u.status.can_install && !u.status.busy);
+                assert!(u.status.message.contains(&info.tag));
+                assert!(u.status.message.contains("повтор через 30 мин"));
+                assert!(u.next.unwrap() >= before + Duration::from_secs(1800));
+                assert!(u.next.unwrap() <= Instant::now() + Duration::from_secs(1800));
+                assert!(!u.due(u.next.unwrap() - Duration::from_secs(1), true));
+                assert!(u.due(u.next.unwrap(), true));
+            }
+            let before = Instant::now();
+            let cached = Outcome::Available(info.clone(), Preload::Cached);
+            assert!(reply(&mut u, true, Ok(cached)).is_none());
+            assert!(u.status.message.contains("загружена"));
+            assert!(u.next.unwrap() >= before + CHECK_INTERVAL);
+            assert!(LAUNCH.get().is_none());
+        }
+    }
+
+    #[test]
+    fn no_preload_or_stale_install_never_downloads() {
+        let info = ReleaseInfo {
+            tag: "v999.0.0".into(),
+            size: 20,
+            sha: [0; 32],
+        };
+        let mut u = Updater::default();
+        let check = Job::Check {
+            manual: true,
+            preload: false,
+        };
+        let result = check.resolve(Some(info.clone()), |_| panic!("preload disabled"));
+        assert!(reply(&mut u, false, result).is_some());
+        assert!(u.status.can_install);
+        assert!(!u.due(Instant::now(), false));
+        assert!(u.due(Instant::now(), true));
+        let install = Job::Install(info.clone());
+        let mut replacement = info;
+        replacement.sha[0] = 1;
+        let result = install.resolve(Some(replacement), |_| panic!("release changed"));
+        assert_eq!(reply(&mut u, false, result).as_deref(), Some(RECHECK));
+        assert!(!u.status.can_install && u.available.is_none());
+        assert!(u.next.unwrap() <= Instant::now() + RETRY_INTERVAL);
+    }
     #[test]
     fn digest_uses_windows_sha256() {
         assert_eq!(
@@ -541,17 +659,12 @@ mod tests {
             sha: digest(data).unwrap(),
         };
         let mut u = Updater::default();
-        let reply = |u: &mut Updater, result| {
-            let (tx, rx) = mpsc::channel();
-            u.worker = Some((true, rx));
-            tx.send(result).ok().unwrap();
-            u.tick(true, false)
-        };
-        assert!(reply(&mut u, Ok(Outcome::Available(info.clone(), false))).is_some());
+        let available = |state| Ok(Outcome::Available(info.clone(), state));
+        assert!(reply(&mut u, true, available(Preload::Skipped)).is_some());
         assert!(u.status.can_install && !u.status.busy && u.worker.is_none());
         assert!(u.tick(true, false).is_none() && u.worker.is_none());
-        assert!(reply(&mut u, Ok(Outcome::Available(info.clone(), true))).is_none());
-        assert!(reply(&mut u, Ok(Outcome::Current)).is_none());
+        assert!(reply(&mut u, true, available(Preload::Cached)).is_none());
+        assert!(reply(&mut u, true, Ok(Outcome::Current)).is_none());
         assert!(!u.status.can_install && u.available.is_none());
         assert!(LAUNCH.get().is_none());
         let dir = std::env::temp_dir().join(format!(
