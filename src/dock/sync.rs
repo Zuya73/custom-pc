@@ -79,7 +79,7 @@ impl Dock {
                 self.apps.explorer_changed();
             }
             self.up();
-            self.overflow.hide();
+            self.overflow.reset();
             self.expanded = false;
             self.flight.hide();
             self.hover = None;

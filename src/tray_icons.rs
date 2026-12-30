@@ -14,6 +14,9 @@ impl Drop for Root {
 struct Record {
     tooltip: String,
     stem: String,
+    title: String,
+    product: String,
+    guid: String,
     png: Vec<u8>,
 }
 fn normalize(s: &str) -> String {
@@ -82,7 +85,7 @@ impl Root {
             .map(|b| u16::from_le_bytes(*b))
             .take_while(|w| *w != 0)
             .collect();
-        normalize(&String::from_utf16_lossy(&words))
+        String::from_utf16_lossy(&words)
     }
     fn records(&self) -> Vec<Record> {
         let mut records = Vec::new();
@@ -116,13 +119,24 @@ impl Root {
                 break;
             }
             let tooltip = self.label(&sub, w!("InitialTooltip"));
-            let exe = self.label(&sub, w!("ExecutablePath"));
+            let title = first_line(&tooltip);
+            let tooltip = normalize(&tooltip);
+            let exe = normalize(&self.label(&sub, w!("ExecutablePath")));
+            let product = product_label(&exe);
+            let guid = normalize(&self.label(&sub, w!("IconGuid")));
             let stem = std::path::Path::new(&exe)
                 .file_stem()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string();
-            records.push(Record { tooltip, stem, png });
+            records.push(Record {
+                tooltip,
+                title,
+                stem,
+                product,
+                guid,
+                png,
+            });
         }
         records
     }
@@ -136,8 +150,31 @@ fn valid(png: &[u8]) -> bool {
             .iter()
             .all(|v| (1..=512).contains(&u32::from_be_bytes(*v)))
 }
+fn first_line(s: &str) -> String {
+    normalize(s.lines().next().unwrap_or_default())
+}
+// Prefer the parent app directory over a dotted version folder. Never read an executable.
+fn product_label(exe: &str) -> String {
+    let mut parts = exe.rsplit(['\\', '/']).skip(1);
+    let dir = parts.next().unwrap_or_default();
+    let version = dir.trim_start_matches('v');
+    let name = if version.contains('.')
+        && version
+            .split('.')
+            .all(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+    {
+        parts.next().unwrap_or_default()
+    } else {
+        dir
+    };
+    compact(name)
+}
 fn select<'a>(name: &str, records: &'a [Record]) -> Option<&'a [u8]> {
-    let key = compact(name);
+    let title = first_line(name);
+    let name = normalize(name);
+    let key = compact(&name);
+    let eject = title.starts_with("безопасное извлечение устройств")
+        || title.starts_with("safely remove hardware");
     if key.is_empty() {
         return None;
     }
@@ -145,12 +182,22 @@ fn select<'a>(name: &str, records: &'a [Record]) -> Option<&'a [u8]> {
     let mut candidate = None;
     for r in records {
         let rank = if name == r.tooltip {
-            4
+            6
         } else if key == compact(&r.tooltip) {
-            3
+            5
+        } else if (eject
+            && r.stem == "explorer"
+            && r.guid == "{7820ae78-23e3-4229-82c1-e41cb67d5b9c}")
+            || (title.chars().count() >= 5 && title == r.title)
+        {
+            4
         } else if key == compact(&r.stem) {
+            3
+        } else if key.chars().count() >= 5 && key == r.product {
             2
-        } else if key.chars().count() >= 5 && r.stem.split(['-', '_', ' ']).next() == Some(name) {
+        } else if key.chars().count() >= 5
+            && r.stem.split(['-', '_', ' ']).next() == Some(name.as_str())
+        {
             1
         } else {
             continue;
@@ -173,7 +220,7 @@ pub fn load(names: &[String]) -> Vec<Option<Pixmap>> {
             if name == "neon tokyo" || name.starts_with("neon tokyo ·") {
                 return Some(crate::draw::logo());
             }
-            Pixmap::decode_png(select(&name, &records)?).ok()
+            Pixmap::decode_png(select(s, &records)?).ok()
         })
         .collect()
 }
@@ -184,6 +231,9 @@ mod tests {
     fn ambiguous_and_exact() {
         let rec = |s: &str, t: &str, i: u8| Record {
             tooltip: t.into(),
+            title: first_line(t),
+            product: String::new(),
+            guid: String::new(),
             stem: s.into(),
             png: vec![i],
         };
@@ -194,6 +244,16 @@ mod tests {
         assert_eq!(select("widget one", &rows), Some([1u8].as_slice()));
         assert!(select("wid", &rows).is_none());
         assert!(!valid(b"not png"));
+        let mut active = rec("agent", "shield plus 2.0\nstarting", 4);
+        active.product = product_label(r"C:\apps\example app\1.2.3\agent.exe");
+        rows.push(active);
+        assert_eq!(
+            select("Shield Plus 2.0\nRunning", &rows),
+            Some([4u8].as_slice())
+        );
+        assert_eq!(select("Example App", &rows), Some([4u8].as_slice()));
+        rows.push(rec("other", "shield plus 2.0\npaused", 5));
+        assert!(select("Shield Plus 2.0\nRunning", &rows).is_none());
     }
     #[test]
     #[ignore = "read-only check of user-provided UIA labels against cached tray PNGs"]

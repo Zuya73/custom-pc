@@ -1,71 +1,11 @@
+mod explorer;
+#[cfg(test)]
 use crate::layer::find;
+use explorer::{dispatch, with_icons};
 #[cfg(test)]
 use std::ptr::null_mut;
-use windows::{
-    core::Interface,
-    Win32::{System::Com::*, UI::Accessibility::*},
-};
+use std::sync::{Arc, Weak};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
-
-// Read the XAML bridge directly. The root of a closed flyout exposes no children.
-// Never invoke Explorer's chevron or change the visibility of the Windows tray.
-fn with_icons<T>(action: impl FnOnce(Vec<(String, IUIAutomationElement)>) -> T) -> Option<T> {
-    unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
-        struct Com;
-        impl Drop for Com {
-            fn drop(&mut self) {
-                unsafe { CoUninitialize() }
-            }
-        }
-        let _com = Com;
-        let shell = find("Shell_TrayWnd");
-        let host = find("TopLevelWindowForOverflowXamlIsland");
-        let mut shell_pid = 0;
-        let mut pid = 0;
-        GetWindowThreadProcessId(shell, &mut shell_pid);
-        GetWindowThreadProcessId(host, &mut pid);
-        if pid == 0 || pid != shell_pid {
-            return None;
-        }
-        let u: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-        let condition = u.CreateTrueCondition().ok()?;
-        let mut h = host;
-        for _ in 0..4 {
-            if h.is_null() {
-                break;
-            }
-            let root = u
-                .ElementFromHandle(windows::Win32::Foundation::HWND(h))
-                .ok()?;
-            let items = root.FindAll(TreeScope_Descendants, &condition).ok()?;
-            let mut entries = Vec::new();
-            for i in 0..items.Length().ok()?.min(1024) {
-                let Ok(e) = items.GetElement(i) else { continue };
-                if e.CurrentAutomationId().unwrap_or_default() != "NotifyItemIcon" {
-                    continue;
-                }
-                let name = e.CurrentName().unwrap_or_default().to_string();
-                entries.push((name, e));
-            }
-            if !entries.is_empty() {
-                return Some(action(entries));
-            }
-            h = GetWindow(h, GW_CHILD);
-        }
-        None
-    }
-}
-fn dispatch(e: &IUIAutomationElement, right: bool) -> windows::core::Result<()> {
-    unsafe {
-        if right {
-            e.cast::<IUIAutomationElement3>()?.ShowContextMenu()
-        } else {
-            e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)?
-                .Invoke()
-        }
-    }
-}
 
 use crate::{
     config::Rect,
@@ -86,15 +26,18 @@ struct Entry {
     name: String,
     icon: Option<Pixmap>,
 }
-fn collect() -> Vec<Entry> {
-    let names = with_icons(|items| items.into_iter().map(|(name, _)| name).collect::<Vec<_>>())
-        .unwrap_or_default();
+fn collect(open: Option<&Weak<()>>) -> Option<Vec<Entry>> {
+    let names = with_icons(open, |items| {
+        items.into_iter().map(|(name, _)| name).collect::<Vec<_>>()
+    })?;
     let icons = crate::tray_icons::load(&names);
-    names
-        .into_iter()
-        .zip(icons)
-        .map(|(name, icon)| Entry { name, icon })
-        .collect()
+    Some(
+        names
+            .into_iter()
+            .zip(icons)
+            .map(|(name, icon)| Entry { name, icon })
+            .collect(),
+    )
 }
 const CELL: i32 = 44;
 const PAD: i32 = 10;
@@ -172,7 +115,7 @@ fn paint(f: &Fonts, items: &[Entry], hover: Option<usize>, loading: bool) -> Pix
             if loading {
                 "···"
             } else {
-                "Нет значков"
+                "Трей недоступен"
             },
             (w / 2., h / 2.),
             14.,
@@ -218,12 +161,24 @@ fn paint(f: &Fonts, items: &[Entry], hover: Option<usize>, loading: bool) -> Pix
     }
     b
 }
+struct Pending {
+    rx: Receiver<Option<Vec<Entry>>>,
+    _scope: Arc<()>,
+    started: Instant,
+}
+
+const MAX_STALE: Duration = Duration::from_secs(10);
+fn fresh(last: Option<Instant>, now: Instant) -> bool {
+    last.is_some_and(|t| now.saturating_duration_since(t) < MAX_STALE)
+}
+
 pub struct Popup {
     layer: Layer,
     tip: Layer,
     open: bool,
     entries: Vec<Entry>,
-    loading: Option<Receiver<Vec<Entry>>>,
+    loading: Option<Pending>,
+    last_success: Option<Instant>,
     action: Option<Receiver<bool>>,
     page: usize,
 
@@ -241,6 +196,7 @@ impl Popup {
             open: false,
             entries: vec![],
             loading: None,
+            last_success: None,
             action: None,
             page: 0,
 
@@ -252,6 +208,10 @@ impl Popup {
         }
     }
     #[cfg(test)]
+    pub fn has_entries(&self) -> bool {
+        !self.items().is_empty()
+    }
+    #[cfg(test)]
     pub fn on_screen(&self) -> bool {
         visible(self.layer.hwnd)
     }
@@ -261,8 +221,15 @@ impl Popup {
     pub fn visible(&self) -> bool {
         self.open
     }
+    pub fn reset(&mut self) {
+        self.hide();
+        self.entries.clear();
+        self.last_success = None;
+        self.action = None;
+    }
     pub fn hide(&mut self) {
         self.open = false;
+        self.loading = None;
         self.pressed = None;
         self.hover = None;
         self.page = 0;
@@ -274,21 +241,32 @@ impl Popup {
             self.hide();
             return;
         }
+        if !fresh(self.last_success, Instant::now()) {
+            self.entries.clear();
+        }
         self.open = true;
         self.since = Instant::now();
 
         self.dirty = true;
-        self.fetch()
+        self.fetch(true)
     }
-    fn fetch(&mut self) {
+    fn fetch(&mut self, open: bool) {
         if self.loading.is_some() {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        self.loading = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(collect());
+        let scope = Arc::new(());
+        let request = open.then(|| Arc::downgrade(&scope));
+        self.loading = Some(Pending {
+            rx,
+            _scope: scope,
+            started: Instant::now(),
         });
+        let _ = std::thread::Builder::new()
+            .name("neon-tray".into())
+            .spawn(move || {
+                let _ = tx.send(collect(request.as_ref()));
+            });
     }
     fn items(&self) -> &[Entry] {
         let start = (self.page * PAGE).min(self.entries.len());
@@ -343,7 +321,7 @@ impl Popup {
         self.action = Some(rx);
         std::thread::spawn(move || {
             // Revalidate the item before forwarding a click, even if an app just exited.
-            let result = with_icons(|entries| {
+            let result = with_icons(None, |entries| {
                 let Some((name, element)) = entries.get(idx) else {
                     return false;
                 };
@@ -394,22 +372,32 @@ impl Popup {
         {
             self.pressed = None;
         }
-        if let Some(rx) = self.loading.as_ref().filter(|_| self.pressed.is_none()) {
-            if let Some(entries) = match rx.try_recv() {
+        if let Some(request) = self.loading.as_ref().filter(|_| self.pressed.is_none()) {
+            if let Some(result) = match request.rx.try_recv() {
                 Ok(v) => Some(v),
-                Err(mpsc::TryRecvError::Disconnected) => Some(Vec::new()),
+                Err(mpsc::TryRecvError::Disconnected) => Some(None),
+                Err(mpsc::TryRecvError::Empty)
+                    if request.started.elapsed() >= Duration::from_secs(3) =>
+                {
+                    Some(None)
+                }
                 Err(mpsc::TryRecvError::Empty) => None,
             } {
                 self.loading = None;
-                self.refresh =
-                    Instant::now() + Duration::from_secs(if entries.is_empty() { 1 } else { 3 });
-                self.page = self.page.min(entries.len().saturating_sub(1) / PAGE);
-                self.entries = entries;
+                let now = Instant::now();
+                self.refresh = now + Duration::from_secs(if result.is_some() { 3 } else { 1 });
+                if let Some(entries) = result {
+                    self.last_success = Some(now);
+                    self.entries = entries;
+                } else if !fresh(self.last_success, now) {
+                    self.entries.clear();
+                }
+                self.page = self.page.min(self.entries.len().saturating_sub(1) / PAGE);
                 self.dirty = true;
                 self.tip.hide();
             }
         } else if Instant::now() >= self.refresh {
-            self.fetch()
+            self.fetch(false)
         }
         if self.loading.is_some()
             && self.entries.is_empty()
@@ -580,6 +568,37 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "interactive shell, initialize Explorer on first explicit tray open"]
+    fn first_open() {
+        if std::env::var_os("NEON_TEST_OVERFLOW").is_none() {
+            return;
+        }
+        let host = || find("TopLevelWindowForOverflowXamlIsland");
+        let cold = host().is_null();
+        let scope = Arc::new(());
+        let start = Instant::now();
+        let entries =
+            collect(Some(&Arc::downgrade(&scope))).expect("first open should populate the tray");
+        println!(
+            "cold={cold} entries={} in {:?}",
+            entries.len(),
+            start.elapsed()
+        );
+        assert!(!entries.is_empty());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!visible(host()));
+        let again = collect(None).expect("tray readable after dismissal");
+        assert!(!again.is_empty());
+        assert!(!visible(host()));
+    }
+    #[test]
+    fn cache_expiry() {
+        let t = Instant::now();
+        assert!(!fresh(None, t));
+        assert!(fresh(Some(t), t + Duration::from_secs(3)));
+        assert!(!fresh(Some(t), t + MAX_STALE));
+    }
+    #[test]
     fn targets_match_centers() {
         for n in 1..=PAGE {
             let grid = Grid::new(n);
@@ -612,7 +631,7 @@ mod tests {
         let Some(dir) = std::env::var_os("NEON_PREVIEW_DIR") else {
             return;
         };
-        let entries = collect();
+        let entries = collect(None).expect("no readable Explorer tray");
         println!(
             "{} tray items, {} images",
             entries.len(),

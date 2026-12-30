@@ -433,6 +433,12 @@ fn live_dock() {
         }
         assert_eq!(d.overflow.visible(), open);
         assert_eq!(d.overflow.on_screen(), open);
+        if open {
+            assert!(
+                d.overflow.has_entries(),
+                "visible tray must contain live items"
+            );
+        }
     }
     for _ in 0..20 {
         d.click(d.bar.hwnd, point(l.tray + 26), &fonts);
