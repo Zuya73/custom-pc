@@ -34,6 +34,35 @@ fn card(w: i32, h: i32) -> Pixmap {
 fn inside(r: Rect, p: POINT) -> bool {
     p.x >= r.x && p.x < r.right() && p.y >= r.y && p.y < r.bottom()
 }
+fn language_position(
+    c: &Settings,
+    full: Rect,
+    caret: impl FnOnce() -> Option<Rect>,
+) -> Option<Rect> {
+    // Some applications do not expose a system caret. Only fall back to the
+    // full badge if its own setting is enabled.
+    c.caret_osd
+        .then(caret)
+        .flatten()
+        .or_else(|| c.language_osd.then_some(full))
+}
+#[test]
+fn caret_only_never_opens_the_disabled_language_banner() {
+    let full = Rect::new(0, 0, 252, 52);
+    let small = Rect::new(50, 50, 60, 34);
+    let mut c = Settings::new(Rect::new(0, 0, 1920, 1080));
+    c.language_osd = false;
+    c.caret_osd = false;
+    assert_eq!(
+        language_position(&c, full, || panic!("caret disabled")),
+        None
+    );
+    c.caret_osd = true;
+    assert_eq!(language_position(&c, full, || None), None);
+    assert_eq!(language_position(&c, full, || Some(small)), Some(small));
+    c.language_osd = true;
+    assert_eq!(language_position(&c, full, || None), Some(full));
+}
 impl Indicators {
     pub fn tick(&mut self, c: &Settings, f: &Fonts, paused: bool) {
         if paused || c.panel_mode != PanelMode::Custom {
@@ -61,7 +90,8 @@ impl Indicators {
         let Some((old, lang)) = self.previous.replace((caps, locale)) else {
             return;
         };
-        let (key, title) = if caps != old && c.caps_osd {
+        let caps_changed = caps != old && c.caps_osd;
+        let (key, title) = if caps_changed {
             (
                 "Aa".to_owned(),
                 if caps {
@@ -86,42 +116,35 @@ impl Indicators {
             return;
         };
         let a = layer::work_for(layer::bounds(fg).unwrap_or_default());
-        let r = Rect::new(a.x + (a.w - 252) / 2, a.y + 110, 252, 52).fit(a);
-        let mut b = card(252, 52);
-        draw::fill(
-            &mut b,
-            &draw::round(12., 9., 48., 34., 10.),
-            &draw::solid([123, 91, 177, 106]),
-            Transform::identity(),
-        );
-        draw::text(&mut b, &f.semibold, &key, (36., 25.), 16., 0., draw::LILAC);
-        draw::text(
-            &mut b,
-            &f.semibold,
-            title,
-            (149., 25.),
-            15.,
-            0.,
-            draw::WHITE,
-        );
-        let (r, b) = if let Some(at) = (c.caret_osd && title == "Язык ввода")
-            .then(|| caret_rect(thread, a))
-            .flatten()
-        {
-            let mut small = card(60, 34);
+        let full = Rect::new(a.x + (a.w - 252) / 2, a.y + 110, 252, 52).fit(a);
+        let r = if caps_changed {
+            full
+        } else if let Some(at) = language_position(c, full, || caret_rect(thread, a)) {
+            at
+        } else {
+            return;
+        };
+        let mut b = card(r.w, r.h);
+        if r == full {
+            draw::fill(
+                &mut b,
+                &draw::round(12., 9., 48., 34., 10.),
+                &draw::solid([123, 91, 177, 106]),
+                Transform::identity(),
+            );
+            draw::text(&mut b, &f.semibold, &key, (36., 25.), 16., 0., draw::LILAC);
             draw::text(
-                &mut small,
+                &mut b,
                 &f.semibold,
-                &key,
-                (30., 16.),
+                title,
+                (149., 25.),
                 15.,
                 0.,
-                draw::LILAC,
+                draw::WHITE,
             );
-            (at, small)
         } else {
-            (r, b)
-        };
+            draw::text(&mut b, &f.semibold, &key, (30., 16.), 15., 0., draw::LILAC);
+        }
         let l = self
             .badge
             .get_or_insert_with(|| Layer::new("Neon · Ввод", false));

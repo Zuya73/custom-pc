@@ -304,7 +304,7 @@ impl Sample<'_> {
         );
         self.rect([24., 14., 364., 30.], 14., &[DARK]);
         self.icon(42., 29., 18., 1);
-        self.label(155., 29., "Поиск приложений   /команда", 12., PALE);
+        self.label(75., 29., "Поиск", 12., PALE);
         if self.c.start_history {
             self.label(335., 29., "Недавние", 12., LILAC);
         }

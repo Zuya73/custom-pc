@@ -82,14 +82,7 @@ impl Launcher {
         );
         stroke(b, &[(53., 51.), (58., 56.)], PINK);
         if self.query.is_empty() {
-            label(
-                b,
-                fonts,
-                "Приложения, 15 км в м, 100 USD в RUB или /команда",
-                (73, 47, 520),
-                16.,
-                MUTED,
-            );
+            label(b, fonts, "Поиск", (73, 47, 520), 16., MUTED);
             let ink = if hit(Hit::Close, [626, 27, 45, 41]) {
                 PINK
             } else {
