@@ -352,6 +352,7 @@ pub struct Updater {
     next: Option<Instant>,
     worker: Option<(bool, Receiver<Result<Outcome, Problem>>)>,
     available: Option<ReleaseInfo>,
+    announced: bool,
     preload_skipped: bool,
     pub status: Status,
 }
@@ -392,7 +393,16 @@ impl Updater {
             self.start(Job::Install(info.clone()));
         }
     }
-    pub fn tick(&mut self, enabled: bool, preload: bool) -> Option<String> {
+    fn offer_notice(&mut self, visible: bool) -> Option<String> {
+        if self.announced || !visible {
+            return None;
+        }
+        let info = self.available.as_ref()?;
+        self.announced = true;
+        Some(format!("Neon {} · Настройки → Обновления", info.tag))
+    }
+
+    pub fn tick(&mut self, enabled: bool, preload: bool, visible: bool) -> Option<String> {
         let now = Instant::now();
         if let Some((_, rx)) = &self.worker {
             let result = match rx.try_recv() {
@@ -419,8 +429,8 @@ impl Updater {
                     "Установлена последняя версия".to_owned()
                 }
                 Ok(Outcome::Available(info, state)) => {
-                    if (enabled || !background) && self.available.as_ref() != Some(&info) {
-                        note = Some(format!("Neon {} · Настройки → Обновления", info.tag));
+                    if self.available.as_ref() != Some(&info) {
+                        self.announced = false;
                     }
                     let message = match state {
                         Preload::Skipped => format!("Доступна версия {}", info.tag),
@@ -440,6 +450,7 @@ impl Updater {
                         }
                     };
                     self.available = Some(info);
+                    note = self.offer_notice(visible && (enabled || !background));
                     message
                 }
                 Ok(Outcome::Ready(file)) => {
@@ -474,6 +485,10 @@ impl Updater {
                 manual: false,
                 preload,
             });
+        } else {
+            // A release found during fullscreen or a quiet scene still needs
+            // its first notification once the desktop is visible again.
+            return self.offer_notice(visible);
         }
         None
     }
@@ -520,7 +535,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         u.worker = Some((background, rx));
         tx.send(result).ok().unwrap();
-        u.tick(true, false)
+        u.tick(true, false, true)
     }
 
     #[test]
@@ -662,7 +677,7 @@ mod tests {
         let available = |state| Ok(Outcome::Available(info.clone(), state));
         assert!(reply(&mut u, true, available(Preload::Skipped)).is_some());
         assert!(u.status.can_install && !u.status.busy && u.worker.is_none());
-        assert!(u.tick(true, false).is_none() && u.worker.is_none());
+        assert!(u.tick(true, false, true).is_none() && u.worker.is_none());
         assert!(reply(&mut u, true, available(Preload::Cached)).is_none());
         assert!(reply(&mut u, true, Ok(Outcome::Current)).is_none());
         assert!(!u.status.can_install && u.available.is_none());
@@ -706,8 +721,54 @@ mod tests {
         println!("{} validated {} bytes", info.tag, data.len());
     }
     #[test]
+    fn disabled_background_result_does_not_swallow_next_notification() {
+        let mut u = Updater::default();
+        let available = || {
+            Ok(Outcome::Available(
+                ReleaseInfo {
+                    tag: "v999.0.0".into(),
+                    size: 20,
+                    sha: [0; 32],
+                },
+                Preload::Skipped,
+            ))
+        };
+        let (tx, rx) = mpsc::channel();
+        u.worker = Some((true, rx));
+        tx.send(available()).ok().unwrap();
+        assert!(u.tick(false, false, true).is_none());
+        assert!(reply(&mut u, true, available()).is_some());
+        assert!(reply(&mut u, true, available()).is_none());
+    }
+
+    #[test]
+    fn offer_waits_for_desktop_and_is_cancelled_if_withdrawn() {
+        for withdrawn in [false, true] {
+            let mut u = Updater::default();
+            let (tx, rx) = mpsc::channel();
+            u.worker = Some((true, rx));
+            let info = ReleaseInfo {
+                tag: "v999.0.0".into(),
+                size: 20,
+                sha: [0; 32],
+            };
+            tx.send(Ok(Outcome::Available(info, Preload::Cached)))
+                .ok()
+                .unwrap();
+            assert!(u.tick(true, false, false).is_none());
+            assert!(u.status.can_install);
+            assert!(u.tick(true, false, false).is_none());
+            if withdrawn {
+                assert!(reply(&mut u, true, Ok(Outcome::Current)).is_none());
+            }
+            assert_eq!(u.tick(true, false, true).is_some(), !withdrawn);
+            assert!(u.tick(true, false, true).is_none());
+        }
+    }
+
+    #[test]
     fn disabled_updater_does_not_make_requests() {
         let mut u = Updater::default();
-        assert!(u.tick(false, false).is_none() && u.worker.is_none());
+        assert!(u.tick(false, false, true).is_none() && u.worker.is_none());
     }
 }

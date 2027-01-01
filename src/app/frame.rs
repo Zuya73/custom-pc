@@ -115,12 +115,6 @@ impl App {
         if let Some(msg) = self.shelf.tick(&self.fonts) {
             self.notify(msg);
         }
-        if let Some(msg) = self.updater.tick(
-            self.normal_session && self.cfg.release_notifications,
-            self.cfg.auto_update,
-        ) {
-            self.notify(&msg)
-        }
         let current = area();
         if self.area != current {
             self.center.reposition();
@@ -138,7 +132,6 @@ impl App {
         if self.weather.error == Some(Failure::City) && self.weather.error != last_error {
             self.notify("Город не найден · вставьте ссылку на прогноз");
         }
-        self.center.update_status(&self.updater.status);
         self.center.diagnostics(
             [self.stats.cpu_c, self.stats.gpu_c, self.stats.ram_c],
             self.stats.cpu_source,
@@ -162,6 +155,14 @@ impl App {
             self.shelf.close();
         }
         self.fullscreen_focus = fullscreen.focused;
+        if let Some(msg) = self.updater.tick(
+            self.normal_session && self.cfg.release_notifications,
+            self.cfg.auto_update,
+            self.cfg.notifications && !self.paused && !fullscreen.focused,
+        ) {
+            self.notify(&msg)
+        }
+        self.center.update_status(&self.updater.status);
         if self.normal_session {
             self.workspace.sync(&self.cfg, paused);
             self.files.tick(
