@@ -17,6 +17,28 @@ const NETWORKS: &str = "ms-availablenetworks:";
 type Networks = Result<Vec<Network>, &'static str>;
 type Change = Receiver<Result<(), &'static str>>;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Link {
+    ethernet: Option<u64>,
+    gateway: Option<Option<u32>>,
+}
+impl Link {
+    fn caption(self) -> String {
+        let link = match self.ethernet {
+            Some(0) => "Кабель отключён".into(),
+            Some(1) => "Ethernet".into(),
+            Some(n) => format!("Ethernet  {n} Мбит/с"),
+            None => "Сеть".into(),
+        };
+        match self.gateway {
+            None => link,
+            Some(None) => format!("{link}  ·  Шлюз без ответа"),
+            Some(Some(0)) => format!("{link}  ·  Шлюз <1 мс"),
+            Some(Some(ms)) => format!("{link}  ·  Шлюз {ms} мс"),
+        }
+    }
+}
+
 pub(super) fn pair() {
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut buf = [0u16; 512];
@@ -97,9 +119,8 @@ pub(super) struct Quick {
     radios: Option<[State; 2]>,
     reading: Option<Receiver<[State; 2]>>,
     next: Option<Instant>,
-    link: Option<Receiver<(Option<u64>, Option<u32>)>>,
-    ethernet: Option<u64>,
-    latency: Option<u32>,
+    link: Option<Receiver<Link>>,
+    status: Link,
     power: Option<(usize, bool, Change)>,
     motion: Option<(usize, bool, Instant)>,
     message: Option<(&'static str, Instant)>,
@@ -160,13 +181,14 @@ impl Quick {
         self.close();
         self.mic.open();
         self.reading = None;
-        self.link = None;
         self.radios = None;
         self.next = None;
         self.refresh();
     }
     pub(super) fn close(&mut self) {
         self.mic.press(false);
+        self.link = None;
+        self.status = Link::default();
         self.wifi = false;
         self.rows.clear();
         self.page = 0;
@@ -192,11 +214,9 @@ impl Quick {
             self.reading = Some(radios::read_async());
         }
         if !self.wifi && self.link.is_none() {
-            self.link = Some(worker(|| {
-                (
-                    crate::connections::ethernet(),
-                    crate::connections::gateway(),
-                )
+            self.link = Some(worker(|| Link {
+                ethernet: crate::connections::ethernet(),
+                gateway: crate::connections::probe().map(|(_, ms)| ms),
             }));
         }
         self.next = Some(Instant::now() + Duration::from_secs(4));
@@ -210,7 +230,7 @@ impl Quick {
     fn notice(&mut self, text: &'static str) {
         self.message = Some((text, Instant::now()))
     }
-    fn fetch(&mut self) {
+    fn fetch(&mut self, list: fn() -> Networks) {
         if self.radios.is_none() || self.fetching.is_some() || self.blocked() {
             return;
         }
@@ -221,7 +241,7 @@ impl Quick {
             self.next = None;
             return;
         }
-        self.fetching = Some(worker(wifi::list));
+        self.fetching = Some(worker(list));
     }
     fn switch(&mut self, i: usize) -> Task {
         if self.blocked() {
@@ -255,6 +275,9 @@ impl Quick {
         self.page = self.page.min(self.pages() - 1);
     }
     pub(super) fn tick(&mut self) -> bool {
+        self.tick_with(wifi::list)
+    }
+    fn tick_with(&mut self, list: fn() -> Networks) -> bool {
         let mut dirty = !self.wifi && self.mic.tick();
         // After sleep discard stale network rows, even if the radio is still on.
         if self.next.is_some_and(|due| {
@@ -267,6 +290,7 @@ impl Quick {
             self.reading = None;
             self.radios = None;
             self.link = None;
+            self.status = Link::default();
             self.page = 0;
             self.error = None;
             dirty = true;
@@ -286,19 +310,19 @@ impl Quick {
             dirty |= old != Some(states);
             if self.wifi && old.map(|a| a[0]) != Some(states[0]) {
                 if matches!(states[0], State::On | State::Unknown) {
-                    self.fetch()
+                    self.fetch(list)
                 } else {
                     self.fetching = None;
                     self.rows.clear();
                     self.selected = None;
+                    self.page = 0;
                     self.error = None
                 }
             }
         }
-        if let Some((link, latency)) = reply(&mut self.link, || (None, None)) {
-            dirty |= (self.ethernet, self.latency) != (link, latency);
-            self.ethernet = link;
-            self.latency = latency;
+        if let Some(status) = reply(&mut self.link, Link::default) {
+            dirty |= self.status != status;
+            self.status = status;
         }
         if let Some((i, on, rx)) = &self.power {
             let (i, on) = (*i, *on);
@@ -313,12 +337,15 @@ impl Quick {
                         if crate::motion::animations_enabled() {
                             self.motion = Some((i, on, Instant::now()))
                         }
-                        if self.wifi && i == 0 && on {
-                            self.fetch()
-                        }
                     }
                     Ok(Err(e)) => self.notice(e),
                     _ => self.notice("Не удалось переключить радио"),
+                }
+                // Opening Wi-Fi while a switch is pending defers discovery.
+                // A Bluetooth change or denied toggle won't change Wi-Fi's
+                // reported state, so waiting for a state edge would stall.
+                if self.wifi {
+                    self.fetch(list);
                 }
                 dirty = true;
             }
@@ -335,7 +362,14 @@ impl Quick {
                 .map_or_else(|e| *e, |_| "Состояние сети обновлено");
             if self.wifi && !matches!(self.state(0), State::Off | State::Disabled | State::Missing)
             {
-                self.result(out)
+                // A failed command is not a failure to enumerate networks.
+                // When returning to a reopened page the reply may also be
+                // from an earlier visit. Request current rows in both cases.
+                if out.is_err() || self.selected.is_none() {
+                    self.fetch(list);
+                } else {
+                    self.result(out)
+                }
             }
             self.notice(msg);
             dirty = true;
@@ -378,7 +412,7 @@ impl Quick {
                 self.wifi = true;
                 self.message = None;
                 if self.radios.is_some() && self.power.is_none() {
-                    self.fetch()
+                    self.fetch(wifi::list)
                 }
             }
             Some(Hit::Details(1)) => return Task::Back(system::BLUETOOTH),
@@ -407,7 +441,7 @@ impl Quick {
             Some(Hit::Refresh) => {
                 self.next = None;
                 self.message = None;
-                self.fetch()
+                self.fetch(wifi::list)
             }
             Some(Hit::Prev) => {
                 self.scroll(true);
@@ -685,19 +719,7 @@ impl Quick {
         if let Some(msg) = self.mic.message().or_else(|| self.message.map(|p| p.0)) {
             label(b, f, msg, (19, 366, 318), 12.5, PINK);
         } else {
-            let link = match self.ethernet {
-                Some(0) => "Кабель отключён".into(),
-                Some(1) => "Ethernet".into(),
-                Some(n) => format!("Ethernet  {n} Мбит/с"),
-                None => "Сеть".into(),
-            };
-            let msg = match self.latency {
-                None => link,
-                Some(ms) => format!(
-                    "{link}    ·    Шлюз {} мс",
-                    if ms == 0 { "<1".into() } else { ms.to_string() }
-                ),
-            };
+            let msg = self.status.caption();
             text(b, &f.semibold, &msg, (178., 365.), 12.5, 0., PALE)
         }
     }
@@ -798,12 +820,16 @@ impl Quick {
         if self.rows.is_empty() {
             circle(b, 178., 137., 26., [182, 140, 246, 39], T);
             glyph(b, 0, 178., 137., LILAC);
-            let title = if self.power.is_some() {
+            let title = if self.power.as_ref().is_some_and(|p| p.0 == 1) {
+                "Переключение Bluetooth…"
+            } else if self.power.is_some() {
                 "Переключение Wi-Fi…"
+            } else if self.changing.is_some() {
+                "Проверяю подключение…"
             } else if self.fetching.is_some() || self.radios.is_none() {
                 "Получаю список сетей…"
             } else if self.error.is_some() {
-                "Нет доступа к списку"
+                "Список сетей недоступен"
             } else {
                 match self.state(0) {
                     State::Off => "Wi-Fi выключен",
@@ -907,8 +933,10 @@ mod tests {
         Quick {
             radios: Some([State::On, State::Off]),
             next: Some(Instant::now() + Duration::from_secs(60)),
-            ethernet: Some(2500),
-            latency: Some(2),
+            status: Link {
+                ethernet: Some(2500),
+                gateway: Some(Some(2)),
+            },
             ..Default::default()
         }
     }
@@ -921,6 +949,78 @@ mod tests {
             Network::demo("Другая сеть", 11, false, false),
         ]
     }
+    #[test]
+    fn gateway_timeout_differs_from_missing_route_and_closed_page_resets_it() {
+        let mut q = demo();
+        assert!(q.status.caption().contains("2 мс"));
+        q.status.gateway = Some(Some(0));
+        assert!(q.status.caption().contains("<1 мс"));
+        q.status.gateway = Some(None);
+        assert!(q.status.caption().contains("без ответа"));
+        q.close();
+        assert_eq!(q.status.caption(), "Сеть");
+    }
+
+    fn fresh_networks() -> Networks {
+        Ok(vec![Network::demo("Fresh", 70, true, true)])
+    }
+
+    #[test]
+    fn deferred_wifi_discovery_survives_bluetooth_and_denied_switch() {
+        for (index, result) in [(1, Ok(())), (0, Err("Доступ запрещён"))] {
+            let mut q = demo();
+            let (tx, rx) = channel();
+            q.power = Some((index, index == 1, rx));
+            assert!(matches!(q.click(80, 72), Task::None));
+            assert!(q.wifi && q.fetching.is_none());
+            tx.send(result).unwrap();
+            assert!(q.tick_with(fresh_networks));
+            assert!(q.fetching.is_some() || q.rows.first().is_some_and(|n| n.name == "Fresh"));
+            assert_eq!(q.state(0), State::On);
+            assert_eq!(q.message.map(|m| m.0), result.err());
+        }
+    }
+
+    #[test]
+    fn failed_connection_does_not_replace_list_with_access_error() {
+        let mut q = demo();
+        q.wifi = true;
+        q.result(Ok(networks()));
+        q.selected = Some(1);
+        let (tx, rx) = channel();
+        q.changing = Some(rx);
+        tx.send(Err("Сеть недоступна")).unwrap();
+        assert!(q.tick_with(fresh_networks));
+        assert_eq!(q.message.unwrap().0, "Сеть недоступна");
+        assert!(q.error.is_none() && q.selected.is_none());
+        let start = Instant::now();
+        while q.fetching.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+            q.tick_with(fresh_networks);
+        }
+        assert_eq!(q.rows.len(), 1);
+        assert_eq!(q.rows[0].name, "Fresh");
+    }
+
+    #[test]
+    fn lost_adapter_resets_wifi_page_and_drops_inflight_scan() {
+        let mut q = demo();
+        q.wifi = true;
+        q.result(Ok(networks()));
+        q.scroll(false);
+        q.selected = Some(4);
+        let (scan, rx) = channel();
+        q.fetching = Some(rx);
+        let (tx, rx) = channel();
+        q.reading = Some(rx);
+        tx.send([State::Missing, State::On]).unwrap();
+        assert!(q.tick_with(fresh_networks));
+        assert_eq!(q.page, 0);
+        assert!(q.rows.is_empty() && q.selected.is_none());
+        assert!(scan.send(Ok(networks())).is_err());
+    }
+
     #[test]
     fn switches_separate_from_lists_and_shortcuts() {
         for i in 0..2 {

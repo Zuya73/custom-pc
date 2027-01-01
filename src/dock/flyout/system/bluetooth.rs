@@ -194,10 +194,21 @@ fn display(rows: Vec<Saved>) -> Vec<Item> {
     display_with_audio(rows, &[])
 }
 fn display_with_audio(mut rows: Vec<Saved>, links: &[(u128, bool)]) -> Vec<Item> {
+    // A headset may stay connected over LE while its audio profile is idle.
+    // Count and sort physical devices independently of the audio action.
+    for row in &mut rows {
+        if links
+            .iter()
+            .any(|&(id, on)| on && Some(id) == row.container)
+        {
+            row.connected = Some(true);
+        }
+    }
     rows.sort_by(|a, b| {
         b.connected
             .cmp(&a.connected)
             .then_with(|| a.title.cmp(&b.title))
+            .then_with(|| a.container.cmp(&b.container))
     });
     rows.into_iter()
         .map(|r| {
@@ -222,9 +233,10 @@ fn display_with_audio(mut rows: Vec<Saved>, links: &[(u128, bool)]) -> Vec<Item>
                     },
                 }
                 .into(),
-                battery: r.battery.filter(|v| *v <= 100),
+                // A disconnected PnP node can still contain the last charge.
+                battery: r.battery.filter(|v| *v <= 100 && r.connected == Some(true)),
                 volume: None,
-                selected: audio.map(|(_, on)| on).or(r.connected) == Some(true),
+                selected: r.connected == Some(true),
                 task: audio.map_or(Task::Url(SETTINGS), |(id, on)| Task::AudioLink(id, on)),
             }
         })
@@ -435,6 +447,24 @@ mod tests {
         assert_eq!(items[1].battery, None);
         assert!(!items[1].selected);
         assert_eq!(items[2].detail, "Статус неизвестен");
+    }
+    #[test]
+    fn dual_mode_connection_is_independent_of_audio_and_stale_charge() {
+        let rows = display_with_audio(
+            vec![
+                sample("A", 1, Some(false), Some(94)),
+                sample("B", 2, Some(true), Some(70)),
+                sample("C", 3, Some(false), Some(60)),
+            ],
+            &[(2, false), (3, true)],
+        );
+        assert_eq!(rows[0].title, "B");
+        assert!(rows[0].selected && matches!(rows[0].task, Task::AudioLink(2, false)));
+        assert_eq!(rows[0].battery, Some(70));
+        assert_eq!(rows[1].title, "C");
+        assert!(rows[1].selected && matches!(rows[1].task, Task::AudioLink(3, true)));
+        assert!(!rows[2].selected);
+        assert_eq!(rows[2].battery, None);
     }
     #[test]
     fn bluetooth_page_without_system_actions() {
