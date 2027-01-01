@@ -1,9 +1,21 @@
 //! Replace the last valid forecast atomically in the application data directory.
 use super::{now, Forecast};
-use std::{fs, path::Path};
+use std::{fs, io::Read, path::Path};
+
+// Loading runs on the UI thread when the selected town changes. Real
+// forecasts are a few KiB; never allocate based on a corrupted file size.
+const MAX_CACHE: u64 = 128 * 1024;
 
 pub(super) fn read(dir: &Path, choice: &str) -> Option<Forecast> {
-    let bytes = fs::read(dir.join("weather.json")).ok()?;
+    let mut bytes = Vec::new();
+    fs::File::open(dir.join("weather.json"))
+        .ok()?
+        .take(MAX_CACHE + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_CACHE {
+        return None;
+    }
     Forecast::from_cache_bytes(&bytes, choice, now())
 }
 pub(super) fn store(forecast: &Forecast, dir: &Path) -> std::io::Result<()> {
@@ -44,6 +56,10 @@ mod tests {
         let loaded = read(&dir, "").unwrap();
         assert_eq!(loaded.temp, 0);
         assert!(loaded.from_cache);
+        let mut oversized = serde_json::to_vec(&f).unwrap();
+        oversized.resize(MAX_CACHE as usize + 1, b' ');
+        fs::write(dir.join("weather.json"), oversized).unwrap();
+        assert!(read(&dir, "").is_none());
         assert!(!loaded.valid_at(f.at - Duration::seconds(1)));
         assert!(!loaded.valid_at(f.at + Duration::hours(6)));
         f.at -= Duration::days(1);

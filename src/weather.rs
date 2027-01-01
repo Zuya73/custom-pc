@@ -16,7 +16,13 @@ pub fn local_now(f: &Forecast) -> NaiveDateTime {
     f.local_at(now())
 }
 pub fn valid(f: &Forecast) -> bool {
-    f.valid_at(local_now(f))
+    fresh_response(f, local_now(f))
+}
+// A worker can finish while the UI is suspended. Its queued result must
+// not reset the 15-minute refresh timer after a long sleep. Disk cache
+// validity remains separate and allows six hours of explicitly offline data.
+fn fresh_response(f: &Forecast, local: NaiveDateTime) -> bool {
+    !f.from_cache && f.valid_at(local) && local - f.at < chrono::Duration::minutes(15)
 }
 pub fn cached() -> Option<Forecast> {
     for_city(
@@ -41,6 +47,21 @@ pub fn fetch() -> Option<Forecast> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn suspended_response_cannot_restart_a_full_refresh_interval() {
+        let day = serde_json::json!({"low":-4,"high":2,"rain":false,"snow":true,"storm":false});
+        let mut f: Forecast = serde_json::from_value(serde_json::json!({
+            "city":"Казань","at":"2027-01-02T10:00:00","offset":10800,"temp":0,
+            "condition":"Снег","night":false,"days":[day,day,day]
+        }))
+        .unwrap();
+        let before = f.at + chrono::Duration::seconds(899);
+        assert!(fresh_response(&f, before));
+        assert!(!fresh_response(&f, f.at + chrono::Duration::minutes(15)));
+        assert!(f.valid_at(f.at + chrono::Duration::hours(2)));
+        f.from_cache = true;
+        assert!(!fresh_response(&f, before));
+    }
     #[test]
     #[ignore = "Uses live Yandex Weather data for four locations"]
     fn live_city_forecasts() {

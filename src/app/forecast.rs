@@ -32,11 +32,16 @@ impl Weather {
         self.pending.is_some()
     }
     pub(super) fn resume(&mut self) {
+        // The pre-sleep worker may still be waiting on the old connection.
+        // Disconnect its receiver so it cannot overwrite the new forecast.
+        self.pending = None;
+        self.manual = false;
+        self.failures = 0;
         self.deadline = Instant::now();
     }
     pub(super) fn refresh(&mut self) {
         self.manual = self.pending();
-        self.resume();
+        self.deadline = Instant::now();
     }
     pub(super) fn new(choice: &str) -> Self {
         Self {
@@ -115,10 +120,13 @@ impl Weather {
                 changed = true;
             }
             let choice = self.choice.clone();
-            thread::spawn(move || {
-                let result = crate::weather::update(&choice);
-                publish(tx, result, crate::weather::persist);
-            });
+            // A spawn failure disconnects the channel and follows normal backoff.
+            let _ = thread::Builder::new()
+                .name("neon-weather".into())
+                .spawn(move || {
+                    let result = crate::weather::update(&choice);
+                    publish(tx, result, crate::weather::persist);
+                });
         }
         changed
     }
@@ -165,6 +173,21 @@ fn rejected_weather_never_replaces_cache() {
         drop(rx);
         assert_eq!(worker.join().unwrap(), selected);
     }
+}
+
+#[test]
+fn resume_rejects_weather_from_before_sleep_and_resets_the_retry_delay() {
+    let mut state = Weather::new("Казань");
+    let (tx, rx) = mpsc::channel();
+    state.pending = Some(rx);
+    state.failures = 3;
+    state.refresh();
+    assert!(state.pending() && state.manual);
+    state.resume();
+    assert!(tx.send(Err(Failure::Format)).is_err());
+    assert!(!state.pending() && !state.manual);
+    assert_eq!(state.failures, 0);
+    assert!(state.deadline <= Instant::now());
 }
 
 #[test]
