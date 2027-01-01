@@ -1,7 +1,7 @@
 [package]
 default-run = "neon-tokyo"
 name = "neon-tokyo"
-version = "1.10.7"
+version = "1.10.8"
 edition = "2021"
 description = "Windows 11 desktop widgets and taskbar accents"
 
