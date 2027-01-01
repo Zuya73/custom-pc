@@ -181,16 +181,76 @@ pub fn desktop(h: HWND) -> bool {
 pub(crate) fn fullscreen(h: HWND) -> bool {
     fullscreen_on(h, screen())
 }
+
+// Only the primary dock pauses with the primary screen. Keyboard shortcuts
+// are session-wide and must follow the foreground application on any screen.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub(crate) struct Fullscreen {
+    pub primary: bool,
+    pub focused: bool,
+}
+
+fn covers(window: Rect, monitor: Rect) -> bool {
+    window.x <= monitor.x
+        && window.y <= monitor.y
+        && window.right() >= monitor.right()
+        && window.bottom() >= monitor.bottom()
+}
+
+fn fullscreen_layout(window: Rect, primary: Rect, focused: Rect) -> Fullscreen {
+    let primary = covers(window, primary);
+    Fullscreen {
+        primary,
+        focused: primary || covers(window, focused),
+    }
+}
+
+pub(crate) fn fullscreen_state(h: HWND) -> Fullscreen {
+    if h.is_null() || desktop(h) {
+        return Fullscreen::default();
+    }
+    let Some(r) = bounds(h) else {
+        return Fullscreen::default();
+    };
+    let state = fullscreen_layout(r, screen(), monitor_rect(r, true));
+    if state.focused && is_start(h) {
+        Fullscreen::default()
+    } else {
+        state
+    }
+}
+
+#[test]
+fn secondary_fullscreen_releases_keys_but_preserves_the_primary_dock() {
+    let primary = Rect::new(0, 0, 2560, 1440);
+    for secondary in [
+        Rect::new(2560, 0, 1920, 1080),
+        Rect::new(-1920, -180, 1920, 1080),
+    ] {
+        assert_eq!(
+            fullscreen_layout(secondary, primary, secondary),
+            Fullscreen {
+                primary: false,
+                focused: true
+            }
+        );
+        let maximized = Rect::new(secondary.x, secondary.y, secondary.w, secondary.h - 48);
+        assert_eq!(
+            fullscreen_layout(maximized, primary, secondary),
+            Fullscreen::default()
+        );
+    }
+    assert_eq!(
+        fullscreen_layout(primary, primary, primary),
+        Fullscreen {
+            primary: true,
+            focused: true
+        }
+    );
+}
+
 pub fn fullscreen_on(h: HWND, screen: Rect) -> bool {
-    !h.is_null()
-        && !desktop(h)
-        && bounds(h).is_some_and(|r| {
-            r.x <= screen.x
-                && r.y <= screen.y
-                && r.right() >= screen.right()
-                && r.bottom() >= screen.bottom()
-        })
-        && !is_start(h)
+    !h.is_null() && !desktop(h) && bounds(h).is_some_and(|r| covers(r, screen)) && !is_start(h)
 }
 fn button(start: Rect) -> Rect {
     Rect::new(start.x + 12, start.y + 13, 23, 23)

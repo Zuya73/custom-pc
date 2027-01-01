@@ -8,6 +8,11 @@ mod hwinfo;
 mod shared;
 
 type Reading = (Source, i32);
+enum Probe {
+    Reading(i32),
+    Missed,
+    Unavailable,
+}
 const RETRY: Duration = Duration::from_secs(60);
 const MIN_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_AGE: Duration = Duration::from_secs(7);
@@ -24,25 +29,52 @@ fn is_amd() -> bool {
 
 #[derive(Default)]
 pub(super) struct Sampler {
-    pending: Option<Receiver<(Instant, Option<i32>)>>,
+    pending: Option<Receiver<(Instant, Probe)>>,
     discard: bool,
     last: Option<(Instant, i32)>,
     next: Option<Instant>,
+    missed: bool,
+    measured_at: Option<Instant>,
 }
 
 impl Sampler {
     pub(super) fn invalidate(&mut self) {
+        self.reset(Instant::now());
+    }
+
+    fn reset(&mut self, now: Instant) {
         self.last = None;
-        self.next = None;
+        self.measured_at = None;
+        self.missed = false;
+        // Keep the rate limit even if a shared publisher briefly appears.
+        // A long backoff can be retried promptly on wake.
+        self.next = self.next.map(|at| at.min(now + MIN_INTERVAL));
         // Don't allow a second child until the first has been reaped.
         self.discard = self.pending.is_some();
     }
 
     pub(super) fn sample(&mut self) -> Option<Reading> {
-        let published = hwinfo::read()
-            .map(|t| (Source::HwInfo, t))
+        self.measured_at = None;
+        let hw = hwinfo::read();
+        let published = hw
+            .map(|(t, _)| (Source::HwInfo, t))
             .or_else(|| core_temp::read().map(|t| (Source::CoreTemp, t)));
-        self.poll(Instant::now(), published, is_amd(), amd::read)
+        let now = Instant::now();
+        let reading = self.poll(now, published, is_amd(), amd::read)?;
+        self.measured_at = match reading.0 {
+            Source::RyzenMaster => self.last.map(|(at, _)| at),
+            Source::HwInfo => hw.and_then(|(_, age)| now.checked_sub(age)),
+            Source::CoreTemp => Some(now),
+        };
+        Some(reading)
+    }
+
+    pub(super) fn measured_at(&self) -> Option<Instant> {
+        self.measured_at
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.pending.is_some() && !self.discard
     }
 
     fn poll(
@@ -50,10 +82,10 @@ impl Sampler {
         now: Instant,
         published: Option<Reading>,
         amd: bool,
-        probe: fn() -> Option<i32>,
+        probe: fn() -> Probe,
     ) -> Option<Reading> {
         if published.is_some() || !amd {
-            self.invalidate();
+            self.reset(now);
             return published;
         }
         if let Some(rx) = &self.pending {
@@ -62,12 +94,21 @@ impl Sampler {
                 self.pending = None;
                 if !self.discard {
                     match result {
-                        Ok((at, Some(t))) => self.last = Some((at, t)),
-                        // Keep the normal schedule after a single missed poll.
-                        // Do not renew the timestamp or retain stale temperatures.
-                        _ if self.recent(now).is_some() => (),
+                        Ok((at, Probe::Reading(t))) => {
+                            self.missed = false;
+                            self.last = Some((at, t));
+                        }
+                        // Timeout can exceed the display TTL. A single timeout
+                        // must not suppress all samples for the next minute.
+                        Ok((_, Probe::Missed)) if !self.missed => {
+                            self.missed = true;
+                            if self.next.is_none_or(|next| next <= now) {
+                                self.next = Some(now + MIN_INTERVAL);
+                            }
+                        }
                         _ => {
                             self.last = None;
+                            self.missed = false;
                             self.next = Some(now + RETRY);
                         }
                     }
@@ -103,7 +144,7 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn never() -> Option<i32> {
+    fn never() -> Probe {
         panic!("unexpected probe")
     }
 
@@ -133,10 +174,12 @@ mod tests {
             ..Default::default()
         };
         let reading = Some((Source::CoreTemp, 53));
+        assert!(s.pending());
         assert_eq!(s.poll(now, reading, true, never), reading);
+        assert!(!s.pending());
         assert!(s.last.is_none());
         assert_eq!(s.poll(now, None, true, never), None);
-        tx.send((now, Some(99))).unwrap();
+        tx.send((now, Probe::Reading(99))).unwrap();
         s.next = Some(now + RETRY);
         assert_eq!(s.poll(now, None, true, never), None);
         assert!(s.pending.is_none());
@@ -153,7 +196,7 @@ mod tests {
             last: Some((now, 52)),
             ..Default::default()
         };
-        tx.send((now, None)).unwrap();
+        tx.send((now, Probe::Missed)).unwrap();
         assert_eq!(
             s.poll(now + Duration::from_secs(1), None, true, never),
             Some((Source::RyzenMaster, 52))
@@ -165,6 +208,45 @@ mod tests {
     }
 
     #[test]
+    fn timeout_after_expiry_retries_once_then_backs_off() {
+        let t = Instant::now();
+        let mut s = Sampler {
+            last: Some((t, 90)),
+            next: Some(t + MIN_INTERVAL),
+            ..Default::default()
+        };
+        for n in 1..=2 {
+            let now = t + Duration::from_secs(n * 11);
+            let (tx, rx) = mpsc::channel();
+            s.pending = Some(rx);
+            tx.send((now, Probe::Missed)).unwrap();
+            assert_eq!(s.poll(now, None, true, never), None);
+            assert_eq!(
+                s.next,
+                Some(now + if n == 1 { MIN_INTERVAL } else { RETRY })
+            );
+            assert!(s.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn flapping_shared_publisher_does_not_restart_the_cli_early() {
+        let t = Instant::now();
+        let mut s = Sampler {
+            next: Some(t + MIN_INTERVAL),
+            ..Default::default()
+        };
+        let reading = Some((Source::HwInfo, 57));
+        assert_eq!(
+            s.poll(t + Duration::from_secs(1), reading, true, never),
+            reading
+        );
+        assert_eq!(s.poll(t + Duration::from_secs(2), None, true, never), None);
+        assert!(s.pending.is_none());
+        assert_eq!(s.next, Some(t + MIN_INTERVAL));
+    }
+
+    #[test]
     fn late_success_expires_and_failure_clears_value_and_backs_off() {
         let now = Instant::now();
         let (tx, rx) = mpsc::channel();
@@ -173,7 +255,7 @@ mod tests {
             next: Some(now + RETRY),
             ..Default::default()
         };
-        tx.send((now, Some(62))).unwrap();
+        tx.send((now, Probe::Reading(62))).unwrap();
         assert_eq!(
             s.poll(now, None, true, never),
             Some((Source::RyzenMaster, 62))
@@ -184,7 +266,7 @@ mod tests {
         );
         let (tx, rx) = mpsc::channel();
         s.pending = Some(rx);
-        tx.send((now, None)).unwrap();
+        tx.send((now, Probe::Unavailable)).unwrap();
         assert_eq!(s.poll(now + RETRY, None, true, never), None);
         assert!(s.last.is_none() && s.pending.is_none());
         assert_eq!(s.next, Some(now + RETRY * 2));

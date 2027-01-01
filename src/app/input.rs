@@ -24,12 +24,15 @@ impl App {
             Event::Click(h, p) if self.files.owns(h) => self.files.click(p, false),
             Event::Menu(h) if self.files.owns(h) => self.files.click(cursor(), true),
             Event::Switch(cmd) => {
-                if !self.paused && self.cfg.panel_mode == PanelMode::Custom && self.cfg.switcher {
+                if !self.fullscreen_focus
+                    && self.cfg.panel_mode == PanelMode::Custom
+                    && self.cfg.switcher
+                {
                     self.switcher.input(cmd, &self.fonts)
                 }
             }
             Event::Shelf(clip) => {
-                if !self.paused
+                if !self.fullscreen_focus
                     && (if clip {
                         self.cfg.clipboard_history
                     } else {
@@ -107,7 +110,7 @@ impl App {
             Event::Char(h, c) => self.others.route(h, &mut self.dock).character(h, c),
             Event::Mode(m) => self.mode(m),
             Event::Launcher => {
-                if self.cfg.panel_mode == PanelMode::Custom {
+                if self.cfg.panel_mode == PanelMode::Custom && !self.fullscreen_focus {
                     self.others
                         .each(|d| d.tray_press(null_mut(), cursor(), false));
                     self.dock.toggle(false, &self.fonts)
@@ -116,7 +119,7 @@ impl App {
             Event::Show => self.show(),
             Event::Resume => {
                 crate::motion::invalidate();
-                self.metrics.invalidate();
+                self.invalidate_metrics();
                 self.weather.resume();
                 self.poll_wall = Instant::now();
                 self.osd.devices_changed();

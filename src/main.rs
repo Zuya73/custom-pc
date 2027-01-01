@@ -48,15 +48,16 @@ mod weather;
 mod winkey;
 fn preview() {
     let mut meter = metrics::Metrics::new();
+    // Prime the counters and start optional CPU telemetry while fonts load.
+    // The exported card is a single frame, so it cannot fill in a late sample.
+    let mut stats = meter.sample();
     let fonts = draw::Fonts::load().unwrap();
     let mut b = tiny_skia::Pixmap::new(412, 456).unwrap();
     let f = weather::cached();
-    let wait = 2;
-    let mut stats = metrics::Snapshot::default();
-    for _ in 0..wait {
-        std::thread::sleep(std::time::Duration::from_millis(550));
+    for _ in 0..6 {
+        std::thread::sleep(std::time::Duration::from_millis(400));
         stats = meter.sample();
-        if stats.usage[0].is_some() {
+        if stats.usage[0].is_some() && !meter.cpu_temperature_pending() {
             break;
         }
     }

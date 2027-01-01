@@ -1,6 +1,81 @@
 use super::*;
+use crate::metrics::{CpuTemperatureSource, Snapshot};
+
+#[derive(Default)]
+pub(super) struct TemperatureAlerts {
+    active: [bool; 3],
+    cpu: Option<CpuTemperatureSource>,
+}
+
+impl TemperatureAlerts {
+    fn check(&mut self, stats: &Snapshot, limits: [i32; 3]) -> [Option<i32>; 3] {
+        if stats.cpu_source.is_some() && self.cpu != stats.cpu_source {
+            self.cpu = stats.cpu_source;
+            self.active[0] = false;
+        }
+        let values = [stats.cpu_c, stats.gpu_c, stats.ram_c];
+        std::array::from_fn(|i| {
+            let value = values[i]?;
+            if value < limits[i] - 5 {
+                self.active[i] = false;
+            }
+            if value >= limits[i] && !self.active[i] {
+                self.active[i] = true;
+                Some(value)
+            } else {
+                None
+            }
+        })
+    }
+}
+
+#[test]
+fn sensor_change_rearms_only_the_cpu_alarm() {
+    let mut alerts = TemperatureAlerts::default();
+    let limits = [90, 85, 70];
+    let mut s = Snapshot {
+        cpu_source: Some(CpuTemperatureSource::CoreTemp),
+        cpu_c: Some(98),
+        gpu_c: Some(87),
+        ..Default::default()
+    };
+    assert_eq!(alerts.check(&s, limits), [Some(98), Some(87), None]);
+    assert_eq!(alerts.check(&Snapshot::default(), limits), [None; 3]);
+    assert_eq!(alerts.check(&s, limits), [None; 3]);
+    s.cpu_source = Some(CpuTemperatureSource::HwInfo);
+    assert_eq!(alerts.check(&s, limits), [Some(98), None, None]);
+    s.cpu_c = Some(88);
+    assert_eq!(alerts.check(&s, limits), [None; 3]);
+    s.cpu_c = Some(92);
+    assert_eq!(alerts.check(&s, limits), [None; 3]);
+    s.cpu_c = Some(78);
+    assert_eq!(alerts.check(&s, limits), [None; 3]);
+    s.cpu_c = Some(91);
+    assert_eq!(alerts.check(&s, limits), [Some(91), None, None]);
+}
 
 impl App {
+    fn publish_metrics(&mut self, stats: Snapshot) {
+        self.dock.speed(stats.network);
+        self.dock.temperatures(stats.cpu_c, stats.gpu_c);
+        self.others
+            .each(|d| d.temperatures(stats.cpu_c, stats.gpu_c));
+        self.extras.metrics();
+        self.stats = stats;
+        self.schedule.mark(1);
+    }
+
+    pub(super) fn invalidate_metrics(&mut self) {
+        self.metrics.invalidate();
+        self.publish_metrics(Snapshot {
+            thermal: self.stats.thermal,
+            history: self.stats.history,
+            traffic: self.stats.traffic,
+            frames: self.stats.frames,
+            ..Default::default()
+        });
+    }
+
     pub(super) fn tick(&mut self) {
         if let Some(rx) = &self.customize {
             match rx.try_recv() {
@@ -81,7 +156,12 @@ impl App {
                 .as_ref()
                 .filter(|_| self.cfg.weather_on_dock()),
         );
-        let paused = crate::shell::fullscreen(unsafe { GetForegroundWindow() });
+        let fullscreen = crate::shell::fullscreen_state(unsafe { GetForegroundWindow() });
+        let paused = fullscreen.primary;
+        if fullscreen.focused && !self.fullscreen_focus {
+            self.shelf.close();
+        }
+        self.fullscreen_focus = fullscreen.focused;
         if self.normal_session {
             self.workspace.sync(&self.cfg, paused);
             self.files.tick(
@@ -112,6 +192,13 @@ impl App {
         }
         self.indicators.tick(&self.cfg, &self.fonts, paused);
         let suspend = paused && self.extras.game_mode(&self.cfg);
+        let stop_metrics = suspend && !self.extras.game_hud(&self.cfg);
+        if stop_metrics && !self.metrics_suspended {
+            // Invalidate while entering the pause. The profile might be
+            // different by the time the game exits or its HUD is enabled.
+            self.invalidate_metrics();
+        }
+        self.metrics_suspended = stop_metrics;
         {
             let mut sound = self.audio.lock().unwrap();
             sound.media = self.cfg.media_only;
@@ -119,31 +206,27 @@ impl App {
         }
         if paused {
             self.extras.hide_details();
-            if !suspend || self.extras.game_hud(&self.cfg) {
+            if !stop_metrics {
                 if let Some(stats) = self.metrics.poll() {
-                    self.stats = stats;
-                    self.extras.metrics();
+                    self.publish_metrics(stats);
                 }
             }
             if !self.paused {
                 self.guides.hide();
                 self.osd.hide();
-                self.shelf.close();
                 self.toast.hide();
+                self.paused = true;
+                self.sync_shortcuts(false);
                 self.win
                     .sync(crate::winkey::Keys::off(), self.widgets[0].hwnd);
                 self.switcher.cancel();
                 self.dock.hide();
                 self.shell.clean(None);
             }
-            self.paused = true;
             return;
         }
         if self.paused {
             self.paused = false;
-            if self.extras.game_mode(&self.cfg) && !self.extras.game_hud(&self.cfg) {
-                self.metrics.invalidate();
-            }
             self.schedule.invalidate();
             self.repaint();
         }
@@ -159,31 +242,13 @@ impl App {
             self.schedule.mark(0);
         }
         if let Some(stats) = self.metrics.poll() {
-            for (index, (name, value, level)) in [
-                ("CPU", stats.cpu_c, self.cfg.temp_limits[0]),
-                ("GPU", stats.gpu_c, self.cfg.temp_limits[1]),
-                ("RAM", stats.ram_c, self.cfg.temp_limits[2]),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            let alerts = self.temperatures.check(&stats, self.cfg.temp_limits);
+            for (name, value) in ["CPU", "GPU", "RAM"].into_iter().zip(alerts) {
                 if let Some(value) = value {
-                    if value >= level && !self.temperatures[index] {
-                        self.notify(&format!("{name} · {value} °C"));
-                        self.temperatures[index] = true;
-                    }
-                    if value < level - 5 {
-                        self.temperatures[index] = false;
-                    }
+                    self.notify(&format!("{name} · {value} °C"));
                 }
             }
-            self.dock.speed(stats.network);
-            self.dock.temperatures(stats.cpu_c, stats.gpu_c);
-            self.others
-                .each(|d| d.temperatures(stats.cpu_c, stats.gpu_c));
-            self.extras.metrics();
-            self.stats = stats;
-            self.schedule.mark(1);
+            self.publish_metrics(stats);
         }
         if let Some(rx) = &self.wall_pending {
             match rx.try_recv() {

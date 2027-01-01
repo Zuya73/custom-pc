@@ -1,28 +1,33 @@
 //! HWiNFO Shared Memory v2, packed little-endian records.
 //! <https://hwinfo.com/forum/threads/shared-memory-interface-v2.1032/>
 use super::shared;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const NAME: &str = r"Global\HWiNFO_SENS_SM2";
 const HEADER: usize = 44;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_AGE: u64 = 15;
 
-pub(super) fn read() -> Option<i32> {
+pub(super) fn read() -> Option<(i32, Duration)> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-    snapshot(now, |len| shared::copy(NAME, len))
+    snapshot_with_age(now, |len| shared::copy(NAME, len))
+}
+
+#[cfg(test)]
+fn snapshot(now: u64, copy: impl Fn(usize) -> Option<Vec<u8>>) -> Option<i32> {
+    snapshot_with_age(now, copy).map(|(t, _)| t)
 }
 
 // The provider can stop, change offsets or republish during a read. Never
 // retain its mapping across polls. Only parse matching, owned snapshots.
-fn snapshot(now: u64, copy: impl Fn(usize) -> Option<Vec<u8>>) -> Option<i32> {
+fn snapshot_with_age(now: u64, copy: impl Fn(usize) -> Option<Vec<u8>>) -> Option<(i32, Duration)> {
     let header = copy(HEADER)?;
     let layout = Layout::parse(&header, now)?;
     let bytes = copy(layout.readings.end)?;
     if bytes.get(..HEADER)? != header || bytes != copy(layout.readings.end)? {
         return None;
     }
-    layout.hottest(&bytes)
+    Some((layout.hottest(&bytes)?, layout.age))
 }
 
 fn word(data: &[u8], offset: usize) -> Option<usize> {
@@ -50,6 +55,7 @@ impl Table {
 }
 
 struct Layout {
+    age: Duration,
     sensors: Table,
     readings: Table,
     utf8: bool,
@@ -70,6 +76,7 @@ impl Layout {
         let sensors = Table::parse(header, 20, sensor_size)?;
         let readings = Table::parse(header, 32, reading_size)?;
         (sensors.end <= readings.start).then_some(Self {
+            age: Duration::from_secs(now - poll),
             sensors,
             readings,
             utf8: sensor_size == 392,
@@ -177,6 +184,10 @@ mod tests {
         put(&mut b, 868, b"CPU Package\0");
         put(&mut b, 1140, &67.25f64.to_le_bytes());
         shared::with_publisher(&b, |name| {
+            assert_eq!(
+                snapshot_with_age(105, |n| shared::copy(name, n)),
+                Some((67, Duration::from_secs(5)))
+            );
             assert_eq!(snapshot(105, |n| shared::copy(name, n)), Some(67));
             assert_eq!(snapshot(116, |n| shared::copy(name, n)), None);
         });

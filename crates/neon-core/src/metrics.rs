@@ -76,11 +76,95 @@ impl Thermal {
         self.0.rotate_left(shift);
         self.0[60 - shift..].fill([0; 3]);
         for (v, c) in self.0[59].iter_mut().zip(values) {
-            if let Some(temp) = c.filter(|t| (-40..=150).contains(t)) {
-                *v = (*v).max((temp + 41) as u8)
-            }
+            peak(v, c);
         }
     }
+}
+
+fn peak(slot: &mut u8, value: Option<i32>) {
+    if let Some(temp) = value.filter(|t| (-40..=150).contains(t)) {
+        *slot = (*slot).max((temp + 41) as u8);
+    }
+}
+
+// Different CPU sources can measure different things (package vs hottest
+// core). Keep their peaks separate even if a publisher temporarily disappears.
+#[derive(Default)]
+pub struct ThermalHistory {
+    shared: Thermal,
+    // Columns correspond to CpuTemperatureSource variants.
+    cpu: Thermal,
+    active: usize,
+    minute: u64,
+}
+
+impl ThermalHistory {
+    pub fn update(&mut self, minute: u64, cpu_minute: Option<u64>, s: &mut Snapshot) {
+        let shift = minute.saturating_sub(self.minute);
+        self.minute = minute;
+        self.shared.record(shift, [None, s.gpu_c, s.ram_c]);
+        self.cpu.record(shift, [None; 3]);
+        if let Some(source) = s.cpu_source {
+            self.active = source as usize;
+            // A cached sample belongs to the minute of the measurement,
+            // including when the worker receives its result one tick later.
+            if let Some(age) = cpu_minute
+                .and_then(|m| minute.checked_sub(m))
+                .filter(|n| *n < 60)
+            {
+                peak(&mut self.cpu.0[59 - age as usize][self.active], s.cpu_c);
+            }
+        }
+        s.thermal = self.shared;
+        for (row, cpu) in s.thermal.0.iter_mut().zip(&self.cpu.0) {
+            row[0] = cpu[self.active];
+        }
+    }
+}
+
+#[test]
+fn cached_and_delayed_cpu_readings_stay_in_the_original_minute() {
+    let mut history = ThermalHistory::default();
+    let mut s = Snapshot {
+        cpu_source: Some(CpuTemperatureSource::RyzenMaster),
+        cpu_c: Some(95),
+        gpu_c: Some(52),
+        ..Default::default()
+    };
+    history.update(0, Some(0), &mut s);
+    history.update(1, Some(0), &mut s);
+    assert_eq!(s.thermal.0[59], [0, 93, 0]);
+    s.cpu_c = Some(97);
+    history.update(1, Some(0), &mut s);
+    assert_eq!(s.thermal.0[58][0], 138);
+    s.cpu_c = Some(50);
+    history.update(1, Some(1), &mut s);
+    assert_eq!(s.thermal.0[59][0], 91);
+    history.update(61, Some(1), &mut s);
+    assert!(s.thermal.0.iter().all(|row| row[0] == 0));
+}
+
+#[test]
+fn switching_sensor_restores_its_peaks_and_keeps_gpu_and_ram() {
+    let mut h = ThermalHistory::default();
+    let mut s = Snapshot {
+        cpu_source: Some(CpuTemperatureSource::CoreTemp),
+        cpu_c: Some(96),
+        gpu_c: Some(44),
+        ram_c: Some(41),
+        ..Default::default()
+    };
+    h.update(0, Some(0), &mut s);
+    s = Snapshot::default();
+    h.update(0, None, &mut s);
+    s.cpu_source = Some(CpuTemperatureSource::HwInfo);
+    s.cpu_c = Some(69);
+    h.update(0, Some(0), &mut s);
+    assert_eq!(s.thermal.0[59], [110, 85, 82]);
+    s.cpu_source = Some(CpuTemperatureSource::CoreTemp);
+    h.update(1, Some(1), &mut s);
+    assert_eq!(s.thermal.0[58], [137, 85, 82]);
+    assert_eq!(s.thermal.0[59], [110, 0, 0]);
 }
 #[test]
 fn hour_peaks_skip_missing_minutes() {

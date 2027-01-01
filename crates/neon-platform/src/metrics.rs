@@ -98,6 +98,9 @@ impl Metrics {
         }
         s
     }
+    pub fn cpu_temperature_pending(&self) -> bool {
+        self.cpu_temp.pending()
+    }
     pub fn worker() -> Feed {
         let (requests, work) = std::sync::mpsc::sync_channel(1);
         let (tx, responses) = std::sync::mpsc::channel();
@@ -110,8 +113,7 @@ impl Metrics {
             let mut next = started;
             let mut traffic = [None; 30];
             let mut frames = [None; 30];
-            let mut thermal = Thermal::default();
-            let mut minute = 0;
+            let mut thermal = neon_core::metrics::ThermalHistory::default();
             let mut last_epoch = 0;
             while let Ok(epoch) = work.recv() {
                 if epoch != last_epoch {
@@ -135,10 +137,12 @@ impl Metrics {
                     history[29] = s.loads().map(|n| n.map(|v| v as u8));
                     next = now + Duration::from_secs(2);
                 }
-                let elapsed = (now - started).as_secs() / 60;
-                thermal.record(elapsed - minute, [s.cpu_c, s.gpu_c, s.ram_c]);
-                minute = elapsed;
-                s.thermal = thermal;
+                let minute = |at: Instant| at.saturating_duration_since(started).as_secs() / 60;
+                thermal.update(
+                    minute(now),
+                    metrics.cpu_temp.measured_at().map(minute),
+                    &mut s,
+                );
                 s.frames = frames;
                 s.traffic = traffic;
                 s.history = history;

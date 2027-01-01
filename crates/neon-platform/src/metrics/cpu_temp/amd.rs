@@ -185,10 +185,19 @@ fn collect(child: &mut Child) -> Option<i32> {
     None
 }
 
-pub(super) fn read() -> Option<i32> {
-    let path = tool()?;
-    let _verified = trusted(&path)?;
-    let mut child = Command::new(&path)
+pub(super) fn read() -> super::Probe {
+    use super::Probe;
+    let Some(path) = tool() else {
+        return Probe::Unavailable;
+    };
+    let Some(_verified) = trusted(&path) else {
+        return Probe::Unavailable;
+    };
+    query(&path).map_or(Probe::Missed, Probe::Reading)
+}
+
+fn query(path: &Path) -> Option<i32> {
+    let mut child = Command::new(path)
         .current_dir(path.parent()?)
         .args(["-a", "GetPMTableData"])
         .creation_flags(CREATE_NO_WINDOW)

@@ -198,34 +198,12 @@ pub struct Shelf {
     fetch: Option<ResultRx>,
     copy: Option<ResultRx>,
     status: &'static str,
-    keys: [bool; 2],
     dirty: bool,
 }
 
 const PAGE: usize = 7;
 impl Shelf {
-    pub fn bindings(&mut self, owner: HWND, c: &Settings) {
-        for (i, (enable, vk)) in [(c.clipboard_history, VK_V), (c.shortcuts, VK_B)]
-            .into_iter()
-            .enumerate()
-        {
-            if self.keys[i] != enable {
-                let id = 44 + i as i32;
-                unsafe {
-                    if enable {
-                        self.keys[i] = RegisterHotKey(
-                            owner,
-                            id,
-                            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                            vk as u32,
-                        ) != 0;
-                    } else {
-                        UnregisterHotKey(owner, id);
-                        self.keys[i] = false;
-                    }
-                }
-            }
-        }
+    pub fn configure(&mut self, c: &Settings) {
         if !c.clipboard_history {
             self.pinned.clear();
         }

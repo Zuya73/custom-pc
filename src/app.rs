@@ -4,6 +4,7 @@ mod forecast;
 mod frame;
 mod input;
 mod menu;
+mod shortcuts;
 use crate::{
     audio,
     config::{PanelMode, Rect, Settings, SCALES},
@@ -69,10 +70,13 @@ struct App {
     center: crate::settings_ui::Center,
     pressed: Option<(usize, POINT)>,
     paused: bool,
+    fullscreen_focus: bool,
+    metrics_suspended: bool,
+    shortcuts: shortcuts::Shortcuts,
     guard: crate::tray_guard::Guard,
     win: crate::winkey::Binding,
     drives: u32,
-    temperatures: [bool; 3],
+    temperatures: frame::TemperatureAlerts,
     toast: crate::notice::Toast,
     wall: Option<[u8; 3]>,
     poll_wall: Instant,
@@ -150,8 +154,11 @@ impl App {
             extras: crate::extras::Extras::new(),
             pressed: None,
             paused: false,
+            fullscreen_focus: false,
+            metrics_suspended: false,
+            shortcuts: Default::default(),
             drives: unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() },
-            temperatures: [false; 3],
+            temperatures: Default::default(),
             toast: crate::notice::Toast::new(),
             guard: Default::default(),
             win: Default::default(),
@@ -205,11 +212,10 @@ impl App {
         self.front = Instant::now() + Duration::from_secs(8);
     }
     fn panel_keys(&mut self) {
-        self.shelf.bindings(self.widgets[0].hwnd, &self.cfg);
+        self.shelf.configure(&self.cfg);
         let owner = self.widgets[0].hwnd;
         unsafe {
             UnregisterHotKey(owner, 41);
-            UnregisterHotKey(owner, 42);
             UnregisterHotKey(owner, 46);
             if self.cfg.clear_desktop || self.desktop.clean() {
                 RegisterHotKey(
@@ -227,16 +233,9 @@ impl App {
                     VK_F12 as u32,
                 );
             }
-            if self.cfg.panel_mode == PanelMode::Custom {
-                RegisterHotKey(
-                    owner,
-                    42,
-                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                    VK_SPACE as u32,
-                );
-            }
         }
     }
+
     fn notify(&mut self, msg: &str) {
         self.dock.notify(msg);
         if self.cfg.notifications && !self.paused {
@@ -291,6 +290,7 @@ impl App {
                 && self.cfg.dock_badges,
         );
         if self.cfg.panel_mode != PanelMode::Custom {
+            self.sync_shortcuts(false);
             self.win
                 .sync(crate::winkey::Keys::off(), self.widgets[0].hwnd);
             self.switcher.cancel();
@@ -308,8 +308,9 @@ impl App {
                         .as_ref()
                         .filter(|_| self.cfg.weather_on_dock()),
                 );
+                self.sync_shortcuts(span.is_some());
                 self.win.sync(
-                    if span.is_some() {
+                    if span.is_some() && !self.fullscreen_focus {
                         crate::winkey::Keys {
                             start: self.cfg.win_key,
                             volume: self.cfg.volume_osd,
@@ -320,7 +321,7 @@ impl App {
                     },
                     self.widgets[0].hwnd,
                 );
-                if !self.cfg.switcher || span.is_none() {
+                if !self.cfg.switcher || span.is_none() || self.fullscreen_focus {
                     self.switcher.cancel();
                 }
                 self.guard.sync(if span.is_some() {

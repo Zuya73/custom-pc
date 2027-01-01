@@ -1,4 +1,8 @@
-use std::{cell::Cell, ptr::null_mut};
+use std::{
+    cell::Cell,
+    ptr::null_mut,
+    time::{Duration, Instant},
+};
 use windows_sys::Win32::{
     Foundation::*,
     System::LibraryLoader::GetModuleHandleW,
@@ -24,7 +28,7 @@ thread_local! {
  static KEYS:Cell<Keys>=const{Cell::new(Keys{start:false,volume:false,switcher:false})};
  static SWITCHING:Cell<SwitchGesture>=const{Cell::new(SwitchGesture{active:false,tab:false,escape:false})};
  static OWNER:Cell<HWND>=const{Cell::new(null_mut())};
- static STATE:Cell<Tap>=const{Cell::new(Tap{held:0,pending:false})};
+ static STATE:Cell<Tap>=const{Cell::new(Tap{held:0,pending:false,missing:None})};
 }
 const STATUS: *const u16 = windows_sys::core::w!("NeonTokyo.WinBinding");
 
@@ -32,8 +36,28 @@ const STATUS: *const u16 = windows_sys::core::w!("NeonTokyo.WinBinding");
 struct Tap {
     held: u8,
     pending: bool,
+    missing: Option<(u8, Instant)>,
 }
 impl Tap {
+    // Win+L can lose the release on the secure desktop. The hook runs before
+    // Windows updates async state, so require a persistent discrepancy across
+    // polls. Never time out a held chord or synthesize a tap on recovery.
+    fn reconcile(&mut self, left: bool, right: bool, now: Instant) {
+        let physical = u8::from(left) | (u8::from(right) << 1);
+        let missing = self.held & !physical;
+        if missing == 0 {
+            self.missing = None;
+        } else if let Some((bits, since)) = self.missing.filter(|(bits, _)| *bits == missing) {
+            if now.duration_since(since) >= Duration::from_millis(100) {
+                self.held &= !bits;
+                self.pending = false;
+                self.missing = None;
+            }
+        } else {
+            self.missing = Some((missing, now));
+        }
+    }
+
     fn step(&mut self, key: u16, down: bool, modified: bool) -> bool {
         let bit = match key {
             VK_LWIN => 1,
@@ -43,6 +67,7 @@ impl Tap {
                 return false;
             }
         };
+        self.missing = None;
         if down {
             if self.held == 0 {
                 self.pending = !modified
@@ -207,6 +232,17 @@ impl Binding {
                 }
             }
         }
+        let mut tap = STATE.get();
+        if keys.start && tap.held != 0 {
+            unsafe {
+                tap.reconcile(
+                    GetAsyncKeyState(VK_LWIN as i32) < 0,
+                    GetAsyncKeyState(VK_RWIN as i32) < 0,
+                    Instant::now(),
+                );
+            }
+            STATE.set(tap);
+        }
         if !keys.switcher {
             SWITCHING.set(SwitchGesture::default());
         } else {
@@ -370,6 +406,81 @@ fn single_tap_and_modifiers() {
     }
 }
 #[test]
+fn lost_win_release_recovers_without_launching() {
+    let t = Instant::now();
+    for lost in [VK_LWIN, VK_RWIN] {
+        for next in [VK_LWIN, VK_RWIN] {
+            let mut s = Tap::default();
+            assert!(!s.step(lost, true, false));
+            assert!(!s.step(VK_L, true, false));
+            s.reconcile(false, false, t);
+            s.reconcile(false, false, t + Duration::from_millis(150));
+            assert_eq!(s.held, 0);
+            assert!(!s.pending);
+            assert!(!s.step(next, true, false));
+            assert!(s.step(next, false, false));
+        }
+    }
+}
+#[test]
+fn delayed_async_state_does_not_cancel_a_real_tap() {
+    let t = Instant::now();
+    for key in [VK_LWIN, VK_RWIN] {
+        let mut s = Tap::default();
+        assert!(!s.step(key, true, false));
+        s.reconcile(false, false, t);
+        s.reconcile(false, false, t + Duration::from_millis(50));
+        s.reconcile(
+            key == VK_LWIN,
+            key == VK_RWIN,
+            t + Duration::from_millis(150),
+        );
+        s.reconcile(false, false, t + Duration::from_secs(2));
+        assert!(s.step(key, false, false));
+    }
+}
+#[test]
+fn held_win_chord_has_no_timeout() {
+    let t = Instant::now();
+    for win in [VK_LWIN, VK_RWIN] {
+        let mut s = Tap::default();
+        assert!(!s.step(win, true, false));
+        assert!(!s.step(VK_E, true, false));
+        assert!(!s.step(VK_E, false, false));
+        s.reconcile(false, false, t);
+        for seconds in [1, 60, 120] {
+            s.reconcile(
+                win == VK_LWIN,
+                win == VK_RWIN,
+                t + Duration::from_secs(seconds),
+            );
+            assert!(!s.step(win, true, false));
+        }
+        assert!(!s.step(win, false, false));
+    }
+}
+#[test]
+fn losing_one_win_never_rearms_the_other_held_key() {
+    let t = Instant::now();
+    for held in [VK_LWIN, VK_RWIN] {
+        let mut s = Tap::default();
+        assert!(!s.step(VK_LWIN, true, false));
+        assert!(!s.step(VK_RWIN, true, false));
+        for elapsed in [0, 1, 60] {
+            s.reconcile(
+                held == VK_LWIN,
+                held == VK_RWIN,
+                t + Duration::from_secs(elapsed),
+            );
+        }
+        assert!(!s.step(held, true, false));
+        assert!(!s.step(held, false, false));
+        assert_eq!(s.held, 0);
+        assert!(!s.step(held, true, false));
+        assert!(s.step(held, false, false));
+    }
+}
+#[test]
 fn chord_never_rearms_before_release() {
     for win in [VK_LWIN, VK_RWIN] {
         for key in 1..=254 {
@@ -415,18 +526,43 @@ fn multi_key_chords() {
     }
 }
 #[test]
-#[ignore = "check registered shortcut in a running Neon process"]
+#[ignore = "requires running Neon with custom dock and Win shortcut enabled"]
 fn installed_binding() {
     if std::env::var_os("NEON_CHECK_WIN").is_none() {
         return;
     }
-    unsafe {
-        let h = FindWindowW(
-            crate::layer::CLASS,
-            windows_sys::core::w!("Neon Tokyo Rust · Часы"),
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let (h, dock, foreground, bound) = unsafe {
+            let h = FindWindowW(
+                crate::layer::CLASS,
+                windows_sys::core::w!("Neon Tokyo Rust · Часы"),
+            );
+            let dock = FindWindowW(crate::layer::CLASS, windows_sys::core::w!("Neon · Док"));
+            (
+                h,
+                dock,
+                GetForegroundWindow(),
+                !h.is_null() && !GetPropW(h, STATUS).is_null(),
+            )
+        };
+        let fullscreen = crate::shell::fullscreen_state(foreground);
+        let visible = crate::layer::visible(dock);
+        // The fullscreen transition may take one game-mode tick. Derive
+        // expectations from the foreground, not the state under test.
+        if !h.is_null()
+            && !dock.is_null()
+            && visible != fullscreen.primary
+            && bound != fullscreen.focused
+        {
+            println!("fullscreen={fullscreen:?} dock={visible} win={bound}");
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "clock={h:?} dock={dock:?} fullscreen={fullscreen:?} visible={visible} win={bound}"
         );
-        assert!(!h.is_null());
-        assert!(!GetPropW(h, STATUS).is_null());
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
