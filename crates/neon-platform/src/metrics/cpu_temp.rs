@@ -35,11 +35,14 @@ pub(super) struct Sampler {
     next: Option<Instant>,
     missed: bool,
     measured_at: Option<Instant>,
+    invalidated: Option<Instant>,
 }
 
 impl Sampler {
     pub(super) fn invalidate(&mut self) {
-        self.reset(Instant::now());
+        let now = Instant::now();
+        self.invalidated = Some(now);
+        self.reset(now);
     }
 
     fn reset(&mut self, now: Instant) {
@@ -55,7 +58,9 @@ impl Sampler {
 
     pub(super) fn sample(&mut self) -> Option<Reading> {
         self.measured_at = None;
-        let hw = hwinfo::read();
+        // A short sleep may leave the pre-sleep HWiNFO mapping inside its
+        // normal 15-second validity window. Only resume with a fresh poll.
+        let hw = hwinfo::read().filter(|&(_, age)| self.after_reset(Instant::now(), age));
         let published = hw
             .map(|(t, _)| (Source::HwInfo, t))
             .or_else(|| core_temp::read().map(|t| (Source::CoreTemp, t)));
@@ -71,6 +76,20 @@ impl Sampler {
 
     pub(super) fn measured_at(&self) -> Option<Instant> {
         self.measured_at
+    }
+
+    fn after_reset(&self, now: Instant, age: Duration) -> bool {
+        self.invalidated
+            .is_none_or(|t| now.saturating_duration_since(t) >= age)
+    }
+
+    pub(super) fn expires(&self, source: Option<Source>) -> Option<Instant> {
+        let age = match source? {
+            Source::RyzenMaster => MAX_AGE,
+            Source::HwInfo => Duration::from_secs(hwinfo::MAX_AGE),
+            Source::CoreTemp => return None,
+        };
+        Some(self.measured_at? + age)
     }
 
     pub(super) fn pending(&self) -> bool {
@@ -146,6 +165,29 @@ mod tests {
     use super::*;
     fn never() -> Probe {
         panic!("unexpected probe")
+    }
+
+    #[test]
+    fn short_suspend_rejects_earlier_shared_sample_and_late_probe() {
+        let (tx, rx) = mpsc::channel();
+        let mut s = Sampler {
+            pending: Some(rx),
+            next: Some(Instant::now() + RETRY),
+            ..Default::default()
+        };
+        s.invalidate();
+        let now = s.invalidated.unwrap();
+        tx.send((now, Probe::Reading(96))).unwrap();
+        assert_eq!(s.poll(now, None, true, never), None);
+        assert!(!s.after_reset(now, Duration::from_secs(2)));
+        assert!(!s.after_reset(now + Duration::from_secs(1), Duration::from_secs(3)));
+        assert!(s.after_reset(now + Duration::from_secs(2), Duration::from_secs(1)));
+        s.measured_at = Some(now);
+        assert_eq!(s.expires(Some(Source::RyzenMaster)), Some(now + MAX_AGE));
+        assert_eq!(
+            s.expires(Some(Source::HwInfo)),
+            Some(now + Duration::from_secs(15))
+        );
     }
 
     #[test]

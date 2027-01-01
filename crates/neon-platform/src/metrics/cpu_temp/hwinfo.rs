@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const NAME: &str = r"Global\HWiNFO_SENS_SM2";
 const HEADER: usize = 44;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
-const MAX_AGE: u64 = 15;
+pub(super) const MAX_AGE: u64 = 15;
 
 pub(super) fn read() -> Option<(i32, Duration)> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();

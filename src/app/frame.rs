@@ -56,10 +56,12 @@ fn sensor_change_rearms_only_the_cpu_alarm() {
 
 impl App {
     fn publish_metrics(&mut self, stats: Snapshot) {
-        self.dock.speed(stats.network);
-        self.dock.temperatures(stats.cpu_c, stats.gpu_c);
-        self.others
-            .each(|d| d.temperatures(stats.cpu_c, stats.gpu_c));
+        let update = |dock: &mut crate::dock::Dock| {
+            dock.speed(stats.network);
+            dock.temperatures(stats.cpu_c, stats.gpu_c);
+        };
+        update(&mut self.dock);
+        self.others.each(update);
         self.extras.metrics();
         self.stats = stats;
         self.schedule.mark(1);
