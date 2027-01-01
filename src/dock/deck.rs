@@ -219,6 +219,7 @@ impl Content {
 pub(super) struct Deck {
     layer: Option<Layer>,
     content: Option<Content>,
+    painted_page: Option<usize>,
     rect: Rect,
     origin: Option<(i32, i32)>,
     grab: Option<(Target, POINT)>,
@@ -241,6 +242,7 @@ impl Deck {
             l.hide()
         }
         self.content = None;
+        self.painted_page = None;
         self.hot = None;
     }
     fn at(&self, p: POINT) -> Option<Target> {
@@ -253,6 +255,16 @@ impl Deck {
             ((p.y - r.y) * HEIGHT).div_euclid(r.h),
         )
     }
+    // Wheel messages and a new mouse-down can arrive before the next frame.
+    // Never dispatch an app or folder action for a page the user hasn't seen.
+    fn action_at(&self, p: POINT) -> Option<Target> {
+        let hit = self.at(p)?;
+        if matches!(hit, Target::Item(_)) && self.painted_page != Some(self.content.as_ref()?.page)
+        {
+            return None;
+        }
+        Some(hit)
+    }
     pub fn group(&self, p: POINT) -> Option<usize> {
         if let Some(Target::Group(i)) = self.at(p) {
             Some(i)
@@ -261,7 +273,7 @@ impl Deck {
         }
     }
     pub fn down(&mut self, h: HWND, p: POINT) {
-        self.grab = self.at(p).map(|k| {
+        self.grab = self.action_at(p).map(|k| {
             (
                 k,
                 POINT {
@@ -306,6 +318,10 @@ impl Deck {
         self.dirty = true;
     }
     pub fn scroll(&mut self, back: bool) {
+        // A pressed slot must still refer to the same entry on release or drop.
+        if matches!(self.grab, Some((Target::Item(_), _))) {
+            return;
+        }
         if let Some(c) = &mut self.content {
             c.page = if back {
                 c.page.saturating_sub(1)
@@ -337,7 +353,11 @@ impl Deck {
         if self.dirty || hot != self.hot {
             self.dirty = false;
             self.hot = hot;
-            l.upload(self.rect, &fit_image(c.paint(f, hot, drag), self.rect), 255);
+            if !l.upload(self.rect, &fit_image(c.paint(f, hot, drag), self.rect), 255) {
+                self.hide();
+                return false;
+            }
+            self.painted_page = Some(c.page);
             l.place(self.rect, HWND_TOPMOST);
         }
         false
@@ -406,7 +426,7 @@ impl Dock {
         self.dirty = true;
     }
     pub(super) fn deck_context(&mut self, p: POINT) {
-        let Some(Target::Item(i)) = self.deck.at(p) else {
+        let Some(Target::Item(i)) = self.deck.action_at(p) else {
             return;
         };
         if let Some(Entry::App(a)) = self.deck.content.as_ref().and_then(|c| c.item(i)) {
@@ -482,6 +502,32 @@ impl Dock {
             }
         }
     }
+}
+#[test]
+fn wheel_cannot_redirect_a_shelf_press_to_another_page() {
+    let mut deck = Deck {
+        content: Some(Content {
+            items: (0..=PAGE).map(|_| Entry::Add).collect(),
+            page: 0,
+            favorite: true,
+            style: 0,
+        }),
+        painted_page: Some(0),
+        rect: Rect::new(-804, 70, WIDTH * 3 / 2, HEIGHT * 3 / 2),
+        ..Deck::default()
+    };
+    let p = POINT { x: -726, y: 166 };
+    let first = deck.action_at(p).unwrap();
+    assert_eq!(first, Target::Item(0));
+    deck.grab = Some((first, p));
+    deck.scroll(false);
+    assert_eq!(deck.content.as_ref().unwrap().page, 0);
+    deck.grab = None;
+    deck.scroll(false);
+    assert_eq!(deck.content.as_ref().unwrap().page, 1);
+    assert_eq!(deck.action_at(p), None);
+    deck.painted_page = Some(1);
+    assert_eq!(deck.action_at(p), Some(Target::Item(0)));
 }
 #[test]
 fn hit_targets_and_demo() {
