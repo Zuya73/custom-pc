@@ -226,6 +226,11 @@ pub struct Binding {
 impl Binding {
     pub fn sync(&mut self, keys: Keys, owner: HWND) {
         let enable = keys.enabled();
+        // The worker can outlive the hook on a secondary fullscreen monitor.
+        // Key-up events while suspended will not reach us.
+        if !keys.volume {
+            crate::osd::reset_volume_keys();
+        }
         if KEYS.replace(keys).start != keys.start {
             STATE.set(Tap::default());
             if !self.hook.is_null() {

@@ -119,6 +119,7 @@ impl App {
             Event::Show => self.show(),
             Event::Resume => {
                 crate::motion::invalidate();
+                crate::osd::reset_volume_keys();
                 self.invalidate_metrics();
                 self.weather.resume();
                 self.poll_wall = Instant::now();

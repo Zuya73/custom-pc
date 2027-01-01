@@ -182,6 +182,10 @@ thread_local! {
     static HELD:std::cell::Cell<u8>=const{std::cell::Cell::new(0)};
     static PASSED:std::cell::Cell<u8>=const{std::cell::Cell::new(0)};
 }
+pub(crate) fn reset_volume_keys() {
+    HELD.set(0);
+    PASSED.set(0);
+}
 // Called on the UI thread by the binding. Keep COM, rendering and waits out
 // of the keyboard callback. Only consume a press accepted by a live worker.
 pub fn volume_key(key: u16, down: bool, modified: bool) -> bool {
@@ -210,12 +214,16 @@ pub fn volume_key(key: u16, down: bool, modified: bool) -> bool {
     let accepted = !modified
         && ROUTE.with_borrow(|slot| {
             slot.as_ref().is_some_and(|r| {
-                r.ready.load(Ordering::Acquire)
-                    && match r.tx.try_send(command) {
-                        Ok(()) => true,
-                        Err(std::sync::mpsc::TrySendError::Full(_)) => repeat,
-                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
-                    }
+                // A temporary endpoint outage should not hand a held key over
+                // to Windows. A fresh press still falls back immediately.
+                if !r.ready.load(Ordering::Acquire) {
+                    return repeat;
+                }
+                match r.tx.try_send(command) {
+                    Ok(()) => true,
+                    Err(std::sync::mpsc::TrySendError::Full(_)) => repeat,
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+                }
             })
         });
     if accepted {
@@ -307,8 +315,7 @@ impl Worker {
     fn bind(&mut self, enabled: bool) {
         if self.bound != enabled {
             self.bound = enabled;
-            HELD.set(0);
-            PASSED.set(0);
+            reset_volume_keys();
             ROUTE.set(enabled.then(|| self.route.clone()));
         }
     }
@@ -674,6 +681,58 @@ fn read_only_osd() {
 mod controls {
     use super::*;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    #[test]
+    fn suspended_shortcuts_forget_missed_volume_releases() {
+        let (tx, rx) = sync_channel(2);
+        let mut worker = Worker {
+            route: Route {
+                tx,
+                ready: Arc::new(AtomicBool::new(true)),
+            },
+            events: channel().1,
+            bound: false,
+        };
+        worker.bind(true);
+        assert!(volume_key(VK_VOLUME_MUTE, true, false));
+        assert_eq!(rx.try_recv(), Ok(Command::Toggle));
+        assert!(!volume_key(VK_VOLUME_UP, true, true));
+
+        // Fullscreen on a secondary display suspends the shortcuts but keeps
+        // the primary display's audio worker alive. Both releases go elsewhere.
+        crate::winkey::Binding::default().sync(crate::winkey::Keys::off(), std::ptr::null_mut());
+        assert!(volume_key(VK_VOLUME_MUTE, true, false));
+        assert_eq!(rx.try_recv(), Ok(Command::Toggle));
+        assert!(volume_key(VK_VOLUME_UP, true, false));
+        assert_eq!(rx.try_recv(), Ok(Command::Louder));
+    }
+
+    #[test]
+    fn transient_endpoint_loss_does_not_split_one_press_between_two_overlays() {
+        let (tx, rx) = sync_channel(1);
+        let ready = Arc::new(AtomicBool::new(true));
+        let mut worker = Worker {
+            route: Route {
+                tx,
+                ready: ready.clone(),
+            },
+            events: channel().1,
+            bound: false,
+        };
+        worker.bind(true);
+        assert!(volume_key(VK_VOLUME_DOWN, true, false));
+        assert_eq!(rx.try_recv(), Ok(Command::Quieter));
+        ready.store(false, Ordering::Release);
+        assert!(volume_key(VK_VOLUME_DOWN, true, false));
+        assert!(rx.try_recv().is_err());
+        ready.store(true, Ordering::Release);
+        assert!(volume_key(VK_VOLUME_DOWN, true, false));
+        assert_eq!(rx.try_recv(), Ok(Command::Quieter));
+        assert!(volume_key(VK_VOLUME_DOWN, false, false));
+        ready.store(false, Ordering::Release);
+        assert!(!volume_key(VK_VOLUME_DOWN, true, false));
+        assert!(!volume_key(VK_VOLUME_DOWN, false, false));
+    }
+
     #[test]
     fn inventory_failure_keeps_volume_keys_only_for_a_working_output() {
         let (tx, rx) = sync_channel(1);
