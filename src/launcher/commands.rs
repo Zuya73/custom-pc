@@ -70,6 +70,9 @@ impl Launcher {
     }
     pub fn history(&mut self, enabled: bool) {
         self.history = enabled;
+        if !enabled {
+            self.recent_jobs.clear();
+        }
         if !enabled && !self.recent.is_empty() {
             self.recent.clear();
             self.filter()

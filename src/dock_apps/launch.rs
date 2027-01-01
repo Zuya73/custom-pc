@@ -1,4 +1,4 @@
-//! Pinned apps can trigger slow shell handlers or a consent prompt. Never
+//! Shortcuts and folders can trigger slow shell handlers or a consent prompt. Never
 //! wait for them in the desktop message loop or the window enumeration worker.
 use super::*;
 use std::cell::RefCell;
@@ -18,8 +18,32 @@ thread_local! {
     static PENDING: RefCell<Pending> = RefCell::new(Pending::default());
 }
 
-pub(super) fn open(path: &Path) {
-    PENDING.with_borrow_mut(|pending| pending.submit(path, execute));
+pub(crate) fn open(path: &Path) -> bool {
+    PENDING.with_borrow_mut(|pending| pending.submit(path, execute))
+}
+
+pub(crate) fn open_folder(path: &Path) -> bool {
+    // A favorite can be on a sleeping disk or an unavailable network share.
+    PENDING.with_borrow_mut(|pending| {
+        pending.submit(path, |path| {
+            path.is_absolute() && path.is_dir() && execute(path)
+        })
+    })
+}
+
+pub(crate) fn open_recorded(path: &Path) -> Option<Receiver<PathBuf>> {
+    let (tx, rx) = mpsc::channel();
+    PENDING.with_borrow_mut(|pending| {
+        pending
+            .submit(path, move |path| {
+                let ok = execute(path);
+                if ok {
+                    let _ = tx.send(path.to_owned());
+                }
+                ok
+            })
+            .then_some(rx)
+    })
 }
 
 pub(crate) fn poll() -> Option<&'static str> {
@@ -41,29 +65,31 @@ impl Pending {
         });
     }
 
-    fn submit(&mut self, path: &Path, run: impl FnOnce(&Path) -> bool + Send + 'static) {
+    fn submit(&mut self, path: &Path, run: impl FnOnce(&Path) -> bool + Send + 'static) -> bool {
         self.collect();
         if self.jobs.iter().any(|(p, _)| p == path) {
-            return;
+            return true;
         }
         // Do not queue stale clicks for later replay. One stalled handler
         // should not prevent launching another application.
         if self.jobs.len() >= LIMIT {
             self.notice = Some(BUSY);
-            return;
+            return false;
         }
         let target = path.to_owned();
         let (tx, rx) = mpsc::channel();
         if std::thread::Builder::new()
-            .name("neon-pin-launch".into())
+            .name("neon-shell-launch".into())
             .spawn(move || {
                 let _ = tx.send(run(&target));
             })
             .is_ok()
         {
             self.jobs.push((path.to_owned(), rx));
+            true
         } else {
             self.notice = Some(FAILED);
+            false
         }
     }
 }
@@ -93,6 +119,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_favorite_fails_on_worker_without_opening_a_file() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        assert!(file.is_file());
+        assert!(open_folder(&file));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(message) = poll() {
+                assert_eq!(message, FAILED);
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(poll().is_none());
+    }
+
+    #[test]
     fn blocked_shell_does_not_capture_another_launch_or_repeat_the_first() {
         let mut pending = Pending::default();
         let (release, wait) = mpsc::channel();
@@ -102,7 +145,7 @@ mod tests {
             let _ = wait.recv_timeout(Duration::from_secs(5));
             false
         });
-        pending.submit(slow, |_| panic!("duplicate launch"));
+        assert!(pending.submit(slow, |_| panic!("duplicate launch")));
         assert_eq!(pending.jobs.len(), 1);
         pending.submit(Path::new("other.exe"), move |_| tx.send(()).is_ok());
         rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -128,7 +171,7 @@ mod tests {
             pending.jobs.push((format!("{i}.lnk").into(), rx));
             senders.push(tx);
         }
-        pending.submit(Path::new("extra.lnk"), |_| panic!("unexpected launch"));
+        assert!(!pending.submit(Path::new("extra.lnk"), |_| panic!("unexpected launch")));
         assert_eq!(pending.notice.take(), Some(BUSY));
         drop(senders);
         pending.collect();

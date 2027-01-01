@@ -21,7 +21,7 @@ use crate::{
     },
 };
 pub(crate) use favorites::pick_dir;
-use index::{index, open, quick};
+use index::{index, quick};
 use lookup::rank;
 pub(crate) use neon_core::launcher::lookup;
 use power::timer_minutes;
@@ -124,6 +124,7 @@ pub struct Launcher {
     focus: bool,
     failed: bool,
     recent: Vec<PathBuf>,
+    recent_jobs: Vec<Receiver<PathBuf>>,
     history: bool,
     pub pending_panel: Option<usize>,
     power: Option<usize>,
@@ -177,6 +178,7 @@ impl Launcher {
             focus: false,
             failed: false,
             recent: Vec::new(),
+            recent_jobs: Vec::new(),
             history: false,
             pending_panel: None,
             power: None,
@@ -191,6 +193,9 @@ impl Launcher {
         self.owner = owner;
     }
     pub fn show(&mut self, search: bool) {
+        // Only reorder on open. A late shell response must not move an item
+        // under the pointer while the user is already choosing an app.
+        self.collect_recent();
         self.favorites = false;
         if self.scanned.elapsed() > Duration::from_secs(120) {
             self.updates = index();

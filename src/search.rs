@@ -1,8 +1,3 @@
-use std::ptr::{null, null_mut};
-use windows_sys::{
-    core::w,
-    Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
-};
 pub fn settings() -> [(&'static str, &'static str); 26] {
     [
         ("Звук", "ms-settings:sound"),
@@ -48,17 +43,7 @@ pub fn files(query: &str) {
     if query.trim().is_empty() {
         return;
     }
-    let target = crate::layer::wide(&uri(query));
-    unsafe {
-        ShellExecuteW(
-            null_mut(),
-            w!("open"),
-            target.as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        );
-    }
+    crate::dock_apps::launch::open(std::path::Path::new(&uri(query)));
 }
 #[test]
 fn encoded_query() {

@@ -1,19 +1,16 @@
 //! Build the local shortcut index off the UI thread, then stream icon updates.
 use super::{Entry, Update};
-use crate::{dock_apps, layer::wide};
+use crate::dock_apps;
 use std::{
     ffi::OsString,
     fs,
-    os::windows::{
-        ffi::{OsStrExt, OsStringExt},
-        fs::MetadataExt,
-    },
+    os::windows::{ffi::OsStringExt, fs::MetadataExt},
     path::{Path, PathBuf},
-    ptr::{null, null_mut},
+    ptr::null_mut,
     sync::mpsc::{self, Receiver},
     thread,
 };
-use windows_sys::Win32::UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL};
+use windows_sys::Win32::UI::Shell::*;
 pub(super) fn folder(csidl: u32) -> Option<PathBuf> {
     let mut buf = [0u16; 260];
     let hr = unsafe { SHGetFolderPathW(null_mut(), csidl as i32, null_mut(), 0, buf.as_mut_ptr()) };
@@ -116,21 +113,8 @@ pub(super) fn index() -> Receiver<Update> {
     });
     rx
 }
-pub(super) fn open(path: &Path) -> bool {
-    let target: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-    unsafe {
-        ShellExecuteW(
-            null_mut(),
-            wide("open").as_ptr(),
-            target.as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        ) as usize
-            > 32
-    }
-}
 pub(super) fn quick(i: usize) -> bool {
+    use dock_apps::launch::open;
     match i {
         0 => folder(CSIDL_PERSONAL).is_some_and(|p| open(&p)),
         1 => open(Path::new("ms-settings:")),

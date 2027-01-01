@@ -4,6 +4,31 @@ fn empty_menu() -> Launcher {
 }
 
 #[test]
+fn recent_apps_wait_for_success_and_respect_history_changes() {
+    let mut menu = empty_menu();
+    menu.history(true);
+    let (slow, waiting) = std::sync::mpsc::channel();
+    let (done, success) = std::sync::mpsc::channel();
+    menu.recent_jobs
+        .extend([waiting, success, std::sync::mpsc::channel().1]);
+    menu.show(false);
+    assert!(menu.recent.is_empty());
+    assert_eq!(menu.recent_jobs.len(), 2);
+    let path = PathBuf::from("editor.lnk");
+    done.send(path.clone()).unwrap();
+    menu.tick();
+    assert!(menu.recent.is_empty());
+    menu.show(false);
+    assert_eq!(menu.recent, [path]);
+    assert_eq!(menu.recent_jobs.len(), 1);
+    menu.history(false);
+    menu.history(true);
+    assert!(slow.send("old.lnk".into()).is_err());
+    menu.show(false);
+    assert!(menu.recent.is_empty());
+}
+
+#[test]
 fn enter_is_routed_to_power_dialog_before_calculator() {
     let mut menu = empty_menu();
     menu.query = "1+2".into();

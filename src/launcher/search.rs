@@ -129,6 +129,21 @@ impl Launcher {
             self.dirty = true;
         }
     }
+    pub(super) fn collect_recent(&mut self) {
+        self.recent_jobs.retain(|job| {
+            match job.try_recv() {
+                Ok(path) => {
+                    self.recent.retain(|p| *p != path);
+                    self.recent.insert(0, path);
+                    self.recent.truncate(4);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+                Err(_) => {}
+            }
+            false
+        });
+    }
+
     pub(super) fn launch(&mut self, i: usize) -> bool {
         let Some(&j) = self.results.get(i) else {
             return false;
@@ -142,15 +157,16 @@ impl Launcher {
             return false;
         }
         let path = &self.entries[j].path;
-        self.failed = !open(path);
-        if !self.failed {
-            crate::feedback::play(crate::feedback::Cue::Tap);
-            if self.history {
-                self.recent.retain(|p| p != path);
-                self.recent.insert(0, path.clone());
-                self.recent.truncate(4);
+        self.failed = if self.history {
+            if let Some(job) = dock_apps::launch::open_recorded(path) {
+                self.recent_jobs.push(job);
+                false
+            } else {
+                true
             }
-        }
+        } else {
+            !dock_apps::launch::open(path)
+        };
         self.dirty = true;
         !self.failed
     }

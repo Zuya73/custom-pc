@@ -1,7 +1,4 @@
-use super::{
-    index::{folder, open},
-    Launcher, MAX_FAVORITES,
-};
+use super::{index::folder, Launcher, MAX_FAVORITES};
 use std::{ffi::OsString, fs, os::windows::ffi::OsStringExt, path::PathBuf, sync::mpsc, thread};
 use windows_sys::Win32::UI::Shell::{CSIDL_MYMUSIC, CSIDL_MYPICTURES, CSIDL_PERSONAL};
 pub(crate) fn pick_dir() -> Option<PathBuf> {
@@ -63,7 +60,7 @@ impl Launcher {
     }
     pub fn favorite_open(&mut self, i: usize) -> bool {
         if let Some(path) = self.dirs.get(i) {
-            self.failed = !path.is_dir() || !open(path);
+            self.failed = !crate::dock_apps::launch::open_folder(path);
             return !self.failed;
         }
         if self.picker.is_none() && self.dirs.len() < MAX_FAVORITES {

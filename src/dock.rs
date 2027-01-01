@@ -64,16 +64,7 @@ fn language() -> String {
     }
 }
 fn open(uri: &str) {
-    unsafe {
-        ShellExecuteW(
-            null_mut(),
-            w!("open"),
-            wide(uri).as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        );
-    }
+    dock_apps::launch::open(std::path::Path::new(uri));
 }
 fn hotkey(keys: &[u16]) {
     // Generate only a complete user-requested Windows shell accelerator.
