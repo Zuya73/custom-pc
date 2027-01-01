@@ -80,15 +80,11 @@ impl Output {
         None
     }
 }
-fn scan() -> windows::core::Result<(Output, Option<IAudioEndpointVolume>)> {
+fn inventory(
+    devices: &IMMDeviceEnumerator,
+    current: Option<String>,
+) -> windows::core::Result<Output> {
     unsafe {
-        let devices: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)?;
-        let default = devices.GetDefaultAudioEndpoint(eRender, eMultimedia).ok();
-        let current = default.as_ref().and_then(device_id);
-        let volume = default
-            .as_ref()
-            .and_then(|d| d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok());
         let list = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
         let mut names = BTreeMap::new();
         for index in 0..list.GetCount()? {
@@ -100,7 +96,33 @@ fn scan() -> windows::core::Result<(Output, Option<IAudioEndpointVolume>)> {
                 );
             }
         }
-        Ok((Output { names, current }, volume))
+        Ok(Output { names, current })
+    }
+}
+// The notification inventory can race a hot unplug. Only the default endpoint
+// determines key ownership, even if a different device disappears mid-scan.
+fn publish_endpoint(
+    ready: &AtomicBool,
+    level: Option<Level>,
+    list: impl FnOnce() -> windows::core::Result<Output>,
+) -> windows::core::Result<Output> {
+    ready.store(level.is_some(), Ordering::Release);
+    list()
+}
+fn scan(ready: &AtomicBool) -> windows::core::Result<Output> {
+    unsafe {
+        let devices: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)
+                .inspect_err(|_| ready.store(false, Ordering::Release))?;
+        let default = devices.GetDefaultAudioEndpoint(eRender, eMultimedia).ok();
+        let level = default
+            .as_ref()
+            .and_then(|d| d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok())
+            .as_ref()
+            .and_then(read);
+        publish_endpoint(ready, level, || {
+            inventory(&devices, default.as_ref().and_then(device_id))
+        })
     }
 }
 fn read(v: &IAudioEndpointVolume) -> Option<Level> {
@@ -217,17 +239,18 @@ fn observe(
     loop {
         if Instant::now() >= next {
             next = Instant::now() + Duration::from_secs(3);
-            match scan() {
-                Ok((info, device)) => {
-                    ready.store(device.as_ref().and_then(read).is_some(), Ordering::Release);
-                    if let Some(change) = previous.as_ref().and_then(|old| info.change(old)) {
-                        if events.send(change).is_err() {
-                            break;
-                        }
+            let was_ready = ready.load(Ordering::Acquire);
+            if let Ok(info) = scan(&ready) {
+                if let Some(change) = previous.as_ref().and_then(|old| info.change(old)) {
+                    if events.send(change).is_err() {
+                        break;
                     }
-                    previous = Some(info);
                 }
-                Err(_) => ready.store(false, Ordering::Release),
+                previous = Some(info);
+            }
+            if was_ready && !ready.load(Ordering::Acquire) {
+                // Retry a transient endpoint transition once, then return to idle polling.
+                next = Instant::now() + Duration::from_millis(200);
             }
         }
         match refresh.recv_timeout(next.saturating_duration_since(Instant::now())) {
@@ -246,7 +269,7 @@ fn observe(
                 }
                 None => {
                     ready.store(false, Ordering::Release);
-                    next = Instant::now() + Duration::from_secs(1);
+                    next = next.min(Instant::now() + Duration::from_millis(200));
                 }
             },
             Err(RecvTimeoutError::Disconnected) => break,
@@ -610,8 +633,9 @@ fn read_only_osd() {
     let count = std::thread::spawn(|| unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
         let count = {
-            let (out, vol) = scan().unwrap();
-            assert!(vol.as_ref().and_then(read).is_some());
+            let ready = AtomicBool::new(false);
+            let out = scan(&ready).unwrap();
+            assert!(ready.load(Ordering::Acquire));
             out.names.len()
         };
         CoUninitialize();
@@ -650,6 +674,36 @@ fn read_only_osd() {
 mod controls {
     use super::*;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    #[test]
+    fn inventory_failure_keeps_volume_keys_only_for_a_working_output() {
+        let (tx, rx) = sync_channel(1);
+        let ready = Arc::new(AtomicBool::new(false));
+        let mut worker = Worker {
+            route: Route {
+                tx,
+                ready: ready.clone(),
+            },
+            events: channel().1,
+            bound: false,
+        };
+        worker.bind(true);
+        assert!(publish_endpoint(&ready, Some((100, false)), || {
+            assert!(volume_key(VK_VOLUME_DOWN, true, false));
+            Err(windows::core::Error::from_hresult(
+                windows::Win32::Foundation::E_FAIL,
+            ))
+        })
+        .is_err());
+        assert!(volume_key(VK_VOLUME_DOWN, false, false));
+        assert_eq!(rx.try_recv(), Ok(Command::Quieter));
+        assert!(volume_key(VK_VOLUME_UP, true, false));
+        assert!(volume_key(VK_VOLUME_UP, false, false));
+        assert_eq!(rx.try_recv(), Ok(Command::Louder));
+        publish_endpoint(&ready, None, || Ok(Output::default())).unwrap();
+        assert!(!volume_key(VK_VOLUME_UP, true, false));
+        assert!(!volume_key(VK_VOLUME_UP, false, false));
+        assert!(rx.try_recv().is_err());
+    }
     #[test]
     fn held_volume_key_never_switches_overlays_on_modifiers_or_queue_pressure() {
         let (tx, rx) = sync_channel(1);
