@@ -72,12 +72,13 @@ impl Launcher {
         &mut self,
         path: PathBuf,
         h: windows_sys::Win32::Foundation::HWND,
+        p: windows_sys::Win32::Foundation::POINT,
         apps: &mut dock_apps::Apps,
     ) {
         self.custom = Collections::read();
         let names = self.custom.names();
         let selected = self.custom.find(&path);
-        let cmd = apps.pin_entry(&path, h, &names, selected);
+        let cmd = apps.pin_entry(&path, h, p, &names, selected);
         match cmd {
             2 => {
                 self.creating = Some((path, String::new()));

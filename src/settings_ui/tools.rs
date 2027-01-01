@@ -168,7 +168,7 @@ impl Session {
             self.message = "В избранном уже 64 настройки";
             return;
         }
-        self.remember(s.clone());
+        let previous = s.clone();
         if let Some(i) = s.favorites.iter().position(|v| *v == key) {
             s.favorites.remove(i);
             self.message = "Удалено из избранного";
@@ -176,6 +176,7 @@ impl Session {
             s.favorites.push(key);
             self.message = "Добавлено в избранное";
         }
+        self.remember(previous, s);
     }
 }
 
@@ -471,11 +472,86 @@ impl Slider {
         }
         true
     }
+
+    // Both click and lost mouse-up use this path. Replay only the dragged
+    // control against live settings, never install the entire preview.
+    pub(super) fn commit(self, s: &mut Settings, session: &mut Session, work: Rect) -> bool {
+        let Some(delta) = self.delta.filter(|&d| d != 0) else {
+            return false;
+        };
+        if range(self.action, s, self.card) != Some(self.range) {
+            session.message = "Параметр изменился во время перетаскивания";
+            return false;
+        }
+        let selected = std::mem::replace(&mut session.card, self.card);
+        let changed = session.change(s, self.action, delta, work);
+        session.card = selected;
+        changed
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn undo_redo_preserve_desktop_moves_and_other_widget_changes() {
+        let area = Rect::new(0, 0, 1920, 1080);
+        let mut s = Settings::new(area);
+        let mut session = Session::new(&s);
+        let alpha = s.widget_alpha[0];
+        assert!(session.change(&mut s, Action::Alpha, -1, area));
+        s.panels[0].x -= 55;
+        s.widget_alpha[1] = 45;
+        let moved = s.panels[0];
+        assert!(session.undo(&mut s));
+        assert_eq!(s.panels[0], moved);
+        assert_eq!(s.widget_alpha[0], alpha);
+        assert_eq!(s.widget_alpha[1], 45);
+        s.dock_set = 2;
+        assert!(session.redo(&mut s));
+        assert_eq!(s.dock_set, 2);
+        assert_eq!(s.panels[0], moved);
+        assert_eq!(s.widget_alpha[0], alpha - 5);
+        assert_eq!(s.widget_alpha[1], 45);
+    }
+    #[test]
+    fn superseded_fields_are_not_redone() {
+        let area = Rect::new(0, 0, 1920, 1080);
+        let mut s = Settings::new(area);
+        s.widget_alpha[0] = 55;
+        s.widget_glow[0] = 10;
+        let mut session = Session::new(&s);
+        assert!(session.change(&mut s, Action::ResetCard, 1, area));
+        s.widget_alpha[0] = 85;
+        assert!(session.undo(&mut s));
+        assert_eq!(s.widget_alpha[0], 85);
+        assert_eq!(s.widget_glow[0], 10);
+        s.widget_alpha[0] = 55;
+        assert!(session.redo(&mut s));
+        assert_eq!(s.widget_alpha[0], 55);
+        assert_eq!(s.widget_glow[0], 0);
+    }
+    #[test]
+    fn slider_applies_only_its_control_and_rejects_conflicting_changes() {
+        let area = Rect::new(0, 0, 1920, 1080);
+        let mut s = Settings::new(area);
+        let mut session = Session::new(&s);
+        let mut slider = Slider::begin(&s, Action::Alpha, 2, false).unwrap();
+        slider.motion(&s, 243, area);
+        s.dock_set = 3;
+        s.widget_alpha[1] = 60;
+        assert!(slider.commit(&mut s, &mut session, area));
+        assert_eq!(session.card, 0);
+        assert_eq!(s.widget_alpha[2], 40);
+        assert_eq!(s.widget_alpha[1], 60);
+        assert_eq!(s.dock_set, 3);
+        let mut slider = Slider::begin(&s, Action::Alpha, 2, false).unwrap();
+        slider.motion(&s, 495, area);
+        s.widget_alpha[2] = 70;
+        assert!(!slider.commit(&mut s, &mut session, area));
+        assert!(!session.undo(&mut s));
+        assert_eq!(s.widget_alpha[2], 70);
+    }
     #[test]
     fn card_order_and_saved_favorites_keep_their_ids() {
         let area = Rect::new(0, 0, 1920, 1080);

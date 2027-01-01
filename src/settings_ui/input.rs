@@ -128,18 +128,14 @@ impl Center {
         if let Some(mut drag) = v.slider.take() {
             drag.motion(cfg, x, area());
             self.last = None;
-            if drag.draft != *cfg {
-                v.session.remember(std::mem::replace(cfg, drag.draft));
-                return true;
-            }
-            return false;
+            return drag.commit(cfg, &mut v.session, area());
         }
         if v.tab == 15 && (v.session.editor.dragging() || layout_editor::contains(x, y)) {
             self.last = None;
             let old = cfg.clone();
             let changed = v.session.editor.click(cfg, x, y);
             if changed {
-                v.session.remember(old);
+                v.session.remember(old, cfg);
             }
             return changed;
         }

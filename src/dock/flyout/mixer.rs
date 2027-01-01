@@ -4,9 +4,6 @@ use super::*;
 use std::collections::HashMap;
 use std::sync::mpsc::RecvTimeoutError;
 use windows::core::Interface;
-use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
-};
 
 pub mod bridge;
 mod profiles;
@@ -28,27 +25,14 @@ pub struct Row {
 }
 
 fn process_name(pid: u32) -> Option<String> {
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return None;
-        }
-        let mut buf = [0; 1024];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
-        CloseHandle(handle);
-        if ok == 0 {
-            return None;
-        }
-        let full = String::from_utf16_lossy(&buf[..len as usize]);
-        let raw = std::path::Path::new(&full).file_stem()?.to_str()?;
-        let mut chars = raw.chars();
-        Some(format!(
-            "{}{}",
-            chars.next()?.to_uppercase(),
-            chars.as_str()
-        ))
-    }
+    let full = neon_platform::process::path_for_pid(pid)?;
+    let raw = std::path::Path::new(&full).file_stem()?.to_str()?;
+    let mut chars = raw.chars();
+    Some(format!(
+        "{}{}",
+        chars.next()?.to_uppercase(),
+        chars.as_str()
+    ))
 }
 
 fn read(volume: &ISimpleAudioVolume) -> windows::core::Result<(u8, bool)> {

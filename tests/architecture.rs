@@ -6,6 +6,7 @@ use std::{
     process::Command,
 };
 use syn::{
+    ext::IdentExt,
     visit::{self, Visit},
     Item, UseTree,
 };
@@ -84,15 +85,43 @@ struct Boundary<'a> {
 }
 impl Boundary<'_> {
     fn check(&self, parent: &str, name: &str) {
+        let name = name.strip_prefix("r#").unwrap_or(name);
+        if self.path.starts_with(Path::new(ROOT).join("src")) {
+            assert_ne!(
+                name,
+                "QueryFullProcessImageNameW",
+                "{} must use neon_platform::process",
+                self.path.display()
+            );
+            // Lock-screen fallback already runs in a dedicated worker.
+            if !self.path.ends_with("launch.rs") && !self.path.ends_with("lock_art.rs") {
+                assert!(
+                    !matches!(
+                        name,
+                        "ShellExecuteW" | "ShellExecuteExW" | "ShellExecuteA" | "ShellExecuteExA"
+                    ),
+                    "{} must use the asynchronous launch service",
+                    self.path.display()
+                );
+            }
+        }
         let io = parent == "std"
             && matches!(
                 name,
-                "fs" | "net" | "process" | "env" | "thread" | "time" | "os"
+                "fs" | "net" | "process" | "env" | "thread" | "time" | "os" | "*"
             );
         let reverse = matches!(parent, "crate" | "super") && name == "app";
         assert!(
             !(self.core && io || self.outside_app && reverse),
             "{} cannot depend on {parent}::{name}",
+            self.path.display()
+        );
+    }
+
+    fn check_alias(&self, name: &str) {
+        assert!(
+            !(self.core && name == "std" || self.outside_app && matches!(name, "crate" | "super")),
+            "{} cannot alias {name}",
             self.path.display()
         );
     }
@@ -105,23 +134,33 @@ impl Boundary<'_> {
                 }
             }
             UseTree::Path(p) => {
-                self.check(parent, &p.ident.to_string());
-                self.import(&p.ident.to_string(), &p.tree);
+                let name = p.ident.unraw().to_string();
+                self.check(parent, &name);
+                self.import(&name, &p.tree);
             }
             UseTree::Name(n) => self.check(parent, &n.ident.to_string()),
-            UseTree::Rename(n) => self.check(parent, &n.ident.to_string()),
-            UseTree::Glob(_) => {}
+            UseTree::Rename(n) => {
+                let name = n.ident.unraw().to_string();
+                self.check(parent, &name);
+                self.check_alias(if name == "self" { parent } else { &name });
+            }
+            UseTree::Glob(_) => self.check(parent, "*"),
         }
     }
 }
 impl<'ast> Visit<'ast> for Boundary<'_> {
+    fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
+        if node.rename.is_some() {
+            self.check_alias(&node.ident.unraw().to_string());
+        }
+    }
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
         self.import("", &node.tree);
     }
     fn visit_path(&mut self, path: &'ast syn::Path) {
         let mut last = String::new();
         for segment in &path.segments {
-            let name = segment.ident.to_string();
+            let name = segment.ident.unraw().to_string();
             self.check(&last, &name);
             last = name;
         }
@@ -137,12 +176,44 @@ impl<'ast> Visit<'ast> for Boundary<'_> {
     }
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
         assert!(
-            !node.path.is_ident("include"),
+            !node
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident.unraw() == "include"),
             "source inclusion in {}",
             self.path.display()
         );
         visit::visit_macro(self, node);
     }
+}
+
+#[test]
+fn core_rejects_root_aliases_globs_and_qualified_source_inclusion() {
+    let check = |source: &str| {
+        let syntax = syn::parse_file(source).unwrap();
+        std::panic::catch_unwind(|| {
+            Boundary {
+                path: Path::new("core.rs"),
+                core: true,
+                outside_app: false,
+            }
+            .visit_file(&syntax)
+        })
+        .is_err()
+    };
+    for source in [
+        "use std as sys; fn load() { let _ = sys::fs::read(path); }",
+        "use std::{self as sys, str};",
+        "extern crate std as sys;",
+        "use std::*; fn load() { let _ = fs::read(path); }",
+        "use ::std::{str, *};",
+        "use r#std::r#fs;",
+        r#"std::include!("other.rs");"#,
+    ] {
+        assert!(check(source), "unexpectedly accepted {source}");
+    }
+    assert!(!check("use std::{collections::BTreeMap as Map, str};"));
 }
 
 #[test]

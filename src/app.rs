@@ -57,6 +57,7 @@ struct App {
     profiles: crate::bindings::Profiles,
     clean: bool,
     safe: bool,
+    settings_file: Option<crate::config::SettingsFile>,
     usb: crate::indicators::Usb,
     schedule: crate::efficiency::Schedule,
     edge_tick: Instant,
@@ -121,10 +122,22 @@ impl App {
             std::env::args().nth(1).as_deref(),
             Some("--safe-mode" | "--recovered")
         );
-        let cfg = if safe {
-            recovery_settings(area)
+        // A broken file disables writes, independently of explicit safe mode.
+        // Keep the normal UI readiness handshake during an installer restart.
+        let (settings_file, cfg, warning) = if safe {
+            (None, recovery_settings(area), None)
         } else {
-            Settings::load(area, crate::layer::work_for)
+            match crate::config::SettingsFile::open(area, crate::layer::work_for) {
+                Ok((file, cfg)) => (Some(file), cfg, None),
+                Err(e) => {
+                    let warning = if e.kind() == std::io::ErrorKind::InvalidData {
+                        "Ошибка settings.json · запись отключена"
+                    } else {
+                        "Нет доступа к settings.json"
+                    };
+                    (None, recovery_settings(area), Some(warning))
+                }
+            }
         };
         crate::motion::configure(&cfg);
         crate::palette::select(&cfg, None);
@@ -141,6 +154,7 @@ impl App {
             profiles: Default::default(),
             clean: false,
             safe,
+            settings_file,
             usb: Default::default(),
             schedule: Default::default(),
             edge_tick: Instant::now(),
@@ -198,15 +212,33 @@ impl App {
             app.weather.tick();
         }
         app.repaint();
+        if let Some(msg) = warning {
+            app.center.settings_warning(Some(msg));
+            app.toast.show(&app.fonts, msg);
+        }
         Some(app)
     }
-    fn save(&self) -> bool {
-        if !self.safe && self.profiles.persistent(&self.cfg).save().is_err() {
+    fn save(&mut self) -> bool {
+        let error = match &mut self.settings_file {
+            Some(file) => match file.save(&self.profiles.persistent(&self.cfg)) {
+                Ok(()) => {
+                    self.center.settings_warning(None);
+                    return true;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    "Файл изменён · перезапустите Neon"
+                }
+                Err(_) => "Не удалось сохранить настройки",
+            },
+            None if self.safe => "Безопасный режим · запись отключена",
+            None => "Проверьте settings.json и перезапустите Neon",
+        };
+        if !self.safe {
             crate::health::record(crate::health::Event::SaveFailed);
-            eprintln!("Не удалось сохранить настройки");
-            return false;
         }
-        true
+        self.center.settings_warning(Some(error));
+        self.toast.show(&self.fonts, error);
+        false
     }
     fn show(&mut self) {
         self.front = Instant::now() + Duration::from_secs(8);
@@ -375,6 +407,7 @@ pub fn run(smoke: bool) -> bool {
         }
         app.tray.add();
         let mut startup = crate::updates::Startup::pending();
+        let mut startup_menu = menu::StartupMenu::default();
         'ui: loop {
             // Bound input bursts without starving animation. PeekMessage also
             // dispatches sent messages when the posted queue is empty.
@@ -401,6 +434,12 @@ pub fn run(smoke: bool) -> bool {
                     clock.input();
                 }
                 for event in events {
+                    if startup.is_some()
+                        && !matches!(event, Event::Menu(h, _) if app.files.owns(h))
+                        && startup_menu.intercept(&event, GetForegroundWindow(), Instant::now())
+                    {
+                        continue;
+                    }
                     // Coalesce mouse motion only. Flush before button transitions so
                     // the last drag position is always applied before saving it.
                     if let Event::Move(p) = event {
@@ -430,6 +469,14 @@ pub fn run(smoke: bool) -> bool {
                         }
                         if check.tick(Instant::now()) {
                             startup = None;
+                            if let Some(menu) = startup_menu.take(
+                                GetForegroundWindow(),
+                                cursor(),
+                                Instant::now(),
+                                |p| WindowFromPoint(p),
+                            ) {
+                                app.handle(menu);
+                            }
                         }
                     }
                     last = Instant::now();

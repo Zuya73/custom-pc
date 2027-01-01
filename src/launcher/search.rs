@@ -160,14 +160,14 @@ impl Launcher {
         }
         let path = &self.entries[j].path;
         self.failed = if self.history {
-            if let Some(job) = dock_apps::launch::open_recorded(path) {
+            if let Some(job) = crate::launch::open_recorded(path) {
                 self.recent_jobs.push(job);
                 false
             } else {
                 true
             }
         } else {
-            !dock_apps::launch::open(path)
+            !crate::launch::open(path)
         };
         self.dirty = true;
         !self.failed

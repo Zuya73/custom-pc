@@ -6,22 +6,16 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, HashSet},
-    os::windows::{
-        ffi::{OsStrExt, OsStringExt},
-        fs::MetadataExt,
-    },
+    os::windows::{ffi::OsStringExt, fs::MetadataExt},
     path::{Path, PathBuf},
-    ptr::{null, null_mut},
+    ptr::null_mut,
     sync::mpsc::{channel, Receiver},
 };
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 use windows::{ApplicationModel::DataTransfer::*, Win32::System::WinRT::*};
-use windows_sys::{
-    core::w,
-    Win32::{
-        Foundation::*,
-        UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
-    },
+use windows_sys::Win32::{
+    Foundation::*,
+    UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 enum Kind {
     Clip(String),
@@ -354,18 +348,9 @@ impl Shelf {
                 });
             }
             Kind::Link(p) => {
-                let path = p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+                let path = p.clone();
                 self.close();
-                unsafe {
-                    ShellExecuteW(
-                        null_mut(),
-                        w!("open"),
-                        path.as_ptr(),
-                        null(),
-                        null(),
-                        SW_SHOWNORMAL,
-                    );
-                }
+                crate::launch::open(&path);
             }
         }
     }

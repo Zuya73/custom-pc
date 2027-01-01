@@ -129,18 +129,7 @@ impl Profiles {
         let Some((before, applied)) = &self.prior else {
             return s.clone();
         };
-        let merge = || -> Option<Settings> {
-            let mut current = serde_json::to_value(s).ok()?;
-            let old = serde_json::to_value(before).ok()?;
-            let set = serde_json::to_value(applied).ok()?;
-            for (k, v) in current.as_object_mut()? {
-                restore_field(v, &set[k], &old[k]);
-            }
-            let mut cfg: Settings = serde_json::from_value(current).ok()?;
-            cfg.retain_scene_from(s);
-            Some(cfg)
-        };
-        merge().unwrap_or_else(|| s.clone())
+        s.reverting(before, applied).unwrap_or_else(|| s.clone())
     }
     pub fn update(&mut self, s: &mut Settings, area: Rect) -> bool {
         let now = Instant::now();
@@ -206,22 +195,6 @@ impl Profiles {
             *s = base
         }
         true
-    }
-}
-fn restore_field(current: &mut Value, set: &Value, before: &Value) {
-    if set == before {
-        return;
-    }
-    if *current == *set {
-        *current = before.clone();
-        return;
-    }
-    if let (Value::Array(a), Value::Array(b), Value::Array(c)) = (current, set, before) {
-        if a.len() == b.len() && a.len() == c.len() {
-            for ((x, y), z) in a.iter_mut().zip(b).zip(c) {
-                restore_field(x, y, z)
-            }
-        }
     }
 }
 pub fn bench(cfg: Settings) -> Result<String, String> {

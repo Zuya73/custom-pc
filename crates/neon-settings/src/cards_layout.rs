@@ -8,14 +8,14 @@ impl Settings {
             self.extra[i - 4]
         }
     }
-    fn card_rect(&self, i: usize) -> Option<Rect> {
+    pub(crate) fn card_rect(&self, i: usize) -> Option<Rect> {
         if i < 4 {
             Some(self.panels[i])
         } else {
             self.extra_pos[i - 4]
         }
     }
-    fn put_card(&mut self, i: usize, r: Rect) {
+    pub(crate) fn put_card(&mut self, i: usize, r: Rect) {
         if i < 4 {
             self.panels[i] = r
         } else {

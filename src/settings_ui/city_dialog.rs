@@ -229,8 +229,9 @@ pub(super) fn key(session: &mut Session, s: &mut Settings, k: u16, ctrl: bool) -
                 if value == s.weather_city {
                     return false;
                 }
-                session.remember(s.clone());
+                let previous = s.clone();
                 s.weather_city = value;
+                session.remember(previous, s);
                 session.message = if s.weather_city.is_empty() {
                     "Город определяется по сети"
                 } else {

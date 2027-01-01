@@ -2,7 +2,7 @@ use super::*;
 
 impl App {
     pub(super) fn handle(&mut self, e: Event) {
-        if let Event::Key(h, k @ (0x21 | 0x22)) = e {
+        if let Event::Key(h, k @ (0x21 | 0x22), _) = e {
             let i = self
                 .widgets
                 .iter()
@@ -22,7 +22,7 @@ impl App {
             Event::Files(h, _, paths) if self.files.owns(h) => self.files.accept(paths),
             Event::Down(h, p) if self.files.owns(h) => self.files.down(p),
             Event::Click(h, p) if self.files.owns(h) => self.files.click(p, false),
-            Event::Menu(h) if self.files.owns(h) => self.files.click(cursor(), true),
+            Event::Menu(h, p) if self.files.owns(h) => self.files.click(p, true),
             Event::Switch(cmd) => {
                 if !self.fullscreen_focus
                     && self.cfg.panel_mode == PanelMode::Custom
@@ -43,9 +43,9 @@ impl App {
                 }
             }
             Event::Click(h, p) if self.shelf.owns(h) => self.shelf.click(p),
-            Event::Key(h, k) if self.shelf.owns(h) => self.shelf.key(k),
+            Event::Key(h, k, _) if self.shelf.owns(h) => self.shelf.key(k),
             Event::Char(h, c) if self.shelf.owns(h) => self.shelf.character(c),
-            Event::Down(h, _) | Event::Menu(h) if self.shelf.owns(h) || self.osd.owns(h) => {}
+            Event::Down(h, _) | Event::Menu(h, _) if self.shelf.owns(h) || self.osd.owns(h) => {}
             Event::Click(h, _) if self.osd.owns(h) => {
                 self.osd.dismiss();
                 self.dock.outputs();
@@ -68,12 +68,12 @@ impl App {
                     self.apply_settings()
                 }
             }
-            Event::Key(h, k) if self.center.owns(h) => {
+            Event::Key(h, k, _) if self.center.owns(h) => {
                 if self.center.key(k, &mut self.cfg, &self.fonts) {
                     self.apply_settings()
                 }
             }
-            Event::Menu(h) if self.center.owns(h) => {}
+            Event::Menu(h, _) if self.center.owns(h) => {}
             Event::Click(h, p) if self.pressed.is_some() => {
                 if let Some((i, start)) = self.pressed.take() {
                     if self.widgets[i].hwnd == h
@@ -106,7 +106,7 @@ impl App {
                 .others
                 .route(h, &mut self.dock)
                 .click(h, p, &self.fonts),
-            Event::Key(h, k) => self.others.route(h, &mut self.dock).key(h, k),
+            Event::Key(h, k, pos) => self.others.route(h, &mut self.dock).key(h, k, pos),
             Event::Char(h, c) => self.others.route(h, &mut self.dock).character(h, c),
             Event::Mode(m) => self.mode(m),
             Event::Launcher => {
@@ -256,9 +256,9 @@ impl App {
                     }
                 }
             }
-            Event::Menu(h) => {
-                if !self.others.route(h, &mut self.dock).context(h) {
-                    self.menu(h)
+            Event::Menu(h, p) => {
+                if !self.others.route(h, &mut self.dock).context(h, p) {
+                    self.menu(h, p)
                 }
             }
         }

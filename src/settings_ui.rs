@@ -88,6 +88,7 @@ struct Diagnostics {
 
 /// Per-window state shared by input, drawing and the inspector.
 struct View {
+    warning: Option<&'static str>,
     wallpapers: wallpapers::Browser,
     search: tools::Search,
     nav: usize,
@@ -115,6 +116,7 @@ struct View {
 impl View {
     fn new(cfg: &Settings) -> Self {
         Self {
+            warning: None,
             wallpapers: Default::default(),
             search: Default::default(),
             nav: 0,
@@ -169,6 +171,7 @@ impl View {
 
 /// Owns the native settings surface and its lifetime.
 pub(crate) struct Center {
+    warning: Option<&'static str>,
     trying: bool,
     frames: layout_editor::Frames,
     window: Layer,
@@ -196,6 +199,7 @@ impl Center {
         }
         Self {
             window,
+            warning: None,
             trying: false,
             frames: Default::default(),
             rect: Rect::default(),
@@ -213,6 +217,15 @@ impl Center {
             view.backdrop = Default::default();
         }
         self.last = None;
+    }
+    pub(crate) fn settings_warning(&mut self, warning: Option<&'static str>) {
+        self.warning = warning;
+        if let Some(v) = self.view.as_mut() {
+            if v.warning != warning {
+                v.warning = warning;
+                self.last = None;
+            }
+        }
     }
     pub(crate) fn update_status(&mut self, status: &crate::updates::Status) {
         if let Some(v) = self.view.as_mut() {
@@ -291,8 +304,7 @@ impl Center {
             v.split_drag = false;
             if let Some(drag) = v.slider.take() {
                 self.last = None;
-                if drag.draft != *cfg {
-                    v.session.remember(std::mem::replace(cfg, drag.draft));
+                if drag.commit(cfg, &mut v.session, area()) {
                     return true;
                 }
             }
@@ -309,7 +321,7 @@ impl Center {
             let old = cfg.clone();
             let changed = v.session.editor.finish(cfg, x, y);
             if changed {
-                v.session.remember(old);
+                v.session.remember(old, cfg);
             }
             return changed;
         }
@@ -383,7 +395,7 @@ impl Center {
             }
         };
         if changed {
-            v.session.remember(previous);
+            v.session.remember(previous, cfg);
         }
         changed
     }
@@ -413,6 +425,7 @@ impl Center {
             let a = area();
             self.rect = bounds(a);
             let mut view = View::new(cfg);
+            view.warning = self.warning;
             view.session.owner = self.window.hwnd;
             self.view = Some(view);
             self.opened = Instant::now();

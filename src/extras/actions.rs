@@ -72,20 +72,6 @@ pub(super) struct State {
     pub(super) sensors: u8,
     pub(super) memory_sort: bool,
 }
-fn open(path: &str) -> bool {
-    let s = crate::layer::wide(path);
-    (unsafe {
-        windows_sys::Win32::UI::Shell::ShellExecuteW(
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            s.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            1,
-        )
-    } as isize)
-        > 32
-}
 const SHORTCUTS: [(&str, &str); 6] = [
     ("Параметры", "ms-settings:"),
     ("Bluetooth", "ms-settings:bluetooth"),
@@ -162,9 +148,8 @@ impl Extras {
             }
             _ => {}
         }
-        if target.is_some_and(|s| !open(&s)) {
-            self.messages
-                .push("Не удалось открыть выбранный объект".into())
+        if let Some(s) = target {
+            crate::launch::open(std::path::Path::new(&s));
         }
         true
     }

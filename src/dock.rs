@@ -40,7 +40,7 @@ use windows_sys::{
     core::w,
     Win32::{
         Foundation::*,
-        UI::{Input::KeyboardAndMouse::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
+        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
 };
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,7 +64,7 @@ fn language() -> String {
     }
 }
 fn open(uri: &str) {
-    dock_apps::launch::open(std::path::Path::new(uri));
+    crate::launch::open(std::path::Path::new(uri));
 }
 fn hotkey(keys: &[u16]) {
     // Generate only a complete user-requested Windows shell accelerator.

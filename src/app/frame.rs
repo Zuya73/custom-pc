@@ -79,7 +79,10 @@ impl App {
     }
 
     pub(super) fn tick(&mut self) {
-        if let Some(message) = crate::dock_apps::launch::poll() {
+        if let Some(message) = crate::launch::poll() {
+            self.notify(message);
+        }
+        if let Some(message) = crate::dock_apps::poll_pin_error() {
             self.notify(message);
         }
         if let Some(rx) = &self.customize {

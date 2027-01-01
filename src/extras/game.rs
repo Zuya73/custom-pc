@@ -1,8 +1,7 @@
 use super::*;
-use windows_sys::Win32::{
-    Foundation::CloseHandle,
-    System::Threading::*,
-    UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, HWND_TOPMOST},
+use neon_platform::process::running_path;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowThreadProcessId, HWND_TOPMOST,
 };
 fn duration(t: u64) -> String {
     format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
@@ -18,22 +17,6 @@ pub(super) struct Gaming {
     session: Option<Session>,
     due: Option<Instant>,
     last_window: usize,
-}
-fn process(pid: u32) -> Option<String> {
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h.is_null() {
-            return None;
-        }
-        let mut path = [0u16; 2048];
-        let mut len = path.len() as u32;
-        let mut exit = 0;
-        let ok = GetExitCodeProcess(h, &mut exit) != 0
-            && exit == 259
-            && QueryFullProcessImageNameW(h, 0, path.as_mut_ptr(), &mut len) != 0;
-        CloseHandle(h);
-        ok.then(|| String::from_utf16_lossy(&path[..len as usize]))
-    }
 }
 fn recognized(path: &str, profile: &str, fullscreen: bool, fps: Option<u32>) -> bool {
     if path.is_empty() {
@@ -138,14 +121,14 @@ impl Extras {
         unsafe {
             GetWindowThreadProcessId(hwnd, &mut pid);
         }
-        let current = process(pid).unwrap_or_default();
+        let current = running_path(pid).unwrap_or_default();
         g.active = cfg.game_for(&current);
         let hud = g.active.map_or(cfg.game_hud, |v| v.hud);
         let identified = g.active.is_some()
             || (cfg.game_hud && recognized(&current, &cfg.scene_apps[0], fullscreen, s.fps));
         if g.session
             .as_ref()
-            .is_some_and(|old| old.pid != pid && (identified || process(old.pid).is_none()))
+            .is_some_and(|old| old.pid != pid && (identified || running_path(old.pid).is_none()))
         {
             g.session = None;
         }

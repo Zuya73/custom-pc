@@ -434,7 +434,7 @@ impl Dock {
                 self.deck.hide();
                 return;
             };
-            if let Some((path, pin)) = dock_apps::context(live, self.bar.hwnd) {
+            if let Some((path, pin)) = dock_apps::context(live, self.bar.hwnd, p) {
                 self.apps.toggle_pin(&path, pin)
             }
             self.deck.hide();

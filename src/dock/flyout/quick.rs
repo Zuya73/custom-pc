@@ -49,21 +49,7 @@ pub(super) fn pair() {
     }
     let path = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len]))
         .join("DevicePairingWizard.exe");
-    if !path.is_file()
-        || unsafe {
-            ShellExecuteW(
-                null_mut(),
-                w!("open"),
-                wide(&path.to_string_lossy()).as_ptr(),
-                null(),
-                null(),
-                SW_SHOWNORMAL,
-            )
-        } as isize
-            <= 32
-    {
-        open(BT)
-    }
+    crate::launch::open_or(&path, BT);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

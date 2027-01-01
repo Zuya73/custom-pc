@@ -8,7 +8,6 @@ use std::{ptr::null_mut, time::Instant};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    System::Threading::*,
     UI::{Accessibility::*, HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
 };
 
@@ -152,21 +151,10 @@ fn pid(h: HWND) -> u32 {
     }
 }
 fn is_start(h: HWND) -> bool {
-    unsafe {
-        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid(h));
-        if p.is_null() {
-            return false;
-        }
-        let mut name = [0u16; 1024];
-        let mut len = name.len() as u32;
-        let ok = QueryFullProcessImageNameW(p, 0, name.as_mut_ptr(), &mut len);
-        CloseHandle(p);
-        if ok == 0 {
-            return false;
-        }
-        let path = String::from_utf16_lossy(&name[..len as usize]).to_lowercase();
+    neon_platform::process::path_for_pid(pid(h)).is_some_and(|path| {
+        let path = path.to_lowercase();
         path.ends_with("\\startmenuexperiencehost.exe") || path.ends_with("\\searchhost.exe")
-    }
+    })
 }
 pub fn desktop(h: HWND) -> bool {
     h == find("Progman")

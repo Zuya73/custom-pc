@@ -43,7 +43,7 @@ pub fn files(query: &str) {
     if query.trim().is_empty() {
         return;
     }
-    crate::dock_apps::launch::open(std::path::Path::new(&uri(query)));
+    crate::launch::open(std::path::Path::new(&uri(query)));
 }
 #[test]
 fn encoded_query() {

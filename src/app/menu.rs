@@ -1,5 +1,83 @@
 use super::*;
 use crate::events::{BroadcastOwner, TRAY};
+
+// TrackPopupMenu owns a nested message loop. While setup is measuring the
+// main loop, retain at most one request and never replay a stale click.
+#[derive(Default)]
+pub(super) struct StartupMenu(Option<(HWND, POINT, HWND, Instant)>);
+
+impl StartupMenu {
+    pub(super) fn intercept(&mut self, event: &Event, focus: HWND, now: Instant) -> bool {
+        match *event {
+            Event::Menu(h, p) => {
+                self.0 = Some((h, p, focus, now));
+                return true;
+            }
+            Event::Move(p) if self.0.is_some_and(|(_, at, _, _)| same_point(at, p)) => {}
+            _ => self.0 = None,
+        }
+        false
+    }
+
+    pub(super) fn take(
+        &mut self,
+        focus: HWND,
+        p: POINT,
+        now: Instant,
+        hit: impl FnOnce(POINT) -> HWND,
+    ) -> Option<Event> {
+        let (h, at, original_focus, since) = self.0.take()?;
+        (focus == original_focus
+            && same_point(at, p)
+            && now.saturating_duration_since(since) <= Duration::from_secs(4)
+            && (h.is_null() || hit(at) == h))
+            .then_some(Event::Menu(h, at))
+    }
+}
+
+fn same_point(a: POINT, b: POINT) -> bool {
+    a.x.abs_diff(b.x) <= 3 && a.y.abs_diff(b.y) <= 3
+}
+
+#[test]
+fn update_defers_only_an_unchanged_context_request() {
+    let mut menu = StartupMenu::default();
+    let h = 1usize as HWND;
+    let p = POINT { x: -124, y: 680 };
+    let begin = Instant::now();
+    let ready = begin + Duration::from_secs(3);
+    let ask = Event::Menu(h, p);
+    assert!(menu.intercept(&ask, h, begin));
+    assert!(!menu.intercept(&Event::Move(p), h, begin));
+    assert!(matches!(
+        menu.take(h, p, ready, |_| h),
+        Some(Event::Menu(..))
+    ));
+    assert!(menu.take(h, p, ready, |_| h).is_none());
+    for event in [
+        Event::Down(h, p),
+        Event::Key(h, 27, None),
+        Event::Display,
+        Event::Move(POINT { x: 0, y: 0 }),
+    ] {
+        assert!(menu.intercept(&ask, h, begin));
+        assert!(!menu.intercept(&event, h, begin));
+        assert!(menu.take(h, p, ready, |_| h).is_none());
+    }
+    menu.intercept(&ask, h, begin);
+    assert!(menu.take(h, p, ready, |_| null_mut()).is_none());
+    menu.intercept(&ask, h, begin);
+    assert!(menu.take(null_mut(), p, ready, |_| h).is_none());
+    menu.intercept(&ask, h, begin);
+    assert!(menu
+        .take(h, p, ready + Duration::from_secs(2), |_| h)
+        .is_none());
+    menu.intercept(&Event::Menu(null_mut(), p), h, begin);
+    assert!(menu
+        .take(h, p, ready, |_| panic!("tray has no HWND"))
+        .is_some());
+}
+
 pub(super) struct Tray {
     entry: NOTIFYICONDATAW,
     _owner: BroadcastOwner,
@@ -50,6 +128,7 @@ fn divider(menu: HMENU) {
 }
 fn popup(
     owner: HWND,
+    p: POINT,
     cfg: &Settings,
     panel: Option<usize>,
     weather: &Weather,
@@ -229,7 +308,6 @@ fn popup(
         item(menu, 6, "Сбросить позиции и размер", false);
         divider(menu);
         item(menu, 7, "Закрыть Neon Tokyo", false);
-        let p = cursor();
         SetForegroundWindow(owner);
         let cmd = if cfg.neon_menus {
             crate::context_menu::track(menu, p, owner)
@@ -253,11 +331,12 @@ fn popup(
 }
 
 impl App {
-    pub(super) fn menu(&mut self, h: HWND) {
+    pub(super) fn menu(&mut self, h: HWND, p: POINT) {
         let i = self.widgets.iter().position(|w| w.hwnd == h);
         let audio_state = *self.audio.lock().unwrap();
         let cmd = popup(
             self.widgets[0].hwnd,
+            p,
             &self.cfg,
             i,
             &self.weather,
@@ -283,24 +362,16 @@ impl App {
             3 => {
                 self.weather.refresh();
             }
-            4 => unsafe {
-                ShellExecuteW(
-                    null_mut(),
-                    w!("open"),
-                    wide(
-                        &self
-                            .weather
-                            .value
-                            .as_ref()
-                            .map(Forecast::url)
-                            .unwrap_or_else(|| URL.to_string()),
-                    )
-                    .as_ptr(),
-                    null(),
-                    null(),
-                    SW_SHOWNORMAL,
-                );
-            },
+            4 => {
+                let url = self
+                    .weather
+                    .value
+                    .as_ref()
+                    .map(Forecast::url)
+                    .unwrap_or_else(|| URL.to_string());
+                crate::launch::open(std::path::Path::new(&url));
+                return;
+            }
             5 => {
                 cfg.extra_pos.fill(None);
                 cfg.resize(cfg.scale, self.area, true, crate::layer::work_for)
@@ -322,22 +393,19 @@ impl App {
                 });
                 return;
             }
-            20..=22 => {
-                unsafe {
-                    let target = match cmd {
-                        20 => w!("taskmgr.exe"),
-                        21 => w!("ms-settings:"),
-                        _ => w!("explorer.exe"),
-                    };
-                    ShellExecuteW(
-                        null_mut(),
-                        w!("open"),
-                        target,
-                        null(),
-                        null(),
-                        SW_SHOWNORMAL,
-                    );
-                }
+            20..=22 | 24..=27 | 32 | 33 => {
+                let target = match cmd {
+                    20 => "taskmgr.exe",
+                    21 => "ms-settings:",
+                    22 => "explorer.exe",
+                    24 => "ms-settings:apps-volume",
+                    25 => "ms-settings:bluetooth",
+                    26 => "ms-settings:powersleep",
+                    32 => "ms-settings:colors",
+                    33 => "ms-settings:taskbar",
+                    _ => "ms-settings:regionlanguage",
+                };
+                crate::launch::open(std::path::Path::new(target));
                 return;
             }
             31 => {
@@ -357,25 +425,6 @@ impl App {
                 self.center.show(&self.cfg, &self.fonts);
                 return;
             }
-            24..=27 | 32 | 33 => unsafe {
-                let target = match cmd {
-                    24 => w!("ms-settings:apps-volume"),
-                    25 => w!("ms-settings:bluetooth"),
-                    26 => w!("ms-settings:powersleep"),
-                    32 => w!("ms-settings:colors"),
-                    33 => w!("ms-settings:taskbar"),
-                    _ => w!("ms-settings:regionlanguage"),
-                };
-                ShellExecuteW(
-                    null_mut(),
-                    w!("open"),
-                    target,
-                    null(),
-                    null(),
-                    SW_SHOWNORMAL,
-                );
-                return;
-            },
             28..=30 => {
                 if self.cfg.panel_mode == PanelMode::Custom {
                     self.dock.confirm_power(cmd, &self.fonts);

@@ -1,7 +1,7 @@
 use super::*;
 fn open(app: &App) {
     if let Some(path) = &app.link {
-        launch::open(path);
+        crate::launch::open(path);
     }
 }
 pub(crate) fn focus(h: HWND) {
@@ -38,7 +38,7 @@ pub(super) fn pin_text(pinned: bool) -> &'static str {
         "Закрепить на панели Neon"
     }
 }
-pub fn context(app: &App, owner: HWND) -> Option<(PathBuf, bool)> {
+pub fn context(app: &App, owner: HWND, p: POINT) -> Option<(PathBuf, bool)> {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -106,7 +106,6 @@ pub fn context(app: &App, owner: HWND) -> Option<(PathBuf, bool)> {
                 wide(pin_text(app.link.is_some())).as_ptr(),
             );
         }
-        let p = cursor();
         SetForegroundWindow(owner);
         let cmd = crate::context_menu::track(menu, p, owner);
 

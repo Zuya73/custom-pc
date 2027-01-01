@@ -6,7 +6,41 @@ impl Settings {
         area: Rect,
         work_for: impl Fn(Rect) -> Rect,
     ) -> Option<Self> {
+        Self::decode_with_repair(bytes, area, work_for).map(|(settings, _)| settings)
+    }
+
+    pub(crate) fn decode_with_repair(
+        bytes: &[u8],
+        area: Rect,
+        work_for: impl Fn(Rect) -> Rect,
+    ) -> Option<(Self, bool)> {
+        let mut repaired = false;
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
         let mut value = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+        // Bounds are derived from scale. A bad or missing dimension must not
+        // discard the position, the other cards, or unrelated preferences.
+        for field in ["panels", "extra_pos"] {
+            if let Some(items) = value
+                .get_mut(field)
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for rect in items
+                    .iter_mut()
+                    .filter_map(serde_json::Value::as_object_mut)
+                {
+                    for key in ["w", "h"] {
+                        if !rect
+                            .get(key)
+                            .and_then(serde_json::Value::as_i64)
+                            .is_some_and(|n| (1..=2000).contains(&n))
+                        {
+                            repaired = true;
+                            rect.insert(key.into(), 0.into());
+                        }
+                    }
+                }
+            }
+        }
         if let Some(p) = value
             .get_mut("panels")
             .and_then(serde_json::Value::as_array_mut)
@@ -38,19 +72,14 @@ impl Settings {
         }
         let mut s = serde_json::from_value::<Self>(value).ok()?;
         if !SCALES.contains(&s.scale)
-            || s.panels.iter().any(|r| {
-                r.x.unsigned_abs() > 100_000
-                    || r.y.unsigned_abs() > 100_000
-                    || r.w < 1
-                    || r.w > 2000
-                    || r.h < 1
-                    || r.h > 2000
-            })
+            || s.panels
+                .iter()
+                .any(|r| r.x.unsigned_abs() > 100_000 || r.y.unsigned_abs() > 100_000)
         {
             return None;
         }
         s.normalize(area, work_for);
-        Some(s)
+        Some((s, repaired))
     }
     pub fn retire_cards(&mut self) {
         self.favorites.retain(|key| {
@@ -182,13 +211,16 @@ impl Settings {
             *n = (*n).clamp(35, 110)
         }
         for p in &mut self.extra_pos {
-            if p.is_some_and(|r| {
-                r.x.unsigned_abs() > 100_000
-                    || r.y.unsigned_abs() > 100_000
-                    || !(1..=2000).contains(&r.w)
-                    || !(1..=2000).contains(&r.h)
-            }) {
-                *p = None
+            if p.is_some_and(|r| r.x.unsigned_abs() > 100_000 || r.y.unsigned_abs() > 100_000) {
+                *p = None;
+            }
+        }
+        for i in 0..self.panels.len() + self.extra_pos.len() {
+            if let Some(mut r) = self.card_rect(i) {
+                if !(1..=2000).contains(&r.w) || !(1..=2000).contains(&r.h) {
+                    (r.w, r.h) = self.card_size(i);
+                    self.put_card(i, r);
+                }
             }
         }
         if self.accent as usize >= THEMES.len() {

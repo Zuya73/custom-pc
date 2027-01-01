@@ -746,6 +746,8 @@ impl View {
             b,
             f,
             match self.tab {
+                _ if self.session.confirm.is_some() => self.session.message,
+                _ if self.warning.is_some() => self.warning.unwrap_or_default(),
                 14 => "Текст из истории Windows читается при открытии",
                 4 if cfg.accent == 22 && self.session.dialog.is_none() => {
                     "06 Сакура   ·   10 Лёд   ·   17 Закат   ·   21 Obsidian"
@@ -756,7 +758,7 @@ impl View {
             231,
             566,
             13.,
-            if self.session.confirm.is_some() {
+            if self.session.confirm.is_some() || self.warning.is_some() {
                 PINK
             } else {
                 MUTED

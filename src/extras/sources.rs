@@ -6,8 +6,7 @@ use std::{
 use windows_sys::{
     core::w,
     Win32::{
-        Foundation::CloseHandle,
-        System::{Registry::*, Threading::*},
+        System::Registry::*,
         UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO},
     },
 };
@@ -25,25 +24,13 @@ pub(super) fn bin() -> Option<(u64, u64)> {
 }
 
 fn discord_process(pid: u32) -> bool {
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h.is_null() {
-            return false;
-        }
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
-        CloseHandle(h);
-        ok != 0
-            && String::from_utf16_lossy(&buf[..len as usize])
-                .rsplit('\\')
-                .next()
-                .is_some_and(|s| {
-                    ["Discord.exe", "DiscordCanary.exe", "DiscordPTB.exe"]
-                        .iter()
-                        .any(|name| name.eq_ignore_ascii_case(s))
-                })
-    }
+    neon_platform::process::path_for_pid(pid).is_some_and(|path| {
+        path.rsplit('\\').next().is_some_and(|s| {
+            ["Discord.exe", "DiscordCanary.exe", "DiscordPTB.exe"]
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(s))
+        })
+    })
 }
 // No client API, capture stream, account data or recording. Windows reports
 // active endpoint sessions even when a call is silent or locally muted.

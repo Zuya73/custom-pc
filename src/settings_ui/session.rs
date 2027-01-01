@@ -9,13 +9,34 @@ pub(super) fn cycle<T: Copy + PartialEq>(choices: &[T], value: T, dir: i32) -> T
     choices[(i as i32 + dir).rem_euclid(choices.len() as i32) as usize]
 }
 
+// The tray, desktop and automatic profiles can edit the same settings while
+// the window stays open. Undo only values still owned by this operation.
+struct Edit {
+    before: Settings,
+    after: Settings,
+}
+
+impl Edit {
+    fn reverse(self, current: &mut Settings) -> Option<Self> {
+        let next = current.reverting(&self.before, &self.after)?;
+        if next == *current {
+            return None;
+        }
+        // Redo exactly what this undo changed, including partially superseded edits.
+        Some(Self {
+            before: std::mem::replace(current, next),
+            after: current.clone(),
+        })
+    }
+}
+
 pub(super) struct Session {
     pub(super) log: journal::Page,
     pub(super) point: usize,
     pub(super) city: Option<city_dialog::Editor>,
     pub(super) server: Option<studio::ServerEdit>,
-    redo: Vec<Settings>,
-    history: std::collections::VecDeque<Settings>,
+    redo: Vec<Edit>,
+    history: std::collections::VecDeque<Edit>,
     pub(super) command: Option<Command>,
     pub(super) card: usize,
     pub(super) editor: layout_editor::Editor,
@@ -53,40 +74,50 @@ impl Session {
     pub(super) fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
-    pub(super) fn remember(&mut self, s: Settings) {
+    pub(super) fn remember(&mut self, before: Settings, after: &Settings) {
+        if before == *after {
+            return;
+        }
         self.redo.clear();
         if self.history.len() == 40 {
             self.history.pop_front();
         }
-        self.history.push_back(s);
+        self.history.push_back(Edit {
+            before,
+            after: after.clone(),
+        });
     }
     pub(super) fn undo(&mut self, s: &mut Settings) -> bool {
         if self.dialog.is_some() {
             return false;
         }
-        if let Some(old) = self.history.pop_back() {
-            self.redo.push(std::mem::replace(s, old));
+        while let Some(old) = self.history.pop_back() {
+            let Some(inverse) = old.reverse(s) else {
+                continue;
+            };
+            self.redo.push(inverse);
             self.clear();
             self.message = "Последнее изменение отменено";
-            true
-        } else {
-            self.message = "Нет изменений для отмены";
-            false
+            return true;
         }
+        self.message = "Нет изменений для отмены";
+        false
     }
     pub(super) fn redo(&mut self, s: &mut Settings) -> bool {
         if self.dialog.is_some() {
             return false;
         }
-        if let Some(next) = self.redo.pop() {
-            self.history.push_back(std::mem::replace(s, next));
+        while let Some(next) = self.redo.pop() {
+            let Some(inverse) = next.reverse(s) else {
+                continue;
+            };
+            self.history.push_back(inverse);
             self.clear();
             self.message = "Изменение повторено";
-            true
-        } else {
-            self.message = "Нет изменений для повтора";
-            false
+            return true;
         }
+        self.message = "Нет изменений для повтора";
+        false
     }
     pub(super) fn clear(&mut self) {
         self.message = "Изменения применяются сразу";
@@ -258,7 +289,9 @@ impl Session {
                 }
             }
             Releases => {
-                if !theme_file::releases(self.owner) {
+                if !crate::launch::open(std::path::Path::new(
+                    "https://github.com/Zuya73/custom-pc/releases",
+                )) {
                     self.message = "Не удалось открыть GitHub Releases"
                 }
             }
@@ -349,7 +382,7 @@ impl Session {
         if initial == *s {
             return false;
         }
-        self.remember(initial);
+        self.remember(initial, s);
         true
     }
 }

@@ -460,8 +460,9 @@ pub(super) fn server_key(session: &mut Session, s: &mut Settings, key: u16) -> b
                 if s.game_servers[edit.index] == edit.draft {
                     return false;
                 }
-                session.remember(s.clone());
+                let previous = s.clone();
                 s.game_servers[edit.index] = edit.draft;
+                session.remember(previous, s);
                 session.message = "Адрес обновлён";
                 return true;
             }
@@ -516,10 +517,11 @@ pub(super) fn click(view: &mut View, s: &mut Settings, x: i32, y: i32) -> Option
             if s.accent == i as u8 && s.gradient.is_empty() && !s.theme_override {
                 return Some(false);
             }
-            view.session.remember(s.clone());
+            let previous = s.clone();
             s.theme_override = false;
             s.gradient.clear();
             s.accent = i as u8;
+            view.session.remember(previous, s);
             Some(true)
         }
         33 if (230..725).contains(&x) && (418..515).contains(&y) => {

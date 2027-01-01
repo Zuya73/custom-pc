@@ -4,6 +4,29 @@ use neon_core::desktop::RETIRED_CARDS;
 mod geometry {
     use super::*;
     #[test]
+    fn broken_dimensions_recover_individually_without_losing_positions_or_settings() {
+        let area = Rect::new(0, 0, 1920, 1080);
+        let mut s = Settings::new(area);
+        s.accent = 7;
+        s.widget_scale[1] = 65;
+        s.move_card(1, Rect::new(315, 605, 0, 0), area);
+        s.extra[0] = true;
+        s.widget_scale[4] = 125;
+        s.move_card(4, Rect::new(100, 110, 0, 0), area);
+        let mut doc = serde_json::to_value(&s).unwrap();
+        doc["panels"][0]["h"] = i32::MIN.into();
+        doc["panels"][1]["w"] = 0.into();
+        doc["panels"][2]["h"] = "broken".into();
+        doc["extra_pos"][0].as_object_mut().unwrap().remove("h");
+        doc["extra_pos"][0]["w"] = u64::MAX.into();
+        let mut bytes = vec![0xef, 0xbb, 0xbf];
+        bytes.extend(serde_json::to_vec(&doc).unwrap());
+        let recovered = Settings::decode(&bytes, area, |_| area).unwrap();
+        assert_eq!(recovered.panels, s.panels);
+        assert_eq!(recovered.extra_pos, s.extra_pos);
+        assert_eq!(recovered.accent, 7);
+    }
+    #[test]
     fn custom_scale_roundtrip_does_not_shift_cards_near_screen_edges() {
         let a = Rect::new(0, 0, 1920, 1080);
         let mut s = Settings::new(a);

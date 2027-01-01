@@ -420,7 +420,7 @@ fn live_dock() {
     d.click(d.bar.hwnd, point(l.dock + 32), &fonts);
     assert!(d.open && visible(d.menu.hwnd));
     d.character(d.menu.hwnd, 'a');
-    d.key(d.menu.hwnd, 27);
+    d.key(d.menu.hwnd, 27, None);
     std::thread::sleep(Duration::from_millis(300));
     d.animate(&fonts);
     assert!(!d.open && !visible(d.menu.hwnd));

@@ -10,36 +10,22 @@ use std::{
 };
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 use windows::Win32::{Foundation::GENERIC_READ, Graphics::Imaging::*, System::Com::*};
-use windows_sys::Win32::{
-    Foundation::CloseHandle,
-    System::{ProcessStatus::K32EnumProcesses, Threading::*},
-};
+use windows_sys::Win32::System::ProcessStatus::K32EnumProcesses;
 fn engine() -> Option<PathBuf> {
     let mut ids = [0u32; 4096];
     let mut bytes = 0;
-    unsafe {
-        if K32EnumProcesses(ids.as_mut_ptr(), 16384, &mut bytes) == 0 {
-            return None;
-        }
-        let mut path = [0u16; 2048];
-        for id in ids.into_iter().take(bytes as usize / 4) {
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
-            if process.is_null() {
-                continue;
-            }
-            let mut size = path.len() as u32;
-            let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut size);
-            CloseHandle(process);
-            if ok == 0 {
-                continue;
-            }
-            let exe = PathBuf::from(String::from_utf16_lossy(&path[..size as usize]));
-            if exe.file_name().is_some_and(|n| {
-                n.eq_ignore_ascii_case("wallpaper64.exe")
-                    || n.eq_ignore_ascii_case("wallpaper32.exe")
-            }) {
-                return exe.parent().map(Path::to_owned);
-            }
+    if unsafe { K32EnumProcesses(ids.as_mut_ptr(), 16384, &mut bytes) } == 0 {
+        return None;
+    }
+    for id in ids.into_iter().take(bytes as usize / 4) {
+        let Some(path) = neon_platform::process::path_for_pid(id) else {
+            continue;
+        };
+        let exe = Path::new(&path);
+        if exe.file_name().is_some_and(|n| {
+            n.eq_ignore_ascii_case("wallpaper64.exe") || n.eq_ignore_ascii_case("wallpaper32.exe")
+        }) {
+            return exe.parent().map(Path::to_owned);
         }
     }
     None

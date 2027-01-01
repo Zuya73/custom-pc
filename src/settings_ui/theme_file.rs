@@ -12,10 +12,7 @@ use std::{
 };
 use windows_sys::{
     core::w,
-    Win32::{
-        Foundation::HWND,
-        UI::{Controls::Dialogs::*, Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
-    },
+    Win32::{Foundation::HWND, UI::Controls::Dialogs::*},
 };
 
 const MAX_BYTES: u64 = 65_536;
@@ -411,19 +408,6 @@ pub(super) fn start(owner: HWND, request: Request, cfg: &Settings) -> Receiver<R
         let _ = tx.send(result);
     });
     rx
-}
-pub(super) fn releases(owner: HWND) -> bool {
-    unsafe {
-        ShellExecuteW(
-            owner,
-            w!("open"),
-            w!("https://github.com/Zuya73/custom-pc/releases"),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        ) as usize
-            > 32
-    }
 }
 
 #[cfg(test)]

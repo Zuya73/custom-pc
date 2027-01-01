@@ -1,9 +1,11 @@
 use super::*;
+use neon_platform::process;
 use std::collections::HashMap;
+use std::os::windows::io::{AsHandle, AsRawHandle};
 use std::sync::Arc;
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, FILETIME},
-    System::{ProcessStatus::*, Threading::*},
+    Foundation::FILETIME,
+    System::{ProcessStatus::*, Threading::GetProcessTimes},
 };
 #[derive(Clone, Default)]
 pub(super) struct Processes {
@@ -50,33 +52,31 @@ impl Processes {
             ) != 0
             {
                 for &pid in pids.iter().take(bytes as usize / 4).filter(|&&id| id != 0) {
-                    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-                    if h.is_null() {
+                    let Some(process) = process::open_query(pid) else {
                         continue;
-                    }
+                    };
+                    let h = process.as_raw_handle();
                     let mut times: [FILETIME; 4] = std::mem::zeroed();
                     let mut mem: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
                     mem.cb = std::mem::size_of_val(&mem) as u32;
-                    let mut name = [0u16; 1024];
-                    let mut len = name.len() as u32;
-                    let ok = GetProcessTimes(
+                    if GetProcessTimes(
                         h,
                         &mut times[0],
                         &mut times[1],
                         &mut times[2],
                         &mut times[3],
-                    ) != 0
-                        && K32GetProcessMemoryInfo(h, &mut mem, mem.cb) != 0
-                        && QueryFullProcessImageNameW(h, 0, name.as_mut_ptr(), &mut len) != 0;
-                    CloseHandle(h);
-                    if !ok {
+                    ) == 0
+                        || K32GetProcessMemoryInfo(h, &mut mem, mem.cb) == 0
+                    {
                         continue;
                     }
+                    let Some(path) = process::image_path(process.as_handle()) else {
+                        continue;
+                    };
                     let key = (pid, number(times[0]));
                     let count = number(times[2]) + number(times[3]);
                     let cpu = usage(self.previous.get(&key).copied(), count, ticks);
                     next.insert(key, count);
-                    let path = String::from_utf16_lossy(&name[..len as usize]);
                     let name = path
                         .rsplit('\\')
                         .next()

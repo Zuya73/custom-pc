@@ -88,7 +88,7 @@ impl Launcher {
     }
     pub fn favorite_open(&mut self, i: usize) -> bool {
         if let Some(path) = self.dirs.get(i) {
-            self.failed = !crate::dock_apps::launch::open_folder(path);
+            self.failed = !crate::launch::open_folder(path);
             return !self.failed;
         }
         if self.picker.is_none() && self.dirs.len() < MAX_FAVORITES {

@@ -20,6 +20,7 @@ mod gpu;
 mod guides;
 mod health;
 mod indicators;
+mod launch;
 mod launcher;
 mod layer;
 mod lock_art;
@@ -96,6 +97,18 @@ fn main() {
     }
 
     let arg = std::env::args().nth(1).unwrap_or_default();
+    let message = |s: &str| unsafe {
+        // The installer needs the process to exit immediately on a failed launch.
+        if arg == "--update-ready" {
+            return;
+        }
+        MessageBoxW(
+            null_mut(),
+            layer::wide(s).as_ptr(),
+            w!("Neon Tokyo"),
+            MB_ICONINFORMATION | MB_OK,
+        );
+    };
     if arg == "--settings" {
         unsafe {
             let clock = FindWindowW(layer::CLASS, w!("Neon Tokyo Rust · Часы"));
@@ -116,13 +129,18 @@ fn main() {
                 return;
             }
         }
-        let mut cfg = config::Settings::load(layer::area(), crate::layer::work_for);
+        let Ok((mut file, mut cfg)) = config::SettingsFile::open(layer::area(), layer::work_for)
+        else {
+            message("Не удалось прочитать settings.json. Файл сохранён без изменений.");
+            std::process::exit(1)
+        };
         cfg.panel_mode = if custom {
             config::PanelMode::Custom
         } else {
             config::PanelMode::Stock
         };
-        if cfg.save().is_err() {
+        if file.save(&cfg).is_err() {
+            message("Не удалось сохранить режим панели. Проверьте доступ к settings.json.");
             std::process::exit(1)
         }
         if !custom {
@@ -143,18 +161,6 @@ fn main() {
         preview();
         return;
     }
-    let message = |s: &str| unsafe {
-        // The installer needs the process to exit immediately on a failed launch.
-        if arg == "--update-ready" {
-            return;
-        }
-        MessageBoxW(
-            null_mut(),
-            layer::wide(s).as_ptr(),
-            w!("Neon Tokyo"),
-            MB_ICONINFORMATION | MB_OK,
-        );
-    };
     unsafe {
         let lock = CreateMutexW(null(), 0, w!("Local\\NeonTokyoRustApp"));
         if lock.is_null()

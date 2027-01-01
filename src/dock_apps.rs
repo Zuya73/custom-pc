@@ -3,14 +3,13 @@ mod actions;
 mod badges;
 pub mod groups;
 mod icons;
-pub(crate) mod launch;
 pub mod personal;
 mod progress;
 mod shell_drop;
 pub(crate) use shell_drop::{start_drop, DropResult};
 #[cfg(test)]
 mod tests;
-use crate::layer::{cursor, wide};
+use crate::layer::wide;
 pub(crate) use actions::focus;
 use actions::pin_text;
 pub use actions::{activate, context};
@@ -21,11 +20,13 @@ pub use icons::file_icon;
 pub(crate) use icons::window_icon;
 use progress::native_progress;
 use std::{
+    cell::RefCell,
     collections::HashMap,
     mem,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    rc::Rc,
     sync::mpsc::{self, Receiver, SyncSender},
     time::{Duration, Instant},
 };
@@ -82,17 +83,7 @@ fn shortcut(path: &Path) -> Option<PathBuf> {
     }
 }
 fn executable(pid: u32) -> Option<PathBuf> {
-    unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return None;
-        }
-        let mut buf = [0; 1024];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len);
-        CloseHandle(process);
-        (ok != 0).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
-    }
+    neon_platform::process::path_for_pid(pid).map(PathBuf::from)
 }
 type Id = (usize, u32);
 unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
@@ -148,23 +139,45 @@ struct Preferences {
     order: Vec<PathBuf>,
 }
 impl Preferences {
-    fn load() -> Self {
-        std::fs::read(crate::config::folder().join("dock.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    fn load(dir: &Path) -> std::io::Result<Self> {
+        match std::fs::read(dir.join("dock.json")) {
+            Ok(data) => Ok(serde_json::from_slice(&data)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
     }
-    fn save(&self) {
-        let dir = crate::config::folder();
-        let _ = std::fs::create_dir_all(&dir);
-        if let Ok(b) = serde_json::to_vec_pretty(self) {
-            let tmp = dir.join("dock.tmp");
-            if std::fs::write(&tmp, b)
-                .and_then(|_| std::fs::rename(tmp, dir.join("dock.json")))
-                .is_ok()
-            {
-                PREFS_VERSION.set(PREFS_VERSION.get().wrapping_add(1))
+    fn save(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let tmp = dir.join("dock.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(tmp, dir.join("dock.json"))
+    }
+    // Apply just the drag, keeping other monitors' changes, filtered pins and
+    // keys outside this monitor's window list in their existing relative order.
+    fn move_key(&mut self, list: &[App], from: usize, to: usize) {
+        let Some(key) = list.get(to).and_then(App::key) else {
+            return;
+        };
+        if from == to {
+            return;
+        }
+        let anchor = |a: &&App| a.key().is_some_and(|p| p != key);
+        let other = if from < to {
+            list[..to].iter().rev().find(anchor)
+        } else {
+            list[to + 1..].iter().find(anchor)
+        };
+        let Some(other) = other.and_then(App::key) else {
+            return;
+        };
+        self.order.retain(|p| p != key);
+        for path in list.iter().filter_map(App::key) {
+            if path != key && !self.order.contains(path) {
+                self.order.push(path.clone());
             }
+        }
+        if let Some(i) = self.order.iter().position(|p| p == other) {
+            self.order.insert(i + usize::from(from < to), key.clone());
         }
     }
     fn toggle(&mut self, path: &Path, unpin: bool) {
@@ -451,7 +464,60 @@ impl Cache {
         apps
     }
 }
-thread_local! {static PREFS_VERSION:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};}
+// All panels live on the UI thread. Scanners only receive immutable snapshots.
+thread_local! {
+    static PINS: Rc<RefCell<PinStore>> =
+        Rc::new(RefCell::new(PinStore::open(crate::config::folder())));
+}
+pub(crate) fn poll_pin_error() -> Option<&'static str> {
+    PINS.with(|pins| pins.borrow_mut().error.take())
+}
+struct PinStore {
+    dir: PathBuf,
+    current: Preferences,
+    revision: u64,
+    readable: bool,
+    error: Option<&'static str>,
+}
+impl PinStore {
+    fn open(dir: PathBuf) -> Self {
+        let loaded = Preferences::load(&dir);
+        Self {
+            dir,
+            readable: loaded.is_ok(),
+            current: loaded.unwrap_or_default(),
+            revision: 0,
+            error: None,
+        }
+    }
+    fn edit(&mut self, change: impl FnOnce(&mut Preferences)) -> bool {
+        let mut next = if self.readable {
+            self.current.clone()
+        } else if let Ok(prefs) = Preferences::load(&self.dir) {
+            prefs
+        } else {
+            self.error = Some("Не удалось прочитать закрепления панели");
+            return false;
+        };
+        change(&mut next);
+        if next == self.current && self.readable {
+            return true;
+        }
+        if next.save(&self.dir).is_err() {
+            self.error = Some("Не удалось сохранить закрепления панели");
+            return false;
+        }
+        self.current = next;
+        self.readable = true;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ScanVersion {
+    explorer: u64,
+    pins: u64,
+}
 // Keep every pin accessible in Start, including those outside the selected
 // group. Running windows are never hidden by a pin filter.
 fn arrange_rows(
@@ -479,11 +545,10 @@ fn arrange_rows(
     visible
 }
 pub struct Apps {
-    version: u64,
-    prefs: Preferences,
+    pins: Rc<RefCell<PinStore>>,
     generation: u64,
-    request: SyncSender<(u64, usize, Preferences, bool)>,
-    ready: Receiver<(u64, Vec<App>)>,
+    request: SyncSender<(ScanVersion, usize, Preferences, bool)>,
+    ready: Receiver<(ScanVersion, Vec<App>)>,
     list: Vec<App>,
     visible: usize,
     set: usize,
@@ -491,7 +556,7 @@ pub struct Apps {
 }
 impl Apps {
     pub fn new() -> Self {
-        let (request, rx) = mpsc::sync_channel(1);
+        let (request, rx) = mpsc::sync_channel::<(ScanVersion, usize, Preferences, bool)>(1);
         let (tx, ready) = mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
@@ -505,8 +570,8 @@ impl Apps {
             };
             let mut generation = 0;
             while let Ok((token, limit, prefs, progress)) = rx.recv() {
-                if token != generation {
-                    generation = token;
+                if token.explorer != generation {
+                    generation = token.explorer;
                     cache.pinned.clear();
                     cache.windows.clear();
                     cache.order.clear();
@@ -517,7 +582,7 @@ impl Apps {
                     cache.prefs = prefs;
                     cache.refresh = Instant::now();
                 }
-                if tx.send((generation, cache.scan(limit, progress))).is_err() {
+                if tx.send((token, cache.scan(limit, progress))).is_err() {
                     break;
                 }
             }
@@ -527,9 +592,8 @@ impl Apps {
         });
         Self {
             request,
-            version: PREFS_VERSION.get(),
+            pins: PINS.with(Rc::clone),
             generation: 0,
-            prefs: Preferences::load(),
             ready,
             list: Vec::new(),
             visible: 0,
@@ -547,7 +611,7 @@ impl Apps {
                 a.notifications = 0;
             }
         }
-        self.prefs.sort(&mut self.list);
+        self.pins.borrow().current.sort(&mut self.list);
         self.visible = arrange_rows(&mut self.list, self.set, limit, groups::group, self.second);
     }
     pub fn visible(&self) -> usize {
@@ -558,14 +622,14 @@ impl Apps {
         self.request_data(limit, true)
     }
     pub fn request_data(&mut self, limit: usize, progress: bool) {
-        if self.version != PREFS_VERSION.get() {
-            self.version = PREFS_VERSION.get();
-            self.prefs = Preferences::load();
-        }
+        let pins = self.pins.borrow();
         let _ = self.request.try_send((
-            self.generation,
+            ScanVersion {
+                explorer: self.generation,
+                pins: pins.revision,
+            },
             limit.max(128),
-            self.prefs.clone(),
+            pins.current.clone(),
             progress,
         ));
     }
@@ -575,7 +639,7 @@ impl Apps {
     }
     pub fn update(&mut self, limit: usize, replace: impl FnOnce(&[App], &[App])) -> bool {
         if let Ok((token, mut next)) = self.ready.try_recv() {
-            if token != self.generation {
+            if token.explorer != self.generation || token.pins != self.pins.borrow().revision {
                 return false;
             }
             if !badges::enabled() {
@@ -583,7 +647,7 @@ impl Apps {
                     a.notifications = 0;
                 }
             }
-            self.prefs.sort(&mut next);
+            self.pins.borrow().current.sort(&mut next);
             let visible = arrange_rows(&mut next, self.set, limit, groups::group, self.second);
             personal::decorate(&mut next);
             if next != self.list || self.visible != visible {
@@ -601,18 +665,27 @@ impl Apps {
             self.list.insert(to, app);
         }
     }
-    pub fn save_order(&mut self) {
-        self.prefs.order = self.list.iter().filter_map(|a| a.key().cloned()).collect();
-        self.prefs.save();
+    pub fn save_order(&mut self, from: usize, to: usize) -> bool {
+        let saved = self
+            .pins
+            .borrow_mut()
+            .edit(|p| p.move_key(&self.list, from, to));
+        if !saved {
+            self.reorder(to, from);
+        }
+        saved
+    }
+    pub fn try_pin(&mut self, path: &Path, unpin: bool) -> bool {
+        self.pins.borrow_mut().edit(|p| p.toggle(path, unpin))
     }
     pub fn toggle_pin(&mut self, path: &Path, unpin: bool) {
-        self.prefs.toggle(path, unpin);
-        self.prefs.save();
+        self.try_pin(path, unpin);
     }
     pub fn pin_entry(
         &mut self,
         path: &Path,
         owner: HWND,
+        p: POINT,
         names: &[String],
         selected: Option<&str>,
     ) -> i32 {
@@ -638,7 +711,13 @@ impl Apps {
                         }))
             })
             .map(Path::to_owned);
-        let pinned = linked.is_some() || self.prefs.added.iter().any(|p| p == path);
+        let pinned = {
+            let pins = self.pins.borrow();
+            linked
+                .as_ref()
+                .is_some_and(|p| !pins.current.hidden.contains(p))
+                || pins.current.added.iter().any(|p| p == path)
+        };
         unsafe {
             let menu = CreatePopupMenu();
             if menu.is_null() {
@@ -672,7 +751,6 @@ impl Apps {
                     }
                 }
             }
-            let p = cursor();
             let cmd = crate::context_menu::track(menu, p, owner);
 
             if cmd == 1 {

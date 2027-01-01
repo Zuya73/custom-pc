@@ -43,7 +43,7 @@ impl Dock {
             self.menu_dirty = true;
         }
     }
-    pub fn key(&mut self, h: HWND, key: u32) {
+    pub fn key(&mut self, h: HWND, key: u32, wheel_pos: Option<POINT>) {
         if self.deck.owns(h) {
             match key {
                 27 => self.deck.hide(),
@@ -71,7 +71,7 @@ impl Dock {
             && self.grab.is_none()
             && matches!(key, 0x21 | 0x22)
         {
-            if let Some(Hit::Dock(i)) = self.layout.hit(cursor()) {
+            if let Some(Hit::Dock(i)) = self.layout.hit(wheel_pos.unwrap_or_else(cursor)) {
                 if let Some(a) = i.checked_sub(2).and_then(|j| self.apps.list().get(j)) {
                     self.preview.hide();
                     self.tip.hide();
@@ -89,7 +89,8 @@ impl Dock {
         }
         if matches!(key, 0x21 | 0x22)
             && (self.flyout.owns(h)
-                || self.is_bar(h) && self.layout.hit(cursor()) == Some(Hit::Tray(2)))
+                || self.is_bar(h)
+                    && self.layout.hit(wheel_pos.unwrap_or_else(cursor)) == Some(Hit::Tray(2)))
         {
             if self.is_bar(h) && !self.flyout.owns(h) {
                 self.flyout.ensure_volume();
@@ -188,9 +189,11 @@ impl Dock {
         self.launcher.drag_state(false);
         self.preview.up();
         self.flyout.up();
-        if let Some((h, _, changed)) = self.grab.take() {
-            if changed {
-                self.apps.save_order();
+        if let Some((h, to, changed)) = self.grab.take() {
+            if changed && !self.apps.save_order(self.original_slot, to) {
+                self.motion.icons_changed();
+                self.dirty = true;
+                self.menu_dirty = true;
             }
             self.hov_time = Instant::now();
             if unsafe { GetCapture() } == h {
@@ -230,10 +233,9 @@ impl Dock {
                     if let Some(app) = self.apps.list().get(i) {
                         if let Some(Hit::Shelf(fav)) = target {
                             if let Some(path) = dock_apps::personal::place(app, fav) {
-                                if !app.pinned() {
-                                    self.apps.toggle_pin(&path, false)
+                                if app.pinned() || self.apps.try_pin(&path, false) {
+                                    crate::feedback::play(crate::feedback::Cue::Tap);
                                 }
-                                crate::feedback::play(crate::feedback::Cue::Tap);
                             } else {
                                 self.notify("Не удалось закрепить приложение")
                             }
@@ -266,6 +268,7 @@ impl Dock {
                         .is_some_and(|app| dock_apps::groups::assign(app, group));
                     if moved {
                         self.apps.reorder(i, self.original_slot);
+                        self.grab = Some((h, self.original_slot, false));
                         self.motion.icons_changed();
                         self.dirty = true;
                     }
@@ -355,32 +358,31 @@ impl Dock {
             _ => {}
         }
     }
-    pub fn context(&mut self, h: HWND) -> bool {
+    pub fn context(&mut self, h: HWND, p: POINT) -> bool {
         if self.deck.owns(h) {
-            self.deck_context(cursor());
+            self.deck_context(p);
             return true;
         }
         if self.preview.owns(h) {
             let target = self
                 .preview_app()
-                .and_then(|a| a.preview_target(self.preview.target(cursor(), a)?));
+                .and_then(|a| a.preview_target(self.preview.target(p, a)?));
             self.preview.hide();
             self.tip.hide();
             if let Some(a) = target {
-                if let Some((path, pinned)) = dock_apps::context(&a, self.bar.hwnd) {
+                if let Some((path, pinned)) = dock_apps::context(&a, self.bar.hwnd, p) {
                     self.apps.toggle_pin(&path, pinned);
                 }
             }
             return true;
         }
         if self.overflow.owns(h) {
-            self.overflow.click(cursor(), true);
+            self.overflow.click(p, true);
             return true;
         }
         self.overflow.hide();
         if self.is_menu(h) && self.open {
             self.menu_dirty = true;
-            let p = cursor();
             if let Some(r) = bounds(h) {
                 let (x, y) = menu_point(r, p);
                 if let Some(idx) = self.launcher.group_at(x, y) {
@@ -388,10 +390,10 @@ impl Dock {
                     crate::events::set_dock_group(idx);
                     crate::feedback::play(crate::feedback::Cue::Tap);
                 } else if let Some(path) = self.launcher.entry(x, y) {
-                    self.launcher.manage(path.to_owned(), h, &mut self.apps);
+                    self.launcher.manage(path.to_owned(), h, p, &mut self.apps);
                 } else if let Some(i) = self.slot(h, p) {
                     if let Some(app) = self.apps.list().get(i) {
-                        if let Some((path, pinned)) = dock_apps::context(app, h) {
+                        if let Some((path, pinned)) = dock_apps::context(app, h, p) {
                             self.apps.toggle_pin(&path, pinned);
                         }
                     }
@@ -410,10 +412,10 @@ impl Dock {
         self.preview.hide();
         self.tip.hide();
         self.shown_tip = false;
-        if let Some(Hit::Dock(i)) = self.layout.hit(cursor()) {
+        if let Some(Hit::Dock(i)) = self.layout.hit(p) {
             if i >= 2 {
                 if let Some(app) = self.apps.list().get(i - 2) {
-                    if let Some((path, pinned)) = dock_apps::context(app, h) {
+                    if let Some((path, pinned)) = dock_apps::context(app, h, p) {
                         self.apps.toggle_pin(&path, pinned);
                     }
                     return true;

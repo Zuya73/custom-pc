@@ -117,7 +117,7 @@ pub(super) fn index() -> Receiver<Update> {
     rx
 }
 pub(super) fn quick(i: usize) -> bool {
-    use dock_apps::launch::open;
+    use crate::launch::open;
     match i {
         0 => folder(CSIDL_PERSONAL).is_some_and(|p| open(&p)),
         1 => open(Path::new("ms-settings:")),

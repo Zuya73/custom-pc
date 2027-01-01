@@ -32,7 +32,7 @@ pub(crate) enum Event {
     Switch(usize),
     Files(HWND, POINT, Vec<std::path::PathBuf>),
     Click(HWND, POINT),
-    Key(HWND, u32),
+    Key(HWND, u32, Option<POINT>),
     Char(HWND, char),
     Mode(PanelMode),
     Launcher,
@@ -42,7 +42,7 @@ pub(crate) enum Event {
     RightDown(HWND, POINT),
     Up,
     Move(POINT),
-    Menu(HWND),
+    Menu(HWND, POINT),
     Show,
     Taskbar,
     Resume,
@@ -171,6 +171,58 @@ fn shell_broadcasts_have_one_recipient_per_process() {
     assert!(broadcast(true, WM_SETTINGCHANGE, 0, restart).is_none());
     assert!(broadcast(true, 0, 0, 0).is_none());
 }
+// The two halves of lParam are signed, including during mouse capture.
+// WM_MOUSEWHEEL is already in screen space, button and motion messages are not.
+fn unpack_point(lp: LPARAM) -> POINT {
+    POINT {
+        x: i32::from(lp as i16),
+        y: i32::from((lp >> 16) as i16),
+    }
+}
+
+fn pointer_event(h: HWND, msg: u32, p: POINT) -> Event {
+    match msg {
+        WM_LBUTTONDOWN => Event::Down(h, p),
+        WM_RBUTTONDOWN => Event::RightDown(h, p),
+        WM_RBUTTONUP => Event::Menu(h, p),
+        WM_LBUTTONUP => {
+            EVENTS.with_borrow_mut(|q| {
+                q.push(Event::Click(h, p));
+                q.push(Event::Move(p));
+            });
+            Event::Up
+        }
+        _ => Event::Move(p),
+    }
+}
+
+#[test]
+fn delayed_buttons_keep_their_own_positions_and_release_order() {
+    let h = 1usize as HWND;
+    let pack = |x: i16, y: i16| ((y as u16 as isize) << 16) | x as u16 as isize;
+    let down = unpack_point(pack(-1900, -20));
+    let up = unpack_point(pack(-1810, 100));
+    let right = unpack_point(pack(340, -125));
+    for (msg, p) in [
+        (WM_LBUTTONDOWN, down),
+        (WM_LBUTTONUP, up),
+        (WM_RBUTTONUP, right),
+    ] {
+        let e = pointer_event(h, msg, p);
+        EVENTS.with_borrow_mut(|q| q.push(e));
+    }
+    assert!(matches!(
+        drain().as_slice(),
+        [
+            Event::Down(_, POINT { x: -1900, y: -20 }),
+            Event::Click(_, POINT { x: -1810, y: 100 }),
+            Event::Move(POINT { x: -1810, y: 100 }),
+            Event::Up,
+            Event::Menu(_, POINT { x: 340, y: -125 }),
+        ]
+    ));
+}
+
 pub(crate) unsafe extern "system" fn window_proc(
     h: HWND,
     msg: u32,
@@ -224,14 +276,14 @@ pub(crate) unsafe extern "system" fn window_proc(
             return MA_ACTIVATE as isize
         }
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
-        WM_KEYDOWN => Event::Key(h, wp as u32),
+        WM_KEYDOWN => Event::Key(h, wp as u32, None),
         WM_CHAR => Event::Char(h, char::from_u32(wp as u32).unwrap_or_default()),
         WM_MOUSEWHEEL => {
             let steps = WHEEL.with_borrow_mut(|w| w.steps(h, (wp >> 16) as i16, Instant::now()));
             let key = if steps > 0 { 0x21 } else { 0x22 };
             EVENTS.with_borrow_mut(|q| {
                 for _ in 0..steps.unsigned_abs() {
-                    q.push(Event::Key(h, key));
+                    q.push(Event::Key(h, key, Some(unpack_point(lp))));
                 }
             });
             return 0;
@@ -248,26 +300,25 @@ pub(crate) unsafe extern "system" fn window_proc(
         } else {
             PanelMode::Stock
         }),
-        WM_LBUTTONDOWN => Event::Down(h, cursor()),
-        WM_RBUTTONDOWN => Event::RightDown(h, cursor()),
-        WM_MOUSEMOVE => Event::Move(cursor()),
-        WM_LBUTTONUP => {
-            EVENTS.with(|q| {
-                let mut events = q.borrow_mut();
-                events.push(Event::Click(h, cursor()));
-                events.push(Event::Move(cursor()));
-            });
-            Event::Up
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MOUSEMOVE => {
+            let mut p = unpack_point(lp);
+            if windows_sys::Win32::Graphics::Gdi::ClientToScreen(h, &mut p) != 0 {
+                pointer_event(h, msg, p)
+            } else if msg == WM_LBUTTONUP {
+                Event::Up
+            } else {
+                return 0;
+            }
         }
         WM_CAPTURECHANGED => Event::Up,
-        WM_RBUTTONUP => Event::Menu(h),
-        WM_CLOSE if GetWindowLongPtrW(h, GWLP_USERDATA) == 1 => Event::Key(h, 27),
+        WM_CLOSE if GetWindowLongPtrW(h, GWLP_USERDATA) == 1 => Event::Key(h, 27, None),
         WM_CLOSE | WM_ENDSESSION if msg == WM_CLOSE || wp != 0 => {
             PostQuitMessage(0);
             return 0;
         }
         TRAY if lp as u32 == WM_LBUTTONUP => Event::Show,
-        TRAY if lp as u32 == WM_RBUTTONUP => Event::Menu(null_mut()),
+        // NOTIFYICON_VERSION 0 callbacks carry the event ID, not coordinates.
+        TRAY if lp as u32 == WM_RBUTTONUP => Event::Menu(null_mut(), cursor()),
         _ => match broadcast(owner, msg, wp, RESTART.with(|id| *id)) {
             Some(event) => event,
             None => return DefWindowProcW(h, msg, wp, lp),
