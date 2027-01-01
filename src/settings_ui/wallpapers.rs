@@ -204,18 +204,15 @@ impl Browser {
                 "Обои Neon выключены. Видно системный фон.".into()
             }
             Ok(Reply::Imported(scenes, i)) => {
-                self.projects = scenes.into_iter().map(Project::new).collect();
-
-                self.choose(i);
+                self.replace_library(scenes, Some(i));
                 "Фото добавлено. Нажмите «Применить» для показа.".into()
             }
             Ok(Reply::Library(scenes)) => {
-                self.projects = scenes.into_iter().map(Project::new).collect();
-                self.choose(0);
+                self.replace_library(scenes, None);
                 if self.projects.is_empty() {
                     "Добавьте локальное фото до 48 МБ.".into()
                 } else {
-                    "Удерживайте «Скрыть окно», чтобы увидеть рабочий стол.".into()
+                    self.hint()
                 }
             }
             Ok(Reply::Color(i, color)) => {
@@ -246,6 +243,36 @@ impl Browser {
             }
         };
         true
+    }
+    // Reload and import can reorder the gallery. Preserve edits by file, never
+    // by thumbnail index or title (e.g. photo.jpg and photo.png).
+    fn replace_library(&mut self, scenes: Vec<Scene>, imported: Option<usize>) {
+        let previous = std::mem::take(&mut self.projects);
+        let selected = imported.or_else(|| {
+            let old = previous.get(self.selected)?;
+            scenes.iter().position(|s| s.same_photo(&old.scene))
+        });
+        self.projects = scenes
+            .into_iter()
+            .map(|scene| {
+                let mut next = Project::new(scene);
+                if let Some(old) = previous.iter().find(|p| p.scene.same_photo(&next.scene)) {
+                    for ((control, draft), value) in old
+                        .scene
+                        .controls
+                        .iter()
+                        .zip(&old.draft)
+                        .zip(&mut next.draft)
+                    {
+                        if control.value != *draft {
+                            *value = draft.clone();
+                        }
+                    }
+                }
+                next
+            })
+            .collect();
+        self.choose(selected.unwrap_or(0));
     }
     fn choose(&mut self, i: usize) {
         self.unfocus();

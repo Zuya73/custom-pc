@@ -13,9 +13,8 @@ fn browser(count: usize) -> Browser {
     };
     let scenes = (0..count)
         .map(|index| {
-            let mut scene = wallpaper::sample();
+            let mut scene = wallpaper::sample().named(format!("Фото {}", index + 1));
             scene.active = index == 0;
-            scene.title = format!("Фото {}", index + 1);
             scene
         })
         .collect();
@@ -302,6 +301,36 @@ fn partial_gallery_pages_and_keyboard_wrap() {
     click(&mut b, Target::Undo);
     assert_eq!((b.grid, b.selected), (0, 0));
     assert!(!b.changed());
+}
+
+#[test]
+fn reload_and_import_preserve_drafts_by_file_and_refresh_preview() {
+    let mut b = browser(2);
+    click(&mut b, Target::Scene(1));
+    let span = b.projects[1].draft.len() - 1;
+    click(&mut b, Target::Prop(span));
+    let old_key = b.thumbnail_key();
+    let scene = |i| {
+        let mut s = wallpaper::sample().named(format!("Фото {i}"));
+        s.active = i == 1;
+        s.title = "Одинаковое название".into();
+        s
+    };
+    for reply in [
+        Reply::Library(vec![scene(1), scene(3), scene(2)]),
+        Reply::Imported(vec![scene(1), scene(4), scene(2), scene(3)], 1),
+    ] {
+        let imported = matches!(reply, Reply::Imported(..));
+        let (tx, rx) = mpsc::channel();
+        b.pending = Some(rx);
+        assert!(tx.send(Ok(reply)).is_ok());
+        assert!(b.poll());
+        assert_ne!(b.thumbnail_key(), old_key);
+        assert_eq!(b.selected, if imported { 1 } else { 2 });
+        assert!(!b.projects[1].edited());
+        assert_eq!(b.projects[2].draft[span], Value::Switch(true));
+        assert!(b.projects[2].edited());
+    }
 }
 
 #[test]

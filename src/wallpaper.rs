@@ -12,11 +12,11 @@ use std::path::PathBuf;
 use tiny_skia::Pixmap;
 pub(crate) fn import(path: &std::path::Path) -> Result<(Vec<Scene>, usize), String> {
     let dest = catalog::import(path)?;
-    let list = library()?;
+    let list = gallery(Some(&dest))?;
     let index = list
         .iter()
         .position(|s| s.path == dest)
-        .ok_or("На странице доступны 60 последних фотографий")?;
+        .ok_or("Не удалось открыть добавленное фото. Обновите библиотеку")?;
     Ok((list, index))
 }
 #[cfg(test)]
@@ -37,6 +37,18 @@ pub(crate) struct Scene {
     pub controls: Vec<Control>,
     pub active: bool,
     path: PathBuf,
+}
+impl Scene {
+    pub(crate) fn same_photo(&self, other: &Self) -> bool {
+        self.path == other.path
+    }
+
+    #[cfg(test)]
+    pub(crate) fn named(mut self, title: String) -> Self {
+        self.path = PathBuf::from(format!("{title}.jpg"));
+        self.title = title;
+        self
+    }
 }
 pub(crate) struct Control {
     pub label: String,
@@ -189,9 +201,12 @@ pub(crate) fn current() -> Option<PathBuf> {
     }
 }
 pub(crate) fn library() -> Result<Vec<Scene>, String> {
-    let mut list = catalog::library()?;
+    gallery(None)
+}
+fn gallery(imported: Option<&std::path::Path>) -> Result<Vec<Scene>, String> {
     let profile = Profile::load();
     let path = profile.path();
+    let mut list = catalog::library(path.as_deref(), imported)?;
     for scene in &mut list {
         let saved = Some(&scene.path) == path.as_ref();
         scene.active = saved && profile.enabled && running();
@@ -202,7 +217,6 @@ pub(crate) fn library() -> Result<Vec<Scene>, String> {
         }
         .controls();
     }
-    list.sort_by_key(|s| Some(&s.path) != path.as_ref());
     Ok(list)
 }
 pub(crate) fn apply(scene: &Scene, values: &[Value]) -> Result<(), String> {

@@ -106,6 +106,27 @@ fn plan(screens: &[Screen], (w, h): (u32, u32), span: bool) -> Vec<(Vec<Screen>,
         .collect()
 }
 
+// A monitor rearrangement need not discard the decoded photo, surfaces or
+// animation phase. Plans are sorted by destination size, not desktop position.
+fn remap(
+    before: &[Screen],
+    after: &[Screen],
+    extent: (u32, u32),
+    span: bool,
+) -> Option<Vec<Vec<Screen>>> {
+    let old = plan(before, extent, span);
+    let next = plan(after, extent, span);
+    if old.len() != next.len() {
+        return None;
+    }
+    old.into_iter()
+        .zip(next)
+        .map(|((prev, size), (dest, next_size))| {
+            (size == next_size && (prev[0].2, prev[0].3) == (dest[0].2, dest[0].3)).then_some(dest)
+        })
+        .collect()
+}
+
 struct Desktop {
     host: Host,
     outputs: Vec<Output>,
@@ -173,14 +194,31 @@ impl Desktop {
 
     // The total desktop size can stay the same when displays swap places.
     // Check on paused and static wallpapers too, without polling every frame.
-    fn same_layout(&mut self, now: Instant) -> bool {
+    fn sync_layout(&mut self, now: Instant, profile: &Profile) -> bool {
         if now < self.layout_at {
             return true;
         }
         self.layout_at = now + Duration::from_secs(1);
-        self.host
-            .screens()
-            .is_none_or(|current| current == self.screens)
+        let Some(current) = self.host.screens() else {
+            return true; // transient hotplug, keep the last complete frame
+        };
+        if current == self.screens {
+            return true;
+        }
+        let Some(destinations) = remap(
+            &self.screens,
+            &current,
+            self.host.size(),
+            profile.style.span,
+        ) else {
+            return false;
+        };
+        for (output, screens) in self.outputs.iter_mut().zip(destinations) {
+            output.destinations = screens;
+        }
+        self.screens = current;
+        self.last = None;
+        self.render(profile)
     }
     fn animate(&mut self, profile: &Profile, now: Instant) -> bool {
         if profile.paused || !profile.style.animated() {
@@ -237,7 +275,7 @@ fn worker(rx: Receiver<Message>) {
             retry = Instant::now() + Duration::from_secs(3);
         }
         if let Some(d) = &mut desktop {
-            let alive = d.host.pump() && d.same_layout(start);
+            let alive = d.host.pump() && d.sync_layout(start, &current);
             let animate = alive && d.animate(&current, start);
             if !alive || (animate && d.clock.due() && !d.render(&current)) {
                 desktop = None;
@@ -270,6 +308,23 @@ fn worker(rx: Receiver<Message>) {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
+}
+
+#[test]
+fn swap_monitor_and_tv_reuses_frames_but_repaints_new_destinations() {
+    let before = [(0, 0, 2560, 1440), (2560, 0, 1920, 1080)];
+    let after = [(0, 360, 1920, 1080), (1920, 0, 2560, 1440)];
+    let extent = (4480, 1440);
+    assert_eq!(
+        remap(&before, &after, extent, false),
+        Some(vec![vec![after[0]], vec![after[1]]])
+    );
+    let changed = [(0, 0, 2240, 1440), (2240, 0, 2240, 1440)];
+    assert!(remap(&before, &changed, extent, false).is_none());
+    assert_eq!(
+        remap(&before, &changed, extent, true),
+        Some(vec![vec![(0, 0, 4480, 1440)]])
+    );
 }
 
 #[test]

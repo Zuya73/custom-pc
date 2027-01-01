@@ -185,7 +185,17 @@ pub(super) fn decode(path: &Path, max: u32) -> Option<Pixmap> {
     render(&image_bytes(path)?, max)
 }
 
-pub(super) fn library() -> Result<Vec<Scene>, String> {
+// Prioritize the saved profile and an explicitly picked photo before both
+// bounded filters. Either path may predate the 60 newest photos.
+fn priority(path: &Path, saved: Option<&Path>, imported: Option<&Path>) -> u8 {
+    if Some(path) == saved {
+        2
+    } else {
+        u8::from(Some(path) == imported)
+    }
+}
+
+pub(super) fn library(saved: Option<&Path>, imported: Option<&Path>) -> Result<Vec<Scene>, String> {
     let root = folder();
     if local(&root) && !root.exists() {
         return Ok(Vec::new());
@@ -211,14 +221,18 @@ pub(super) fn library() -> Result<Vec<Scene>, String> {
             && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
             && (12..=MAX_FILE).contains(&meta.len())
         {
-            files.push(Reverse((meta.last_write_time(), path)));
+            files.push(Reverse((
+                priority(&path, saved, imported),
+                meta.last_write_time(),
+                path,
+            )));
             if files.len() > MAX_SCENES * 2 {
                 files.pop();
             }
         }
     }
     let mut scenes = Vec::new();
-    for Reverse((_, path)) in files.into_sorted_vec() {
+    for Reverse((_, _, path)) in files.into_sorted_vec() {
         let Some(preview) = decode(&path, PREVIEW_SIZE) else {
             continue;
         };
@@ -292,6 +306,39 @@ fn import_into(path: &Path, root: &Path) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
     #[test]
+    fn older_saved_and_explicitly_picked_photos_survive_gallery_limits() {
+        let saved = Path::new("saved.png");
+        let picked = Path::new("picked.png");
+        let mut files = BinaryHeap::new();
+        for i in 0..MAX_SCENES * 3 {
+            let path = match i {
+                0 => saved.to_owned(),
+                1 => picked.to_owned(),
+                _ => PathBuf::from(format!("{i}.png")),
+            };
+            files.push(Reverse((
+                priority(&path, Some(saved), Some(picked)),
+                i,
+                path,
+            )));
+            if files.len() > MAX_SCENES * 2 {
+                files.pop();
+            }
+        }
+        let photos: Vec<_> = files
+            .into_sorted_vec()
+            .into_iter()
+            .take(MAX_SCENES)
+            .map(|Reverse((_, _, path))| path)
+            .collect();
+        assert_eq!(photos[0], saved);
+        assert_eq!(photos[1], picked);
+        assert_eq!(
+            photos[2],
+            PathBuf::from(format!("{}.png", MAX_SCENES * 3 - 1))
+        );
+    }
+    #[test]
     fn rejects_nonlocal_and_disguised_files() {
         for p in [
             r"..\file.png",
@@ -351,7 +398,7 @@ mod tests {
     #[test]
     #[ignore = "read-only decode of the local Wallpapers gallery"]
     fn local_decode() {
-        let scenes = library().unwrap();
+        let scenes = library(None, None).unwrap();
         assert!(!scenes.is_empty() && scenes.len() <= MAX_SCENES);
         for scene in &scenes {
             let preview = scene.preview.as_ref().unwrap();
