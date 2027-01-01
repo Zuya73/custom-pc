@@ -401,7 +401,7 @@ impl App {
             sound.enabled = self.cfg.audio;
             sound.media = self.cfg.media_only;
         }
-        self.save();
         self.repaint();
+        self.save();
     }
 }

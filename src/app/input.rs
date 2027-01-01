@@ -128,6 +128,7 @@ impl App {
             }
             Event::Display => {
                 self.switcher.cancel();
+                self.cfg.recover_cards(area(), work_for);
                 self.schedule.invalidate();
                 for i in 0..self.widgets.len() {
                     self.schedule.mark(i);

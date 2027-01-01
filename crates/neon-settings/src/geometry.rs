@@ -149,6 +149,16 @@ impl Settings {
         }
     }
     pub fn resize(&mut self, scale: i32, area: Rect, align: bool, work_for: impl Fn(Rect) -> Rect) {
+        if !align {
+            self.recover_cards(area, &work_for);
+            // Rebuilding a small, individually sized widget at global scale
+            // first would clamp it to an edge even if it already fits.
+            if self.widget_scale[..3].iter().any(|&v| v != 0) {
+                self.scale = scale;
+                self.arrange_cards(area, work_for);
+                return;
+            }
+        }
         let areas = if align || self.panels.iter().all(|r| r.fit(area) == *r) {
             [area; 4]
         } else {

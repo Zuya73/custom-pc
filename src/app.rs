@@ -249,6 +249,8 @@ impl App {
         }
     }
     fn apply_settings(&mut self) {
+        // A saved scene can still refer to a monitor that was unplugged.
+        self.cfg.recover_cards(self.area, crate::layer::work_for);
         self.weather.select(&self.cfg.weather_city);
         self.schedule.invalidate();
         if !self.cfg.notifications {
@@ -270,8 +272,9 @@ impl App {
         }
         self.images = Default::default();
         self.fades = Default::default();
-        self.save();
+        // Repaint synchronizes stack membership and final widget positions.
         self.repaint();
+        self.save();
         self.tick();
     }
     fn mode(&mut self, mode: PanelMode) {

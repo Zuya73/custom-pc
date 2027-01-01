@@ -334,7 +334,7 @@ impl Extras {
                             p
                         }
                     }
-                    _ => free_slot(cfg, area, i),
+                    _ => cfg.free_card_slot(i + 4, area),
                 };
                 cfg.extra_pos[i] = Some(r);
                 if matches!(i, 1 | 2 | 4 | 13) {
@@ -376,47 +376,13 @@ pub(crate) fn layout(cfg: &Settings, area: Rect) -> [Rect; 15] {
             }
             let r = match copy.extra_pos[i] {
                 Some(p) if (p.w, p.h) == cfg.card_size(i + 4) => p.fit(work_for(p)),
-                _ => free_slot(&copy, area, i),
+                _ => copy.free_card_slot(i + 4, area),
             };
             copy.extra_pos[i] = Some(r);
             copy.extra[i] = true;
         }
     }
     copy.extra_pos.map(Option::unwrap_or_default)
-}
-fn free_slot(cfg: &Settings, area: Rect, index: usize) -> Rect {
-    let (w, h) = cfg.card_size(index + 4);
-    let base = Rect::new(0, 0, w, h);
-    let step = base.h - (cfg.card_scale(index + 4) * 3 + 50) / 100;
-    let available = |r: Rect| {
-        let touches = |p: Rect| {
-            r.right() > p.x
-                && p.right() > r.x
-                && r.bottom() > p.y + base.h - step
-                && p.bottom() > r.y + base.h - step
-        };
-        !cfg.panels
-            .iter()
-            .enumerate()
-            .any(|(i, p)| i < 3 && !cfg.hidden[i] && touches(*p))
-            && !extra_ids()
-                .any(|i| i != index && cfg.extra[i] && cfg.extra_pos[i].is_some_and(touches))
-    };
-    for column in 0..(area.w / base.w).max(1) {
-        for row in 0..=(area.h - base.h).max(0) / step {
-            let r = Rect::new(
-                area.right() - (column + 1) * base.w,
-                area.y + row * step,
-                base.w,
-                base.h,
-            )
-            .fit(area);
-            if available(r) {
-                return r;
-            }
-        }
-    }
-    Rect::new(area.x, area.y + index as i32 * step, base.w, base.h).fit(area)
 }
 
 fn next_page(mask: u64, current: u8) -> u8 {
@@ -885,7 +851,7 @@ fn free_slot_avoids_existing_cards() {
     let positions = layout(&cfg, area);
     for (slot, i) in extra_ids().enumerate() {
         let p = positions[i];
-        let r = free_slot(&cfg, area, i);
+        let r = cfg.free_card_slot(i + 4, area);
         assert_eq!(r, p);
         // The three visible desktop cards occupy rows 0–2. Reserved ID 3 takes no space.
         let cell = 3 + slot as i32;

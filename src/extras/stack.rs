@@ -86,25 +86,16 @@ impl Stacks {
                 if cfg.stacks[i] == 0 {
                     let original = self.original[i].take();
                     let current = position(cfg, i);
-                    // A loaded stack can have identical saved rectangles. If the
-                    // editor already chose a separate slot, keep that choice.
-                    let occupied = |r: Rect| {
-                        CARD_IDS
-                            .into_iter()
-                            .any(|j| i != j && enabled(cfg, j) && position(cfg, j) == Some(r))
-                    };
-                    if current.is_some_and(occupied) {
+                    // Leaving a stack can restore a different scale while the
+                    // card still covers its former group.
+                    if current.is_some_and(|r| !cfg.slot_available(i, r)) {
                         let restore = original.filter(|r| {
-                            r.w == cfg.panels[0].w && r.h == cfg.panels[0].h && !occupied(*r)
+                            (r.w, r.h) == cfg.card_size(i)
+                                && cfg.slot_available(i, *r)
+                                && (r.fit(area) == *r || r.fit(work_for(*r)) == *r)
                         });
-                        let slot = restore.unwrap_or_else(|| {
-                            let mut layout = cfg.clone();
-                            if i < 4 {
-                                layout.hidden[i] = true
-                            }
-                            free_slot(&layout, area, i.saturating_sub(4))
-                        });
-                        set(cfg, i, slot.fit(work_for(slot)));
+                        let slot = restore.unwrap_or_else(|| cfg.free_card_slot(i, area));
+                        set(cfg, i, slot);
                     }
                 } else if self.assigned[i] == 0 {
                     self.original[i] = position(cfg, i);
@@ -123,7 +114,7 @@ impl Stacks {
             let first = members(cfg, g)
                 .find(|&j| cfg.locked.get(j) == Some(&true))
                 .unwrap_or(first);
-            let mut r = position(cfg, first).unwrap_or_else(|| free_slot(cfg, area, first - 4));
+            let mut r = position(cfg, first).unwrap_or_else(|| cfg.free_card_slot(first, area));
             let (w, h) = cfg.card_size(first);
             if (r.w, r.h) != (w, h) {
                 r = Rect::new(r.x, r.y, w, h).fit(work_for(r));
@@ -332,6 +323,22 @@ impl Extras {
     }
 }
 #[test]
+fn separating_a_main_card_cannot_take_the_first_extra_cards_slot() {
+    let area = Rect::new(0, 0, 1920, 1080);
+    let mut cfg = Settings::new(area);
+    cfg.extra[0] = true;
+    cfg.extra_pos[0] = Some(cfg.panels[1]);
+    cfg.panels[1] = cfg.panels[0];
+    cfg.stacks[..2].fill(1);
+    let mut stacks = Stacks::default();
+    stacks.sync(&mut cfg, area);
+    cfg.stacks[1] = 0;
+    stacks.sync(&mut cfg, area);
+    assert_ne!(Some(cfg.panels[1]), cfg.extra_pos[0]);
+    assert_ne!(cfg.panels[1], cfg.panels[0]);
+}
+
+#[test]
 fn stack_skips_hidden_and_rotates_both_ways() {
     let area = Rect::new(0, 0, 1920, 1080);
     let mut cfg = Settings::new(area);
@@ -371,6 +378,22 @@ impl Extras {
             }
         }
     }
+}
+
+#[test]
+fn separating_a_rescaled_card_from_a_saved_stack_finds_clear_space() {
+    let area = Rect::new(0, 0, 1920, 1080);
+    let mut cfg = Settings::new(area);
+    cfg.stacks[..2].fill(1);
+    cfg.widget_scale[1] = 65;
+    cfg.panels[1] = cfg.panels[0];
+    let mut stacks = Stacks::default();
+    stacks.sync(&mut cfg, area);
+    cfg.stacks[1] = 0;
+    cfg.arrange_cards(area, |_| area);
+    stacks.sync(&mut cfg, area);
+    assert_eq!(cfg.panels[1].w, 268);
+    assert!(cfg.slot_available(1, cfg.panels[1]));
 }
 
 #[test]

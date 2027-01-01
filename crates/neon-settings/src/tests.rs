@@ -4,6 +4,42 @@ use neon_core::desktop::RETIRED_CARDS;
 mod geometry {
     use super::*;
     #[test]
+    fn custom_scale_roundtrip_does_not_shift_cards_near_screen_edges() {
+        let a = Rect::new(0, 0, 1920, 1080);
+        let mut s = Settings::new(a);
+        s.widget_scale[1] = 65;
+        s.move_card(1, Rect::new(1600, 956, 0, 0), a);
+        let restored = Settings::decode(&serde_json::to_vec(&s).unwrap(), a, |_| a).unwrap();
+        assert_eq!(restored.panels, s.panels);
+    }
+
+    #[test]
+    fn disconnect_recovers_primary_and_extra_cards_without_covering_the_clock() {
+        let a = Rect::new(0, 0, 1920, 1032);
+        let b = Rect::new(1920, 0, 1280, 720);
+        let mut s = Settings::new(a);
+        let clock = s.panels[0];
+        s.panels[1] = Rect::new(2100, 0, 412, 154);
+        s.extra[0] = true;
+        s.extra_pos[0] = Some(Rect::new(2100, 151, 412, 154));
+        s.locked[1] = true;
+        let saved = serde_json::to_vec(&s).unwrap();
+        let connected = Settings::decode(&saved, a, |_| b).unwrap();
+        assert_eq!(connected.panels, s.panels);
+        assert_eq!(connected.extra_pos, s.extra_pos);
+        let restored = Settings::decode(&saved, a, |_| a).unwrap();
+        assert_eq!(restored.panels[0], clock);
+        let extra = restored.extra_pos[0].unwrap();
+        for r in [restored.panels[1], extra] {
+            assert_eq!(r, r.fit(a));
+            assert_ne!(r, clock);
+            assert_ne!(r, restored.panels[2]);
+        }
+        assert_ne!(extra, restored.panels[1]);
+        assert!(restored.locked[1]);
+    }
+
+    #[test]
     fn dock_weather_requires_a_disabled_widget() {
         let mut s = Settings::new(Rect::new(0, 0, 2560, 1392));
         for stack in [0, 1] {
