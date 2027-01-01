@@ -1,4 +1,73 @@
 use super::*;
+fn empty_menu() -> Launcher {
+    Launcher::with_index(std::sync::mpsc::channel().1)
+}
+
+#[test]
+fn enter_is_routed_to_power_dialog_before_calculator() {
+    let mut menu = empty_menu();
+    menu.query = "1+2".into();
+    menu.filter();
+    assert!(menu.answer.is_some());
+    menu.power = Some(1);
+    assert!(!menu.key(13));
+    assert_eq!(menu.confirm, Some(29));
+    assert!(!menu.approve);
+    assert!(!menu.key(27));
+    assert!(menu.confirm.is_none());
+}
+
+#[test]
+fn full_favorites_list_does_not_focus_the_disabled_add_row() {
+    let mut menu = empty_menu();
+    menu.favorites = true;
+    menu.dirs = vec![PathBuf::new(); MAX_FAVORITES];
+    for _ in 0..MAX_FAVORITES + 1 {
+        menu.key(0x28);
+    }
+    assert_eq!(menu.favorite_index, MAX_FAVORITES - 1);
+    menu.dirs.truncate(3);
+    menu.favorite_index = 2;
+    menu.key(0x28);
+    assert_eq!(menu.favorite_index, 3);
+}
+
+#[test]
+fn scrolling_beyond_results_keeps_keyboard_selection() {
+    let mut menu = empty_menu();
+    menu.results = (0..15).collect();
+    menu.selected = 5;
+    menu.hits.push((Hit::Item(0), [30, 292, 318, 48]));
+    menu.key(0x21);
+    assert_eq!(menu.selected, 5);
+    assert!(!menu.hits.is_empty());
+    menu.key(0x22);
+    assert_eq!(menu.selected, 12);
+    assert!(menu.hits.is_empty());
+    menu.key(0x23);
+    menu.key(0x22);
+    assert_eq!(menu.selected, 14);
+}
+
+#[test]
+fn zoom_follows_rendered_pin_even_on_rounded_column_edges() {
+    let mut menu = empty_menu();
+    for cols in 4..=8 {
+        menu.columns = cols;
+        menu.hits.clear();
+        for i in 0..cols {
+            let x = 30 + (i * 648 / cols) as i32;
+            menu.hits
+                .push((Hit::Pin(20 + i * 2), [x, 128, (648 / cols) as i32 - 4, 81]));
+            menu.animate(Some((x, 150)), false);
+            assert_eq!(menu.hovered_slot, Some(i));
+        }
+        menu.hits.push((Hit::Dismiss, [0, 0, W, H]));
+        menu.animate(Some((30, 150)), false);
+        assert_eq!(menu.hovered_slot, None);
+    }
+}
+
 #[test]
 #[ignore = "requires local Windows fonts"]
 fn preview_power() {

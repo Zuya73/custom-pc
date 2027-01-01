@@ -22,14 +22,15 @@ impl Launcher {
             match vk {
                 0x1b | 8 => self.favorites = false,
                 0x26 => self.favorite_index = self.favorite_index.saturating_sub(1),
-                0x28 => self.favorite_index = (self.favorite_index + 1).min(self.dirs.len()),
+                // At capacity the last row is a hint, not an "Add folder" action.
+                0x28 => {
+                    self.favorite_index = (self.favorite_index + 1)
+                        .min(self.dirs.len())
+                        .min(MAX_FAVORITES - 1)
+                }
                 0x0d => return self.favorite_open(self.favorite_index),
                 _ => {}
             }
-            return false;
-        }
-        if vk == 0x0d && self.answer.is_some() {
-            self.copy_answer();
             return false;
         }
         if let Some(i) = self.power {
@@ -41,6 +42,10 @@ impl Launcher {
                 0x0d => return self.invoke_power(i),
                 _ => {}
             }
+            return false;
+        }
+        if vk == 0x0d && self.answer.is_some() {
+            self.copy_answer();
             return false;
         }
         let last = self.results.len().saturating_sub(1);

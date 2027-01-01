@@ -230,12 +230,12 @@ impl Launcher {
                 );
             }
             let r = [45, 557, 443, 40];
-            let hot = self.dirs.len() < 8 && hit(Hit::AddFolder, r);
+            let hot = self.dirs.len() < MAX_FAVORITES && hit(Hit::AddFolder, r);
             tile(b, r, hot, self.favorite_index == self.dirs.len());
             label(
                 b,
                 fonts,
-                if self.dirs.len() < 8 {
+                if self.dirs.len() < MAX_FAVORITES {
                     "+   Добавить папку"
                 } else {
                     "8 из 8 папок  ·  × убирает из избранного"

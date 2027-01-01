@@ -120,11 +120,14 @@ impl Launcher {
     pub(super) fn page(&mut self, delta: i32) {
         let n = self.per_page();
         let pages = self.results.len().div_ceil(n).max(1);
-        self.selected = (self.selected / n)
-            .saturating_add_signed(delta as isize)
-            .min(pages - 1)
-            * n;
-        self.dirty = true;
+        let current = self.selected / n;
+        let next = current.saturating_add_signed(delta as isize).min(pages - 1);
+        if current != next {
+            self.selected = next * n;
+            // Until the new page is painted, old hit boxes target other apps.
+            self.hits.clear();
+            self.dirty = true;
+        }
     }
     pub(super) fn launch(&mut self, i: usize) -> bool {
         let Some(&j) = self.results.get(i) else {

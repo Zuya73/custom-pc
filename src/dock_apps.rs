@@ -266,21 +266,33 @@ fn sibling_windows(ids: &[Id]) -> HashMap<u32, Vec<usize>> {
     groups.retain(|_, group| group.len() > 1);
     groups
 }
+type WindowInfo = (Option<PathBuf>, Option<Pixmap>);
 type Pin = (PathBuf, Option<PathBuf>, Option<Pixmap>);
+
+// Some windows become visible before their icon or process path is available.
+// Retry missing fields on the slow shell refresh without losing a resolved icon.
+fn resolve_window(
+    (path, icon): &mut WindowInfo,
+    executable: impl FnOnce() -> Option<PathBuf>,
+    image: impl FnOnce(Option<&Path>) -> Option<Pixmap>,
+) {
+    if path.is_none() {
+        *path = executable();
+    }
+    if icon.is_none() {
+        *icon = image(path.as_deref());
+    }
+}
 struct Cache {
     badges: badges::Badges,
     prefs: Preferences,
     pinned: Vec<Pin>,
     refresh: Instant,
     order: Vec<Id>,
-    windows: HashMap<Id, (Option<PathBuf>, Option<Pixmap>)>,
+    windows: HashMap<Id, WindowInfo>,
 }
 impl Cache {
     fn pins(&mut self) {
-        if Instant::now() < self.refresh {
-            return;
-        }
-        self.refresh = Instant::now() + Duration::from_secs(8);
         let Some(dir) = std::env::var_os("APPDATA") else {
             return;
         };
@@ -302,7 +314,11 @@ impl Cache {
         }
         self.pinned.retain(|(p, _, _)| links.contains(p));
         for p in links {
-            if !self.pinned.iter().any(|(path, _, _)| path == &p) {
+            if let Some((_, _, image)) = self.pinned.iter_mut().find(|(path, _, _)| path == &p) {
+                if image.is_none() {
+                    *image = file_icon(&p);
+                }
+            } else {
                 let target = if p.extension().is_some_and(|s| s.eq_ignore_ascii_case("exe")) {
                     Some(p.clone())
                 } else {
@@ -314,7 +330,12 @@ impl Cache {
         }
     }
     fn scan(&mut self, limit: usize, progress: bool) -> Vec<App> {
-        self.pins();
+        let now = Instant::now();
+        let retry = now >= self.refresh;
+        if retry {
+            self.refresh = now + Duration::from_secs(8);
+            self.pins();
+        }
         let mut ids: Vec<Id> = Vec::new();
         unsafe {
             EnumWindows(Some(collect), (&mut ids as *mut Vec<Id>) as LPARAM);
@@ -322,13 +343,20 @@ impl Cache {
         self.windows.retain(|k, _| ids.contains(k));
         self.order.retain(|k| ids.contains(k));
         for id in ids {
-            if let std::collections::hash_map::Entry::Vacant(slot) = self.windows.entry(id) {
-                let path = executable(id.1);
-                let icon =
-                    window_icon(id.0 as HWND).or_else(|| path.as_deref().and_then(file_icon));
-                slot.insert((path, icon));
-                self.order.push(id);
-            }
+            use std::collections::hash_map::Entry;
+            let info = match self.windows.entry(id) {
+                Entry::Vacant(slot) => {
+                    self.order.push(id);
+                    slot.insert(WindowInfo::default())
+                }
+                Entry::Occupied(slot) if retry => slot.into_mut(),
+                Entry::Occupied(_) => continue,
+            };
+            resolve_window(
+                info,
+                || executable(id.1),
+                |path| window_icon(id.0 as HWND).or_else(|| path.and_then(file_icon)),
+            );
         }
         let front = unsafe { GetForegroundWindow() };
         let root = unsafe { GetAncestor(front, GA_ROOTOWNER) };

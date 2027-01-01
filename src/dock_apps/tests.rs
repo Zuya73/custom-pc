@@ -1,5 +1,26 @@
 use super::*;
 #[test]
+fn incomplete_window_retries_only_missing_shell_fields() {
+    let mut info = WindowInfo::default();
+    resolve_window(&mut info, || None, |_| None);
+    resolve_window(&mut info, || Some("editor.exe".into()), |_| None);
+    resolve_window(
+        &mut info,
+        || panic!("resolved path was queried again"),
+        |path| {
+            assert_eq!(path, Some(Path::new("editor.exe")));
+            Pixmap::new(32, 32)
+        },
+    );
+    resolve_window(
+        &mut info,
+        || panic!("resolved path was queried again"),
+        |_| panic!("resolved icon was queried again"),
+    );
+    assert!(info.1.is_some());
+}
+
+#[test]
 fn wheel_wraps() {
     assert_eq!(wheel_index(3, Some(0), true), 2);
     assert_eq!(wheel_index(3, Some(2), false), 0);

@@ -39,6 +39,7 @@ use tiny_skia::{PathBuilder, Pixmap, PixmapPaint, Transform};
 
 pub const W: i32 = 704;
 pub const H: i32 = 688;
+const MAX_FAVORITES: usize = 8;
 const T: Transform = Transform {
     sx: 1.,
     sy: 1.,
@@ -260,8 +261,13 @@ impl Launcher {
         let elapsed = now.duration_since(self.frame).as_secs_f32();
         self.frame = now;
         let slot = mouse.and_then(|(x, y)| {
-            self.pin(x, y)
-                .map(|_| ((x - 30).max(0) as usize * self.columns / 648).min(self.columns - 1))
+            // Use the rendered tile order. Inverting integer-rounded bounds
+            // would select the previous tile at the left edge of 5/7 columns.
+            let pin = self.pin(x, y)?;
+            self.hits
+                .iter()
+                .filter(|(hit, _)| matches!(hit, Hit::Pin(_)))
+                .position(|(hit, _)| *hit == Hit::Pin(pin))
         });
         // Time spent idle before entering a pin is not animation time.
         let cap = if slot != self.hovered_slot {

@@ -1,6 +1,6 @@
 use super::{
     index::{folder, open},
-    Launcher,
+    Launcher, MAX_FAVORITES,
 };
 use std::{ffi::OsString, fs, os::windows::ffi::OsStringExt, path::PathBuf, sync::mpsc, thread};
 use windows_sys::Win32::UI::Shell::{CSIDL_MYMUSIC, CSIDL_MYPICTURES, CSIDL_PERSONAL};
@@ -49,7 +49,7 @@ impl Launcher {
                     .collect()
             });
         self.dirs.retain(|p| p.is_absolute());
-        self.dirs.truncate(8)
+        self.dirs.truncate(MAX_FAVORITES)
     }
     pub(super) fn save_dirs(&mut self) {
         let dir = crate::config::folder();
@@ -66,7 +66,7 @@ impl Launcher {
             self.failed = !path.is_dir() || !open(path);
             return !self.failed;
         }
-        if self.picker.is_none() && self.dirs.len() < 8 {
+        if self.picker.is_none() && self.dirs.len() < MAX_FAVORITES {
             let (tx, rx) = mpsc::channel();
             self.picker = Some(rx);
             thread::spawn(move || {
@@ -79,7 +79,11 @@ impl Launcher {
     pub fn add_favorites(&mut self, dirs: Vec<PathBuf>) {
         self.load_dirs();
         for p in dirs {
-            if self.dirs.len() < 8 && p.is_absolute() && p.is_dir() && !self.dirs.contains(&p) {
+            if self.dirs.len() < MAX_FAVORITES
+                && p.is_absolute()
+                && p.is_dir()
+                && !self.dirs.contains(&p)
+            {
                 self.dirs.push(p);
             }
         }
