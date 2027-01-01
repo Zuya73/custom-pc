@@ -1,4 +1,4 @@
-# Возможности Neon Tokyo 1.10.3
+# Возможности Neon Tokyo 1.10.4
 
 [Установщик для Windows 11 x64](https://github.com/Zuya73/custom-pc/releases/latest/download/NeonTokyo-Setup-x64.exe) · [Подробное руководство](GUIDE.md)
 
