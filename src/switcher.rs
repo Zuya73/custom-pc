@@ -19,6 +19,17 @@ struct Entry {
     requested: bool,
     finished: bool,
 }
+fn cloaked(h: HWND) -> bool {
+    let mut cloak = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, (&mut cloak as *mut u32).cast(), 4);
+    }
+    cloak != 0
+}
+// A window moved to a different virtual desktop can remain WS_VISIBLE.
+fn selectable(h: HWND, pid: u32) -> bool {
+    same_window(h, pid) && !cloaked(h)
+}
 unsafe extern "system" fn collect(h: HWND, data: LPARAM) -> BOOL {
     if IsWindowVisible(h) == 0 || h == GetShellWindow() {
         return 1;
@@ -29,9 +40,7 @@ unsafe extern "system" fn collect(h: HWND, data: LPARAM) -> BOOL {
     {
         return 1;
     }
-    let mut cloak = 0u32;
-    DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, (&mut cloak as *mut u32).cast(), 4);
-    if cloak != 0 {
+    if cloaked(h) {
         return 1;
     }
     let mut title = [0u16; 256];
@@ -115,6 +124,13 @@ fn first_choice(front: Option<usize>, count: usize, back: bool) -> usize {
         |i| advance(i, count, back),
     )
 }
+// Owned dialogs usually have no row. Treat the owner's row as current in
+// that case, but prefer an explicitly listed WS_EX_APPWINDOW popup.
+fn front_row(rows: &[Entry], front: HWND, root: HWND) -> Option<usize> {
+    rows.iter()
+        .position(|row| row.window == front)
+        .or_else(|| rows.iter().position(|row| row.window == root))
+}
 struct Slide {
     from: f32,
     to: f32,
@@ -187,7 +203,7 @@ impl Switcher {
                 let scale = (free * 48 / 276).clamp(0, 74);
                 let row = &self.rows[self.selected];
                 if scale >= 36
-                    && same_window(row.window, row.pid)
+                    && selectable(row.window, row.pid)
                     && self.live.show(
                         row.window,
                         r.right() + 12 + 276 * scale / 96,
@@ -261,17 +277,12 @@ impl Switcher {
             let chosen = self
                 .rows
                 .get(self.selected)
-                .filter(|row| same_window(row.window, row.pid))
-                .map(|row| row.window);
+                .map(|row| (row.window, row.pid));
             self.cancel();
-            if let (3, Some(h)) = (cmd, chosen) {
-                unsafe {
-                    if IsWindow(h) != 0 {
-                        if IsIconic(h) != 0 {
-                            ShowWindowAsync(h, SW_RESTORE);
-                        }
-                        SetForegroundWindow(h);
-                    }
+            if let (3, Some((h, pid))) = (cmd, chosen) {
+                if selectable(h, pid) {
+                    // The owner may be disabled while a modal dialog is open.
+                    crate::dock_apps::focus(h);
                 }
             }
             return;
@@ -285,7 +296,7 @@ impl Switcher {
                 if self.rows.is_empty() {
                     return;
                 }
-                let position = self.rows.iter().position(|row| row.window == front);
+                let position = front_row(&self.rows, front, GetAncestor(front, GA_ROOTOWNER));
                 if let Some(i) = position {
                     self.rows[..=i].rotate_right(1);
                 }
@@ -294,7 +305,7 @@ impl Switcher {
             self.icons = icon_worker();
         } else {
             let Some(next) = next_live(self.selected, self.rows.len(), cmd == 2, |i| {
-                same_window(self.rows[i].window, self.rows[i].pid)
+                selectable(self.rows[i].window, self.rows[i].pid)
             }) else {
                 self.cancel();
                 return;
@@ -470,6 +481,27 @@ impl Switcher {
             view.place(rect, HWND_TOPMOST);
         }
     }
+}
+#[test]
+fn modal_dialog_is_part_of_its_owner_unless_listed_separately() {
+    let entry = |id: usize| Entry {
+        window: id as HWND,
+        title: String::new(),
+        pid: 3,
+        icon: None,
+        requested: false,
+        finished: false,
+    };
+    let mut rows = vec![entry(1), entry(2), entry(3)];
+    let dialog = 4usize as HWND;
+    let owner = rows[0].window;
+    let position = front_row(&rows, dialog, owner);
+    assert_eq!(position, Some(0));
+    assert_eq!(first_choice(position, rows.len(), false), 1);
+    assert_eq!(first_choice(position, rows.len(), true), 2);
+    rows.push(entry(4));
+    assert_eq!(front_row(&rows, dialog, owner), Some(3));
+    assert_eq!(front_row(&rows, 5usize as HWND, 6usize as HWND), None);
 }
 #[test]
 fn cycling_skips_closed_windows_and_stops_when_empty() {

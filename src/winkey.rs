@@ -113,9 +113,15 @@ impl SwitchGesture {
             };
         }
         if matches!(key, VK_MENU | VK_LMENU) && !self.active {
+            self.tab = false;
             self.escape = false;
         }
         if key == VK_TAB {
+            // Esc (or another key) cancelled the gesture while Tab was still
+            // down. Auto-repeat must not reopen it or reach the active app.
+            if alt && self.tab && !self.active {
+                return true;
+            }
             self.tab = false;
             if alt
                 && ![VK_CONTROL, VK_LWIN, VK_RWIN, VK_RMENU]
@@ -346,6 +352,45 @@ mod switch_tests {
         assert!(!step(VK_LMENU, false));
         assert_eq!(sent, [1, 4]);
     }
+    #[test]
+    fn cancelled_tab_repeat_cannot_reopen_until_released() {
+        let mut gesture = SwitchGesture::default();
+        let mut sent = Vec::new();
+        let mut step = |key, down| {
+            gesture.step(
+                key,
+                down,
+                true,
+                |_| false,
+                |cmd| {
+                    sent.push(cmd);
+                    true
+                },
+            )
+        };
+        assert!(step(VK_TAB, true));
+        assert!(step(VK_ESCAPE, true));
+        assert!(step(VK_TAB, true));
+        assert!(step(VK_ESCAPE, false));
+        assert!(step(VK_TAB, true));
+        assert!(step(VK_TAB, false));
+        assert!(step(VK_TAB, true));
+        assert!(step(VK_TAB, false));
+        assert!(!step(VK_LMENU, false));
+        assert_eq!(sent, [1, 4, 1, 3]);
+    }
+
+    #[test]
+    fn fresh_alt_chord_recovers_after_a_lost_tab_release() {
+        let mut gesture = SwitchGesture::default();
+        let none = |_| false;
+        assert!(gesture.step(VK_TAB, true, true, none, |_| true));
+        assert!(gesture.reconcile(false));
+        assert!(!gesture.step(VK_LMENU, true, false, none, |_| unreachable!()));
+        assert!(gesture.step(VK_TAB, true, true, none, |_| true));
+        assert!(gesture.active);
+    }
+
     #[test]
     fn lost_release_does_not_capture_plain_tab() {
         for poll in [true, false] {
