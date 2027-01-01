@@ -28,6 +28,8 @@ use windows_sys::{
     },
 };
 
+const WDDM_RETRY: Duration = Duration::from_secs(20);
+
 #[derive(Default)]
 pub(super) struct Gpu {
     nvidia: Option<Nvidia>,
@@ -69,9 +71,7 @@ impl Gpu {
             self.retry_nv = Some(Instant::now());
         }
         if self.windows.as_ref().is_none_or(|c| c.misses >= 5)
-            && self
-                .retry_windows
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(20))
+            && self.retry_windows.is_none_or(|t| t.elapsed() >= WDDM_RETRY)
         {
             self.windows = Counters::open();
             self.retry_windows = Some(Instant::now());
@@ -360,11 +360,36 @@ fn apply_perf(temp: u32, hz: u64, fan: u32, s: &mut Snapshot) {
         s.gpu_fans[0] = Some(fan)
     }
 }
+#[derive(Default)]
+struct Handles {
+    engines: isize,
+    mem: isize,
+    attempted: Option<Instant>,
+}
+impl Handles {
+    // Either provider can still be starting at sign-in. Readings from the
+    // other one keep the query alive, so retry only missing handles in place.
+    fn connect(&mut self, now: Instant, mut add: impl FnMut(*const u16) -> isize) {
+        if (self.engines != 0 && self.mem != 0)
+            || self
+                .attempted
+                .is_some_and(|at| now.duration_since(at) < WDDM_RETRY)
+        {
+            return;
+        }
+        self.attempted = Some(now);
+        if self.engines == 0 {
+            self.engines = add(w!("\\GPU Engine(*)\\Utilization Percentage"));
+        }
+        if self.mem == 0 {
+            self.mem = add(w!("\\GPU Adapter Memory(*)\\Dedicated Usage"));
+        }
+    }
+}
 struct Counters {
     id: LUID,
     query: Option<Query>,
-    engines: isize,
-    mem: isize,
+    handles: Handles,
     luid: String,
     total: u64,
     buffer: Vec<u64>,
@@ -415,33 +440,10 @@ impl Counters {
             );
             let mut q = 0;
             let query = (PdhOpenQueryW(null(), 0, &mut q) == 0).then(|| Query(q));
-            let mut engines = 0;
-            let mut mem = 0;
-            if query.is_none()
-                || PdhAddEnglishCounterW(
-                    q,
-                    w!("\\GPU Engine(*)\\Utilization Percentage"),
-                    0,
-                    &mut engines,
-                ) != 0
-            {
-                engines = 0
-            }
-            if query.is_none()
-                || PdhAddEnglishCounterW(
-                    q,
-                    w!("\\GPU Adapter Memory(*)\\Dedicated Usage"),
-                    0,
-                    &mut mem,
-                ) != 0
-            {
-                mem = 0
-            }
             Self {
                 id,
                 query,
-                engines,
-                mem,
+                handles: Handles::default(),
                 luid,
                 total,
                 buffer: Vec::new(),
@@ -451,6 +453,16 @@ impl Counters {
     }
     fn read(&mut self, s: &mut Snapshot) {
         perf(self.id, s);
+        if let Some(q) = &self.query {
+            self.handles.connect(Instant::now(), |path| {
+                let mut handle = 0;
+                if unsafe { PdhAddEnglishCounterW(q.0, path, 0, &mut handle) } == 0 {
+                    handle
+                } else {
+                    0
+                }
+            });
+        }
         if self
             .query
             .as_ref()
@@ -460,13 +472,13 @@ impl Counters {
             return;
         }
         let mut engines = HashMap::<u32, f64>::new();
-        array(self.engines, &mut self.buffer, |name, pct| {
+        array(self.handles.engines, &mut self.buffer, |name, pct| {
             if let Some(i) = engine(name, &self.luid) {
                 *engines.entry(i).or_default() += pct;
             }
         });
         s.usage[1] = busiest(&engines);
-        array(self.mem, &mut self.buffer, |name, bytes| {
+        array(self.handles.mem, &mut self.buffer, |name, bytes| {
             if name.eq_ignore_ascii_case(&self.luid) {
                 s.vram = memory(bytes as u64, self.total)
             }
@@ -545,6 +557,26 @@ fn array(counter: isize, storage: &mut Vec<u64>, mut accept: impl FnMut(&str, f6
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn partial_wddm_startup_retries_only_the_missing_counter() {
+        let t = Instant::now();
+        for missing in [0, 1] {
+            let mut handles = Handles::default();
+            let mut initial = [11, 22];
+            initial[missing] = 0;
+            let mut first = initial.into_iter();
+            handles.connect(t, |_| first.next().unwrap());
+            assert_eq!([handles.engines, handles.mem], initial);
+            handles.connect(t + WDDM_RETRY - Duration::from_millis(1), |_| {
+                panic!("early retry")
+            });
+            let mut retry = std::iter::once(33);
+            handles.connect(t + WDDM_RETRY, |_| retry.next().unwrap());
+            initial[missing] = 33;
+            assert_eq!([handles.engines, handles.mem], initial);
+            handles.connect(t + WDDM_RETRY * 2, |_| panic!("duplicate counter"));
+        }
+    }
     #[test]
     fn wddm_units() {
         let mut s = Snapshot::default();
