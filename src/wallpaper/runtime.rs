@@ -4,7 +4,7 @@ use super::{
     catalog,
     effects::Effects,
     host::{Host, Screen},
-    Profile,
+    Profile, Style,
 };
 use crate::pacing::{period, Clock};
 use std::{
@@ -18,7 +18,7 @@ use std::{
 };
 
 enum Action {
-    Apply(Profile),
+    Apply(String, Style),
     Pause(bool),
     Disable,
     Quit,
@@ -65,8 +65,8 @@ fn request(action: Action) -> Response {
     rx.recv_timeout(Duration::from_secs(12))
         .map_err(|_| "Обои не ответили. Обновите список")?
 }
-pub(super) fn apply(profile: Profile) -> Response {
-    request(Action::Apply(profile))
+pub(super) fn apply(file: String, style: Style) -> Response {
+    request(Action::Apply(file, style))
 }
 pub(crate) fn playback(play: bool) -> Response {
     request(Action::Pause(!play))
@@ -140,7 +140,7 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn open(profile: &Profile) -> Result<Self, String> {
+    fn open(profile: &Profile, time: f32) -> Result<Self, String> {
         let path = profile.path().ok_or("Проверьте имя файла обоев")?;
         let source =
             catalog::decode(&path, 5120).ok_or("Не удалось открыть фото. Выберите другое")?;
@@ -163,7 +163,7 @@ impl Desktop {
             outputs,
             screens,
             layout_at: Instant::now() + Duration::from_secs(1),
-            time: 0.,
+            time,
             last: None,
             check_at: Instant::now(),
             visible: true,
@@ -235,13 +235,33 @@ fn publish(desktop: &Option<Desktop>, profile: &Profile) {
     PAUSED.store(desktop.is_some() && profile.paused, Ordering::Release);
     ACTIVE.store(desktop.is_some(), Ordering::Release);
 }
-fn change(action: Action, desktop: &mut Option<Desktop>, current: &mut Profile) -> Response {
+// Apply edits on the rendering thread so a queued style change cannot undo
+// a newer pause. A different photo or an explicitly disabled scene starts fresh.
+fn edited(current: &Profile, file: String, style: Style, time: f32) -> (Profile, f32) {
+    let same = current.enabled && current.file == file;
+    (
+        Profile {
+            file,
+            style,
+            enabled: true,
+            paused: same && current.paused,
+        },
+        if same { time } else { 0. },
+    )
+}
+fn change(
+    action: Action,
+    desktop: &mut Option<Desktop>,
+    current: &mut Profile,
+    time: f32,
+) -> Response {
     let mut next = current.clone();
     let mut replacement = None;
     match action {
-        Action::Apply(p) => {
-            next = p;
-            replacement = Some(Desktop::open(&next)?);
+        Action::Apply(file, style) => {
+            let (profile, phase) = edited(current, file, style, time);
+            next = profile;
+            replacement = Some(Desktop::open(&next, phase)?);
         }
         Action::Pause(p) => {
             if desktop.is_none() {
@@ -265,12 +285,14 @@ fn change(action: Action, desktop: &mut Option<Desktop>, current: &mut Profile) 
 fn worker(rx: Receiver<Message>) {
     let mut current = Profile::load();
     let mut desktop = None;
+    // Keep the last frame's phase across a display resize or Explorer restart.
+    let mut recovery_time = 0.;
     let mut retry = Instant::now();
     loop {
         let start = Instant::now();
         let mut delay = Duration::from_secs(60);
         if desktop.is_none() && current.enabled && start >= retry {
-            desktop = Desktop::open(&current).ok();
+            desktop = Desktop::open(&current, recovery_time).ok();
             publish(&desktop, &current);
             retry = Instant::now() + Duration::from_secs(3);
         }
@@ -278,6 +300,7 @@ fn worker(rx: Receiver<Message>) {
             let alive = d.host.pump() && d.sync_layout(start, &current);
             let animate = alive && d.animate(&current, start);
             if !alive || (animate && d.clock.due() && !d.render(&current)) {
+                recovery_time = d.time;
                 desktop = None;
                 publish(&desktop, &current);
                 retry = Instant::now() + Duration::from_millis(350);
@@ -302,12 +325,37 @@ fn worker(rx: Receiver<Message>) {
                 break;
             }
             Ok((action, tx)) => {
-                let _ = tx.send(change(action, &mut desktop, &mut current));
+                let time = desktop.as_ref().map_or(recovery_time, |d| d.time);
+                let _ = tx.send(change(action, &mut desktop, &mut current, time));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
+}
+
+#[test]
+fn changing_span_keeps_manual_pause_and_phase_only_for_the_active_photo() {
+    let mut current = Profile {
+        file: "photo.jpg".into(),
+        enabled: true,
+        paused: true,
+        ..Default::default()
+    };
+    let style = Style {
+        span: true,
+        ..current.style
+    };
+    let (next, phase) = edited(&current, current.file.clone(), style, 13.5);
+    assert!(next.enabled && next.style.span && next.paused);
+    assert_eq!(phase, 13.5);
+    let (other, phase) = edited(&current, "other.jpg".into(), style, 13.5);
+    assert!(other.enabled && !other.paused);
+    assert_eq!(phase, 0.);
+    current.enabled = false;
+    let (reopened, phase) = edited(&current, current.file.clone(), style, 13.5);
+    assert!(reopened.enabled && !reopened.paused);
+    assert_eq!(phase, 0.);
 }
 
 #[test]

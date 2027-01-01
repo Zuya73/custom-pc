@@ -227,12 +227,7 @@ pub(crate) fn apply(scene: &Scene, values: &[Value]) -> Result<(), String> {
         .and_then(|s| s.to_str())
         .ok_or("Некорректное имя файла")?
         .to_owned();
-    runtime::apply(Profile {
-        file,
-        style,
-        enabled: true,
-        paused: false,
-    })
+    runtime::apply(file, style)
 }
 
 pub(crate) fn animated(values: &[Value]) -> bool {

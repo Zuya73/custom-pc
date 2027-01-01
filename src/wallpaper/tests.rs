@@ -83,6 +83,9 @@ fn desktop_roundtrip() {
     std::thread::sleep(std::time::Duration::from_secs(1));
     playback(false).unwrap();
     assert!(paused() && Profile::load().paused);
+    values[7] = Value::Switch(true);
+    apply(&scene, &values).unwrap();
+    assert!(paused() && Profile::load().paused && Profile::load().style.span);
     playback(true).unwrap();
     assert!(!paused());
     values[5] = Value::Color([14, 57, 79]);
