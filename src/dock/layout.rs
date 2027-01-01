@@ -122,7 +122,7 @@ impl Layout {
     pub(super) fn configured(bar: Rect, count: usize, geo: Geometry) -> Self {
         let logical_width = Self::width(bar);
         let count = count.min(geo.limit(logical_width));
-        Self {
+        let mut layout = Self {
             bar,
             count,
             logical_width,
@@ -130,7 +130,21 @@ impl Layout {
             dock: (logical_width - 108 - count as i32 * geo.pitch) / 2,
             tray: logical_width - 254 - geo.margin,
             show_weather: false,
-        }
+        };
+        layout.dock = layout.fit_dock_x(layout.dock);
+        layout
+    }
+    // The limit always admits at least one app. Reserve the right tab and
+    // sensors even on narrow screens and while sliding in a wider dock.
+    pub(super) fn fit_dock_x(self, x: i32) -> i32 {
+        let sensors = if self.geo.thermal(self.logical_width) {
+            88
+        } else {
+            0
+        };
+        let tab = if self.geo.second { 38 } else { 0 };
+        let width = 108 + self.count as i32 * self.geo.pitch;
+        x.min(self.tray - sensors - tab - width - 4)
     }
     pub(super) fn hit(&self, p: POINT) -> Option<Hit> {
         let x = p.x - self.bar.x;

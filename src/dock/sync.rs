@@ -234,16 +234,10 @@ impl Dock {
         }
         let next = Layout::configured(bar, self.apps.visible(), self.geo);
         if reset || self.layout.count != next.count {
-            let from = self.layout.dock;
+            let from = next.fit_dock_x(self.layout.dock);
             self.slide = (!reset
-                && from.abs_diff(next.dock) <= 88
-                && from + next.logical_width - 2 * next.dock
-                    <= next.tray
-                        - if next.geo.thermal(next.logical_width) {
-                            88
-                        } else {
-                            0
-                        }
+                && from != next.dock
+                && self.layout.dock.abs_diff(next.dock) <= 88
                 && self.effects
                 && crate::motion::animations_enabled())
             .then_some((n, from, next.dock));

@@ -150,6 +150,47 @@ fn custom_dimensions_keep_hit_regions_aligned() {
     }
 }
 #[test]
+fn shelf_never_overlaps_tray_or_sensors_when_dock_grows() {
+    for (width, pitch, margin, temps) in [
+        (800, 58, 28, false),
+        (960, 58, 28, true),
+        (1920, 44, 6, false),
+        (1920, 44, 6, true),
+    ] {
+        let geo = Geometry {
+            pitch,
+            margin,
+            temps,
+            ..Geometry::default()
+        };
+        let bar = Rect::new(-width, 900, width, 48);
+        let mut layout = Layout::configured(bar, 40, geo);
+        let old = Layout::configured(bar, layout.count - 1, geo);
+        let boundary = layout.tray - if temps { 88 } else { 0 };
+        let from = layout.fit_dock_x(old.dock);
+        assert!(from >= layout.dock);
+        for x in layout.dock..=from {
+            layout.dock = x;
+            let right = layout.tab(false).unwrap() + 34;
+            assert!(right + 4 <= boundary);
+            assert_eq!(
+                layout.hit(POINT {
+                    x: bar.x + right - 1,
+                    y: 920
+                }),
+                Some(Hit::Shelf(false))
+            );
+            assert_eq!(
+                layout.hit(POINT {
+                    x: bar.x + layout.tray,
+                    y: 920
+                }),
+                Some(Hit::Tray(0))
+            );
+        }
+    }
+}
+#[test]
 fn menu_alignment_and_sensor_clearance() {
     for width in [800, 960, 1280, 2560] {
         for side in 0..=2 {
