@@ -16,13 +16,18 @@ pub fn local_now(f: &Forecast) -> NaiveDateTime {
     f.local_at(now())
 }
 pub fn valid(f: &Forecast) -> bool {
-    fresh_response(f, local_now(f))
+    refresh_in_seconds(f, local_now(f)).is_some()
 }
 // A worker can finish while the UI is suspended. Its queued result must
 // not reset the 15-minute refresh timer after a long sleep. Disk cache
 // validity remains separate and allows six hours of explicitly offline data.
-fn fresh_response(f: &Forecast, local: NaiveDateTime) -> bool {
-    !f.from_cache && f.valid_at(local) && local - f.at < chrono::Duration::minutes(15)
+pub(crate) fn refresh_in_seconds(f: &Forecast, local: NaiveDateTime) -> Option<u64> {
+    if f.from_cache || !f.valid_at(local) {
+        return None;
+    }
+    // Measure the interval from the observation, not delivery to the UI.
+    let remaining = 900 - (local - f.at).num_seconds();
+    (remaining > 0).then_some(remaining as u64)
 }
 pub fn cached() -> Option<Forecast> {
     for_city(
@@ -56,11 +61,15 @@ mod tests {
         }))
         .unwrap();
         let before = f.at + chrono::Duration::seconds(899);
-        assert!(fresh_response(&f, before));
-        assert!(!fresh_response(&f, f.at + chrono::Duration::minutes(15)));
+        assert_eq!(refresh_in_seconds(&f, f.at), Some(900));
+        assert_eq!(refresh_in_seconds(&f, before), Some(1));
+        assert_eq!(
+            refresh_in_seconds(&f, f.at + chrono::Duration::minutes(15)),
+            None
+        );
         assert!(f.valid_at(f.at + chrono::Duration::hours(2)));
         f.from_cache = true;
-        assert!(!fresh_response(&f, before));
+        assert_eq!(refresh_in_seconds(&f, before), None);
     }
     #[test]
     #[ignore = "Uses live Yandex Weather data for four locations"]

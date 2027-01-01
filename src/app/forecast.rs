@@ -81,14 +81,15 @@ impl Weather {
                 Err(mpsc::TryRecvError::Empty) => return changed,
                 Err(_) => Err(Failure::Format),
             };
-            self.error = match packet {
-                Ok(f) if crate::weather::valid(&f) => {
-                    self.value = Some(f);
-                    None
-                }
-                Ok(_) => Some(Failure::Format),
-                Err(e) => Some(e),
-            };
+            let refresh = packet.and_then(|mut f| {
+                let local = crate::weather::local_now(&f);
+                let seconds =
+                    crate::weather::refresh_in_seconds(&f, local).ok_or(Failure::Format)?;
+                f.trim_hours(local);
+                self.value = Some(f);
+                Ok(seconds)
+            });
+            self.error = refresh.err();
             self.offline = self.error.is_some();
             crate::health::record(crate::health::Event::Weather(!self.offline));
             if let Some(f) = &mut self.value {
@@ -96,19 +97,20 @@ impl Weather {
             }
             self.pending = None;
             changed = true;
-            let delay = if std::mem::take(&mut self.manual) && self.offline {
+            let manual = std::mem::take(&mut self.manual);
+            let delay = if let Ok(seconds) = refresh {
+                self.failures = 0;
+                seconds
+            } else if manual {
                 0
             } else if self.error.is_some_and(Failure::transient) {
                 self.failures = 0;
                 30
-            } else if self.offline {
+            } else {
                 const BACKOFF: [u64; 4] = [30, 90, 300, 600];
                 let seconds = BACKOFF[self.failures];
                 self.failures = (self.failures + 1).min(BACKOFF.len() - 1);
                 seconds
-            } else {
-                self.failures = 0;
-                900
             };
             self.deadline = Instant::now() + Duration::from_secs(delay);
         }
@@ -228,6 +230,27 @@ fn weather_dns_recovers_without_long_backoff() {
     }
 }
 #[test]
+fn delayed_forecast_only_waits_for_the_rest_of_its_refresh_interval() {
+    use chrono::Timelike;
+    let utc = crate::weather::now();
+    // Keep the synthetic city at noon so the test never crosses its midnight.
+    let offset = (12 - utc.hour() as i32) * 3600;
+    let at = utc + chrono::Duration::seconds(i64::from(offset) - 840);
+    let day = serde_json::json!({"low":-4,"high":0,"rain":false,"snow":true,"storm":false});
+    let f: Forecast = serde_json::from_value(serde_json::json!({
+        "city":"Тест","at":at,"offset":offset,"temp":-1,"condition":"Снег",
+        "night":false,"days":[day,day,day]
+    }))
+    .unwrap();
+    let mut state = Weather::new("");
+    let (tx, rx) = mpsc::channel();
+    tx.send(Ok(f)).unwrap();
+    state.pending = Some(rx);
+    assert!(state.tick());
+    assert!(!state.offline && !state.pending());
+    assert!(state.deadline <= Instant::now() + Duration::from_secs(60));
+}
+#[test]
 fn weather_backoff_keeps_last_reading() {
     let mut state = Weather::new("");
     let day = serde_json::json!({"low":-4,"high":0,"rain":false,"snow":true,"storm":false});
@@ -239,6 +262,7 @@ fn weather_backoff_keeps_last_reading() {
         let success = secs == 900;
         tx.send(if success {
             let mut f = forecast.clone();
+            f.at = crate::weather::now();
             f.temp = 0;
             expected = 0;
             Ok(f)
