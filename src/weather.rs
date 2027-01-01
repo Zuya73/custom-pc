@@ -62,11 +62,13 @@ mod tests {
                 );
             }
             eprintln!(
-                "{} {} UTC{:+} {}",
+                "{} {} UTC{:+} {} wind={:?} {:?}",
                 f.city,
                 f.at.format("%d.%m %H:%M"),
                 f.offset_seconds() / 3600,
-                f.url()
+                f.url(),
+                f.details.wind,
+                f.details.direction
             );
         }
     }

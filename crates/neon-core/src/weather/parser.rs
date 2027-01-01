@@ -9,16 +9,36 @@ fn num(s: &str) -> Option<i32> {
 }
 fn compass(name: &str) -> Option<&'static str> {
     Some(match name.to_lowercase().as_str() {
-        "северный" => "С",
-        "северо-восточный" => "СВ",
-        "восточный" => "В",
-        "юго-восточный" => "ЮВ",
-        "южный" => "Ю",
-        "юго-западный" => "ЮЗ",
-        "западный" => "З",
-        "северо-западный" => "СЗ",
+        "северный" | "с" => "С",
+        "северо-восточный" | "св" => "СВ",
+        "восточный" | "в" => "В",
+        "юго-восточный" | "юв" => "ЮВ",
+        "южный" | "ю" => "Ю",
+        "юго-западный" | "юз" => "ЮЗ",
+        "западный" | "з" => "З",
+        "северо-западный" | "сз" => "СЗ",
         _ => return None,
     })
+}
+fn wind_now(current: &str, html: &str) -> Option<(String, Option<String>)> {
+    let pattern = Regex::new(
+        r"(?i)\b(?:скорость ветра|ветер)\s*(\d{1,2}(?:[.,]\d{1,2})?)\s*(?:м\x{2060}?/\x{2060}?с|метров в секунду)\b(?:,?\s+([а-яё-]{1,30}))?",
+    ).ok()?;
+    let fields = pattern.captures(current).or_else(|| {
+        // Restrict the fallback to the current conditions sentence. The
+        // same page contains wind speeds for later hours and other days.
+        let paragraph = Regex::new(
+            r"(?i)<p\b[^>]*>\s*сейчас в\s+[^<]{1,200}?ощущается как\s*[+−\-]?\d+°[.,]\s*(ветер\s+[^<]{1,65}?),\s*влажность",
+        ).ok()?.captures(html)?;
+        pattern.captures(paragraph.get(1)?.as_str())
+    })?;
+    Some((
+        fields[1].to_owned(),
+        fields
+            .get(2)
+            .and_then(|s| compass(s.as_str()))
+            .map(str::to_owned),
+    ))
 }
 pub(super) fn parse(page: &str, at: NaiveDateTime) -> Option<Forecast> {
     let clean = Regex::new(r"(?is)<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>")
@@ -43,12 +63,14 @@ pub(super) fn parse(page: &str, at: NaiveDateTime) -> Option<Forecast> {
             .get(1)
             .map(|v| v.as_str())
     };
+    let (wind, direction) = match wind_now(current, &html) {
+        Some((speed, dir)) => (Some(speed), dir),
+        None => (None, None),
+    };
     let mut details = Details {
         feels: field(r"(?i)ощущается как\s*([+−\-]?\d+)°").and_then(num),
-        wind: field(r"(?i)скорость ветра\s*(\d{1,2}(?:[.,]\d)?)\s*м/с").map(String::from),
-        direction: field(r"(?i)скорость ветра\s*\d{1,2}(?:[.,]\d)?\s*м/с,?\s+([а-яё-]{3,30})")
-            .and_then(compass)
-            .map(str::to_owned),
+        wind,
+        direction,
         pressure: field(r"(?i)давление\s*(\d{3})\s*мм").and_then(|v| v.parse().ok()),
         humidity: field(r"(?i)влажность\s*(\d{1,3})%")
             .and_then(|v| v.parse().ok())
@@ -184,6 +206,20 @@ pub(super) fn parse(page: &str, at: NaiveDateTime) -> Option<Forecast> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn current_wind_uses_only_present_conditions() {
+        let later = "<p>Вечером ветер 9 м/с, СЗ, влажность 70%</p>";
+        assert_eq!(wind_now("", later), None);
+        let now = "<p>Сейчас в Ульяновске пасмурно, ощущается как −22°. Ветер 1,7 м/с, ЮВ, влажность 100%</p>";
+        assert_eq!(wind_now("", now), Some(("1,7".into(), Some("ЮВ".into()))));
+        for unit in ["м/с", "м\u{2060}/\u{2060}с", "Метров в секунду"] {
+            let current = format!("Скорость ветра 0,85 {unit}, северный.");
+            assert_eq!(
+                wind_now(&current, now),
+                Some(("0,85".into(), Some("С".into())))
+            );
+        }
+    }
     #[test]
     fn no_partial_forecast() {
         assert!(parse("bad data", NaiveDateTime::default()).is_none());

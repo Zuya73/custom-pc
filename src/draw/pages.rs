@@ -306,10 +306,12 @@ impl Fonts {
                 label(
                     b,
                     &format!(
-                        "Ветер {} м/с     Влажность {}     {} мм",
-                        d.wind.as_deref().unwrap_or("—"),
+                        "Ветер {}     Влажность {}     {}",
+                        d.wind
+                            .as_ref()
+                            .map_or_else(|| "—".into(), |v| format!("{v} м/с")),
                         unit(d.humidity, "%"),
-                        unit(d.pressure, "")
+                        unit(d.pressure, " мм")
                     ),
                     206.,
                     51.,

@@ -60,14 +60,15 @@ impl Weather {
     }
     pub(super) fn tick(&mut self) -> bool {
         let mut changed = false;
-        if self
-            .value
-            .as_ref()
-            .is_some_and(|f| !crate::weather::valid(f))
-        {
-            self.value = None;
-            self.deadline = Instant::now();
-            changed = true
+        if let Some(f) = &mut self.value {
+            let local = crate::weather::local_now(f);
+            if f.valid_at(local) {
+                changed = f.trim_hours(local);
+            } else {
+                self.value = None;
+                self.deadline = Instant::now();
+                changed = true;
+            }
         }
         if let Some(receiver) = &self.pending {
             let packet = match receiver.try_recv() {
@@ -107,7 +108,7 @@ impl Weather {
             self.deadline = Instant::now() + Duration::from_secs(delay);
         }
         if Instant::now() >= self.deadline {
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = mpsc::sync_channel(0);
             self.pending = Some(rx);
             if self.value.is_none() {
                 self.offline = false;
@@ -116,14 +117,53 @@ impl Weather {
             let choice = self.choice.clone();
             thread::spawn(move || {
                 let result = crate::weather::update(&choice);
-                if tx.send(result.clone()).is_ok() {
-                    if let Ok(f) = result {
-                        crate::weather::persist(&f);
-                    }
-                }
+                publish(tx, result, crate::weather::persist);
             });
         }
         changed
+    }
+}
+
+// Workers rendezvous with the selected city's receiver before writing. A
+// buffered send could succeed while a city change discards the queued packet.
+// Only workers take this lock; the UI still polls with try_recv.
+fn publish(
+    tx: mpsc::SyncSender<Result<Forecast, Failure>>,
+    result: Result<Forecast, Failure>,
+    persist: impl FnOnce(&Forecast),
+) {
+    let Ok(f) = result else {
+        let _ = tx.send(result);
+        return;
+    };
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    if tx.send(Ok(f.clone())).is_ok() && crate::weather::valid(&f) {
+        persist(&f);
+    }
+}
+
+#[test]
+fn rejected_weather_never_replaces_cache() {
+    let day = serde_json::json!({"low":-4,"high":0,"rain":false,"snow":true,"storm":false});
+    let forecast: Forecast = serde_json::from_value(serde_json::json!({
+        "city":"Казань","at":crate::weather::now(),"temp":-1,"condition":"Snow",
+        "night":false,"days":[day,day,day]
+    }))
+    .unwrap();
+    for selected in [false, true] {
+        let (tx, rx) = mpsc::sync_channel(0);
+        let f = forecast.clone();
+        let worker = thread::spawn(move || {
+            let mut written = false;
+            publish(tx, Ok(f), |_| written = true);
+            written
+        });
+        if selected {
+            assert!(rx.recv_timeout(Duration::from_secs(3)).unwrap().is_ok());
+        }
+        drop(rx);
+        assert_eq!(worker.join().unwrap(), selected);
     }
 }
 

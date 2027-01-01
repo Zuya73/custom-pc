@@ -1,6 +1,6 @@
 //! Weather domain. Callers supply the downloaded HTML and UTC timestamp.
 //! The serialized forecast keeps the desktop application's cache schema.
-use chrono::{Duration, NaiveDateTime};
+use chrono::{Duration, NaiveDateTime, Timelike};
 use serde::{Deserialize, Serialize};
 
 mod location;
@@ -121,6 +121,11 @@ impl<'a> CityRequest<'a> {
         forecast.offset = offset;
         forecast.choice = self.choice.to_owned();
         if !self.slug.is_empty() {
+            // A redirect to the automatic forecast must not silently relabel
+            // another city's weather as the requested location.
+            if !forecast.slug.is_empty() && forecast.slug != self.slug {
+                return None;
+            }
             forecast.slug.clone_from(&self.slug);
         }
         forecast.valid_at(at).then_some(forecast)
@@ -135,6 +140,24 @@ impl Forecast {
     }
     pub fn local_at(&self, utc: NaiveDateTime) -> NaiveDateTime {
         utc + Duration::seconds(i64::from(self.offset))
+    }
+    /// Keep the original timestamp for cache expiry. Hours after midnight
+    /// belong to tomorrow even though their numeric hour is smaller.
+    pub fn trim_hours(&mut self, local: NaiveDateTime) -> bool {
+        let start = self.at.hour() as u8;
+        let elapsed = self
+            .details
+            .hours
+            .iter()
+            .take_while(|(hour, _, _)| *hour >= start && *hour < local.hour() as u8)
+            .count();
+        if elapsed == 0 {
+            return false;
+        }
+        self.details.hours.drain(..elapsed);
+        let descriptions = &mut self.details.hourly_conditions;
+        descriptions.drain(..elapsed.min(descriptions.len()));
+        true
     }
     /// Compare against a time in the forecast city's local calendar.
     pub fn valid_at(&self, at: NaiveDateTime) -> bool {
@@ -156,8 +179,21 @@ impl Forecast {
     }
     pub fn from_cache_bytes(bytes: &[u8], choice: &str, utc: NaiveDateTime) -> Option<Self> {
         let mut f: Self = serde_json::from_slice(bytes).ok()?;
+        let requested = location::requested(choice)?;
+        let local = utc.checked_add_signed(Duration::seconds(i64::from(f.offset)))?;
+        if requested != location::requested(&f.choice)?
+            || (!requested.is_empty() && requested != f.slug)
+            || !f.valid_at(local)
+            || f.details.hours.len() > 24
+            || f.details.hours.iter().any(|(hour, temp, chance)| {
+                *hour >= 24 || !(-75..=65).contains(temp) || chance.is_some_and(|p| p > 100)
+            })
+        {
+            return None;
+        }
         f.from_cache = true;
-        (f.choice == choice && f.valid_at(f.local_at(utc))).then_some(f)
+        f.trim_hours(local);
+        Some(f)
     }
 }
 
@@ -182,6 +218,59 @@ mod tests {
         html += r#"\"localTime\":\"2027-01-01T00:15:00+03:00\""#;
         html
     }
+    #[test]
+    fn city_redirect_and_cache_identity() {
+        let page = sample() + r#"\"locality\":{\"slug\":\"kazan\"}"#;
+        assert!(CityRequest::new("Москва")
+            .unwrap()
+            .parse(&page, utc())
+            .is_none());
+        let mut f = CityRequest::new("Казань")
+            .unwrap()
+            .parse(&page, utc())
+            .unwrap();
+        let load = |f: &Forecast, choice| {
+            Forecast::from_cache_bytes(&serde_json::to_vec(f).unwrap(), choice, utc())
+        };
+        assert!(load(&f, "КАЗАНЬ").is_some());
+        assert!(load(&f, "https://yandex.ru/pogoda/ru/kazan").is_some());
+        assert!(load(&f, "").is_none());
+        f.slug = "moscow".into();
+        assert!(load(&f, "Казань").is_none());
+    }
+
+    #[test]
+    fn hourly_cache_advances_in_city_time_without_losing_tomorrow() {
+        let mut f = CityRequest::new("Казань")
+            .unwrap()
+            .parse(&sample(), utc())
+            .unwrap();
+        f.at = f.at.date().and_hms_opt(21, 50, 0).unwrap();
+        f.details.hours = vec![
+            (21, -2, None),
+            (22, -1, None),
+            (23, 0, Some(50)),
+            (0, 1, None),
+        ];
+        f.details.hourly_conditions = ["A", "B", "C", "D"].map(str::to_string).to_vec();
+        let load = |f: &Forecast| {
+            Forecast::from_cache_bytes(
+                &serde_json::to_vec(f).unwrap(),
+                "Казань",
+                f.at - Duration::minutes(100),
+            )
+        };
+        let mut active = load(&f).unwrap();
+        assert_eq!(active.details.hours, [(23, 0, Some(50)), (0, 1, None)]);
+        assert_eq!(active.details.hourly_conditions, ["C", "D"]);
+        assert_eq!(active.at, f.at);
+        assert!(!active.trim_hours(f.at + Duration::minutes(90)));
+        f.details.hourly_conditions.clear();
+        assert!(load(&f).is_some());
+        f.details.hours[0].0 = 24;
+        assert!(load(&f).is_none());
+    }
+
     #[test]
     fn response_uses_the_city_calendar() {
         let req = CityRequest::new("Казань").unwrap();
