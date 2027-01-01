@@ -25,7 +25,19 @@ try {
     & $Iscc /Q "/DVersion=$version" "$PSScriptRoot\Neon.iss"
     if ($LASTEXITCODE) { throw 'Setup build failed' }
     Copy-Item -LiteralPath 'target\release\neon-tokyo.exe' -Destination 'dist\neon-tokyo.exe'
-    $checksums = foreach ($name in 'NeonTokyo-Setup-x64.exe', 'neon-tokyo.exe') {
+    $setupName = 'NeonTokyo-Setup-x64.exe'
+    $manifestName = 'NeonTokyo-update.json'
+    $setup = Get-Item -LiteralPath "dist\$setupName"
+    if ($setup.Length -lt 2 -or $setup.Length -gt 64MB) { throw 'Setup exceeds updater size limits' }
+    $digest = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    $manifest = [ordered]@{
+        tag_name = "v$version"
+        draft = $false
+        prerelease = $false
+        assets = @([ordered]@{ name = $setupName; size = $setup.Length; digest = "sha256:$digest" })
+    } | ConvertTo-Json -Depth 5 -Compress
+    [IO.File]::WriteAllText((Join-Path $pwd "dist\$manifestName"), $manifest, [Text.Encoding]::ASCII)
+    $checksums = foreach ($name in $setupName, 'neon-tokyo.exe', $manifestName) {
         $hash = (Get-FileHash -LiteralPath "dist\$name" -Algorithm SHA256).Hash.ToLowerInvariant()
         "$hash  $name"
     }

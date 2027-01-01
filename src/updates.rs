@@ -1,4 +1,4 @@
-//! Stable release notifications. Installation always requires an explicit click. Metadata comes from a fixed HTTPS endpoint; local files
+//! Stable release notifications. Installation always requires an explicit click. Metadata comes from fixed HTTPS endpoints. Local files
 //! never determine the URL, version or expected digest of an update.
 use crate::layer::wide;
 use serde::Deserialize;
@@ -48,21 +48,42 @@ impl Drop for Http {
         }
     }
 }
-fn fetch(asset: Option<&ReleaseInfo>) -> Option<Vec<u8>> {
-    let (host, path, redirect, max) = if let Some(asset) = asset {
-        (
+const MANIFEST: &str = "NeonTokyo-update.json";
+const TAG_PREFIX: &str = "https://github.com/Zuya73/custom-pc/releases/tag/";
+
+enum Endpoint<'a> {
+    LatestTag,
+    Manifest(&'a str),
+    Api,
+    Setup(&'a ReleaseInfo),
+}
+
+fn fetch(endpoint: Endpoint<'_>) -> Option<Vec<u8>> {
+    let (host, path, redirect, max) = match endpoint {
+        Endpoint::LatestTag => (
+            w!("github.com"),
+            "/Zuya73/custom-pc/releases/latest".into(),
+            WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+            0,
+        ),
+        Endpoint::Manifest(tag) => (
+            w!("github.com"),
+            format!("/Zuya73/custom-pc/releases/download/{tag}/{MANIFEST}"),
+            WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
+            16 * 1024,
+        ),
+        Endpoint::Setup(asset) => (
             w!("github.com"),
             format!("/Zuya73/custom-pc/releases/download/{}/{EXE}", asset.tag),
             WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
             asset.size,
-        )
-    } else {
-        (
+        ),
+        Endpoint::Api => (
             w!("api.github.com"),
             "/repos/Zuya73/custom-pc/releases/latest".into(),
             WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
             1024 * 1024,
-        )
+        ),
     };
     unsafe {
         let session = Http::new(WinHttpOpen(
@@ -83,7 +104,7 @@ fn fetch(asset: Option<&ReleaseInfo>) -> Option<Vec<u8>> {
             null(),
             null(),
             null(),
-            WINHTTP_FLAG_SECURE,
+            WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH,
         ))?;
         if WinHttpSetOption(
             req.0,
@@ -105,15 +126,39 @@ fn fetch(asset: Option<&ReleaseInfo>) -> Option<Vec<u8>> {
             &mut 4,
             null_mut(),
         ) == 0
-            || status != 200
         {
+            return None;
+        }
+        if matches!(endpoint, Endpoint::LatestTag) {
+            // Read only Location. Never follow a URL obtained from the release page.
+            let mut location = [0u16; 256];
+            let mut len = std::mem::size_of_val(&location) as u32;
+            if !matches!(status, 301 | 302 | 303 | 307 | 308)
+                || WinHttpQueryHeaders(
+                    req.0,
+                    WINHTTP_QUERY_LOCATION,
+                    null(),
+                    location.as_mut_ptr().cast(),
+                    &mut len,
+                    null_mut(),
+                ) == 0
+            {
+                return None;
+            }
+            return Some(
+                String::from_utf16(&location[..len as usize / 2])
+                    .ok()?
+                    .into_bytes(),
+            );
+        }
+        if status != 200 {
             return None;
         }
         let mut result = Vec::new();
         let mut buffer = [0u8; 16384];
         let start = Instant::now();
         while start.elapsed()
-            < if asset.is_some() {
+            < if matches!(endpoint, Endpoint::Setup(_)) {
                 Duration::from_secs(180)
             } else {
                 Duration::from_secs(8)
@@ -187,12 +232,6 @@ fn version(tag: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(numbers)
 }
 impl ReleaseInfo {
-    fn parse(release: Release) -> Option<Self> {
-        if release.draft || release.prerelease || version(&release.tag_name)? <= version(CURRENT)? {
-            return None;
-        }
-        Self::asset(release)
-    }
     fn asset(release: Release) -> Option<Self> {
         version(&release.tag_name)?;
         let mut candidates = release.assets.into_iter().filter(|a| a.name == EXE);
@@ -239,19 +278,25 @@ const DISK: Problem = "Не удалось записать установщик
 const VERIFY: Problem = "Файл не прошёл проверку SHA-256";
 const RECHECK: Problem = "Релиз изменился. Проверьте обновления снова";
 
-fn inspect(bytes: &[u8]) -> Result<Option<ReleaseInfo>, Problem> {
+fn inspect_for(
+    bytes: &[u8],
+    current: [u32; 3],
+    expected_tag: Option<&str>,
+) -> Result<Option<ReleaseInfo>, Problem> {
     let release: Release = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
-    if release.draft || release.prerelease {
+    if release.draft
+        || release.prerelease
+        || expected_tag.is_some_and(|tag| release.tag_name != tag)
+    {
         return Err(INVALID);
     }
-    if version(&release.tag_name).ok_or(INVALID)? <= version(CURRENT).ok_or(INVALID)? {
+    if version(&release.tag_name).ok_or(INVALID)? <= current {
         return Ok(None);
     }
-    ReleaseInfo::parse(release).map(Some).ok_or(INVALID)
+    ReleaseInfo::asset(release).map(Some).ok_or(INVALID)
 }
-fn latest() -> Result<Option<ReleaseInfo>, Problem> {
-    inspect(&fetch(None).ok_or(NETWORK)?)
-}
+mod discovery;
+use discovery::latest;
 
 // Never trust the filename, an old cache entry or a URL supplied by metadata.
 // The file stays locked from verification through CreateProcess.
@@ -264,7 +309,7 @@ fn stage(info: &ReleaseInfo, dir: &Path) -> Result<Verified, Problem> {
     if let Some(lock) = info.locked(&path) {
         return Ok(Verified { path, _lock: lock });
     }
-    let bytes = fetch(Some(info)).ok_or(NETWORK)?;
+    let bytes = fetch(Endpoint::Setup(info)).ok_or(NETWORK)?;
     store(info, dir, &bytes)
 }
 fn store(info: &ReleaseInfo, dir: &Path, bytes: &[u8]) -> Result<Verified, Problem> {
@@ -550,6 +595,9 @@ pub(crate) use startup::{installed, Startup};
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn inspect(bytes: &[u8]) -> Result<Option<ReleaseInfo>, Problem> {
+        inspect_for(bytes, version(CURRENT).unwrap(), None)
+    }
     fn reply(
         u: &mut Updater,
         background: bool,
@@ -656,8 +704,7 @@ mod tests {
         let hash = digest(data).unwrap().map(|b| format!("{b:02x}")).join("");
         let record = serde_json::json!({"tag_name":"v999.5.1","prerelease":false,"draft":false,
             "assets":[{"name":EXE,"size":data.len(),"digest":format!("sha256:{hash}")}]});
-        let parse =
-            |v: &serde_json::Value| ReleaseInfo::parse(serde_json::from_value(v.clone()).ok()?);
+        let parse = |v: &serde_json::Value| inspect(&serde_json::to_vec(v).unwrap()).ok().flatten();
         let release = parse(&record).unwrap();
         assert!(release.verified(data));
         assert!(!release.verified(b"MZ SAMPLE"));
@@ -735,11 +782,16 @@ mod tests {
     #[test]
     #[ignore = "Public GitHub integration; downloads the installer without executing it"]
     fn public_release_and_setup_match() {
-        let bytes = fetch(None).expect("GitHub metadata");
-        let release: Release = serde_json::from_slice(&bytes).unwrap();
-        assert!(!release.draft && !release.prerelease);
-        let info = ReleaseInfo::asset(release).expect("Setup asset with SHA-256");
-        let data = fetch(Some(&info)).expect("Setup download");
+        let info = discovery::discover([0; 3], |endpoint| {
+            assert!(
+                !matches!(endpoint, Endpoint::Api),
+                "unexpected API fallback"
+            );
+            fetch(endpoint)
+        })
+        .expect("public release manifest")
+        .expect("stable tag");
+        let data = fetch(Endpoint::Setup(&info)).expect("Setup download");
         assert!(info.verified(&data));
         println!("{} validated {} bytes", info.tag, data.len());
     }
