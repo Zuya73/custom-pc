@@ -1,6 +1,11 @@
 //! Win32 callback and UI-thread mailbox. Never borrow application state here.
 use crate::{config::PanelMode, layer::cursor};
-use std::{cell::RefCell, mem, ptr::null_mut};
+use std::{
+    cell::RefCell,
+    mem,
+    ptr::null_mut,
+    time::{Duration, Instant},
+};
 use windows_sys::{
     core::w,
     Win32::{
@@ -46,7 +51,49 @@ pub(crate) enum Event {
 }
 thread_local! { static EVENTS:RefCell<Vec<Event>>=const{RefCell::new(Vec::new())};
  static BROADCAST_OWNER:std::cell::Cell<HWND>=const{std::cell::Cell::new(null_mut())};
+ static WHEEL:RefCell<Wheel>=RefCell::new(Wheel::default());
  static RESTART:u32=unsafe{RegisterWindowMessageW(w!("TaskbarCreated"))};
+}
+// A precision wheel can send several small deltas for one detent. A new
+// window, a pause or a reversal must not inherit a partial previous scroll.
+#[derive(Default)]
+struct Wheel {
+    last: Option<(HWND, Instant)>,
+    remainder: i32,
+}
+impl Wheel {
+    fn steps(&mut self, h: HWND, delta: i16, now: Instant) -> i32 {
+        let delta = i32::from(delta);
+        if delta == 0 {
+            return 0;
+        }
+        let continuing = self.last.replace((h, now)).is_some_and(|(prev, at)| {
+            prev == h && now.saturating_duration_since(at) < Duration::from_millis(500)
+        });
+        if !continuing || delta.signum() != self.remainder.signum() {
+            self.remainder = 0;
+        }
+        let total = self.remainder + delta;
+        self.remainder = total % WHEEL_DELTA as i32;
+        total / WHEEL_DELTA as i32
+    }
+}
+#[test]
+fn wheel_accumulates_only_within_the_same_gesture() {
+    let mut wheel = Wheel::default();
+    let (a, b) = (1usize as HWND, 2usize as HWND);
+    let now = Instant::now();
+    for delta in [30, 30, 0, 30] {
+        assert_eq!(wheel.steps(a, delta, now), 0);
+    }
+    assert_eq!(wheel.steps(a, 30, now), 1);
+    assert_eq!(wheel.steps(a, -250, now), -2);
+    assert_eq!(wheel.steps(a, -110, now), -1);
+    assert_eq!(wheel.steps(a, 100, now), 0);
+    assert_eq!(wheel.steps(b, 100, now), 0);
+    assert_eq!(wheel.steps(b, -120, now), -1);
+    assert_eq!(wheel.steps(b, 90, now), 0);
+    assert_eq!(wheel.steps(b, 90, now + Duration::from_secs(1)), 0);
 }
 // The tray owns the broadcast registration independently of hotkey reconfiguration.
 pub(crate) struct BroadcastOwner(HWND);
@@ -85,6 +132,7 @@ fn broadcast(owner: bool, msg: u32, wp: WPARAM, restart: u32) -> Option<Event> {
     }
     match msg {
         WM_DISPLAYCHANGE => Some(Event::Display),
+        WM_SETTINGCHANGE if wp == SPI_SETWORKAREA as usize => Some(Event::Display),
         WM_POWERBROADCAST if wp == PBT_APMRESUMEAUTOMATIC as usize => Some(Event::Resume),
         WM_DEVICECHANGE if matches!(wp, 0x8000 | 0x8004 | 7) => Some(Event::Devices),
         _ if restart != 0 && msg == restart => Some(Event::Taskbar),
@@ -96,6 +144,7 @@ fn shell_broadcasts_have_one_recipient_per_process() {
     let restart = 0xc123;
     for (msg, wp) in [
         (WM_DISPLAYCHANGE, 0),
+        (WM_SETTINGCHANGE, SPI_SETWORKAREA as usize),
         (WM_DEVICECHANGE, 7),
         (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC as usize),
         (restart, 0),
@@ -119,6 +168,7 @@ fn shell_broadcasts_have_one_recipient_per_process() {
         Some(Event::Resume)
     ));
     assert!(broadcast(true, WM_POWERBROADCAST, 0, restart).is_none());
+    assert!(broadcast(true, WM_SETTINGCHANGE, 0, restart).is_none());
     assert!(broadcast(true, 0, 0, 0).is_none());
 }
 pub(crate) unsafe extern "system" fn window_proc(
@@ -166,7 +216,7 @@ pub(crate) unsafe extern "system" fn window_proc(
             DragFinish(hd);
             Event::Files(h, pt, files)
         }
-        WM_SETTINGCHANGE if owner => {
+        WM_SETTINGCHANGE if owner && wp != SPI_SETWORKAREA as usize => {
             crate::motion::invalidate();
             return DefWindowProcW(h, msg, wp, lp);
         }
@@ -176,7 +226,16 @@ pub(crate) unsafe extern "system" fn window_proc(
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
         WM_KEYDOWN => Event::Key(h, wp as u32),
         WM_CHAR => Event::Char(h, char::from_u32(wp as u32).unwrap_or_default()),
-        WM_MOUSEWHEEL => Event::Key(h, if ((wp >> 16) as i16) > 0 { 0x21 } else { 0x22 }),
+        WM_MOUSEWHEEL => {
+            let steps = WHEEL.with_borrow_mut(|w| w.steps(h, (wp >> 16) as i16, Instant::now()));
+            let key = if steps > 0 { 0x21 } else { 0x22 };
+            EVENTS.with_borrow_mut(|q| {
+                for _ in 0..steps.unsigned_abs() {
+                    q.push(Event::Key(h, key));
+                }
+            });
+            return 0;
+        }
         OPEN_CENTER => Event::Center,
         crate::winkey::LAUNCH => Event::Launcher,
         WM_HOTKEY if wp == 44 || wp == 45 => Event::Shelf(wp == 44),
