@@ -4,6 +4,67 @@ fn empty_menu() -> Launcher {
 }
 
 #[test]
+#[ignore = "requires an isolated LOCALAPPDATA under neon-favorites-test"]
+fn two_monitors_merge_favorites_without_replaying_old_clicks() {
+    let root = crate::config::folder();
+    assert!(root.parent().unwrap().ends_with("neon-favorites-test"));
+    fs::create_dir(&root).unwrap();
+    let folders = ["A", "B", "C", "D"].map(|name| root.join(name));
+    for folder in &folders {
+        fs::create_dir(folder).unwrap();
+    }
+    let list = root.join("favorite-folders.json");
+    fs::write(&list, serde_json::to_vec(&folders[..3]).unwrap()).unwrap();
+    let mut left = empty_menu();
+    let mut right = empty_menu();
+    left.favorites = true;
+    left.load_dirs();
+    left.favorite_index = 2;
+    right.add_favorites(vec![folders[3].clone()]);
+    left.hits.push((Hit::RemoveFavorite(0), [30, 30, 32, 32]));
+    left.press(33, 33);
+    assert!(!left.click(33, 33, &[]));
+    assert_eq!(left.dirs, folders[1..]);
+    assert_eq!(left.favorite_index, 1);
+    assert!(left.hits.is_empty());
+    // The second monitor still shows [A, B, C, D]. Removing B must not
+    // resurrect A or remove C, now at index 1 in the persisted list.
+    right.remove_favorite(1);
+    left.load_dirs();
+    assert_eq!(left.dirs, folders[2..]);
+}
+
+#[test]
+fn result_click_does_not_follow_a_reindexed_slot_or_a_new_page() {
+    let mut m = empty_menu();
+    m.view = View::Folders;
+    m.entries = (0..15)
+        .map(|i| Entry {
+            name: format!("item{i}"),
+            folded: format!("item{i}"),
+            path: format!(r"C:\Folder{i}\item.lnk").into(),
+        })
+        .collect();
+    m.filter();
+    let rect = [20, 200, 320, 55];
+    m.hits.push((Hit::Item(0), rect));
+    m.press(52, 220);
+    m.entries.remove(0);
+    m.filter();
+    m.hits.push((Hit::Item(0), rect));
+    assert!(!m.click(52, 220, &[]));
+    assert!(matches!(m.view, View::Folders));
+    m.press(52, 220);
+    m.page(1);
+    m.hits.push((Hit::Item(12), rect));
+    assert!(!m.click(52, 220, &[]));
+    assert!(matches!(m.view, View::Folders));
+    m.press(52, 220);
+    assert!(!m.click(52, 220, &[]));
+    assert!(matches!(m.view, View::Folder(_)));
+}
+
+#[test]
 fn recent_apps_wait_for_success_and_respect_history_changes() {
     let mut menu = empty_menu();
     menu.history(true);

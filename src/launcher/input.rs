@@ -143,38 +143,47 @@ impl Launcher {
         }
     }
     pub fn press(&mut self, x: i32, y: i32) {
-        self.pressed_confirm =
-            self.confirm.is_some() && self.hit(x, y) == Some(Hit::ConfirmPower(true));
+        self.pressed = self.hit(x, y);
     }
     pub fn release(&mut self) {
-        self.pressed_confirm = false;
+        self.pressed = None;
     }
     pub fn click(&mut self, x: i32, y: i32, apps: &[App]) -> bool {
         self.dirty = true;
         let hit = self.hit(x, y);
+        // A wheel event, a new index or the folder picker may have changed
+        // the list between mouse-down and mouse-up.
+        let pressed = self.pressed.take();
+        if pressed != hit
+            && (pressed.is_some()
+                || matches!(
+                    hit,
+                    Some(
+                        Hit::Item(_)
+                            | Hit::Favorite(_)
+                            | Hit::RemoveFavorite(_)
+                            | Hit::AddFolder
+                            | Hit::ConfirmPower(true)
+                    )
+                ))
+        {
+            return false;
+        }
         self.failed = false;
         match hit {
             Some(Hit::FolderDialog(ok)) => self.edit_folder(if ok { 13 } else { 27 }),
-            Some(Hit::ConfirmPower(yes)) => {
-                if !yes || self.pressed_confirm {
-                    return self.resolve_power(yes);
-                }
-            }
+            Some(Hit::ConfirmPower(yes)) => return self.resolve_power(yes),
             Some(Hit::Folders) => self.switch_folders(),
             Some(Hit::Dismiss) => {
                 self.power = None;
                 self.confirm = None;
-                self.pressed_confirm = false;
                 self.favorites = false;
+                self.hits.clear();
             }
             Some(Hit::Favorite(i)) => return self.favorite_open(i),
             Some(Hit::AddFolder) => return self.favorite_open(self.dirs.len()),
             Some(Hit::RemoveFavorite(i)) => {
-                if i < self.dirs.len() {
-                    self.dirs.remove(i);
-                    self.favorite_index = self.favorite_index.min(self.dirs.len());
-                    self.save_dirs();
-                }
+                self.remove_favorite(i);
             }
             Some(Hit::Answer) => self.copy_answer(),
             Some(Hit::Power) => self.power = Some(0),
@@ -221,6 +230,7 @@ impl Launcher {
                 }
             }
             Some(Hit::Pins(delta)) => {
+                self.hits.clear();
                 self.pins = self
                     .pins
                     .saturating_add_signed(delta as isize)

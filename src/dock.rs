@@ -146,7 +146,7 @@ pub struct Dock {
     language: String,
     windows: Option<Vec<(usize, String)>>,
     thermal: [Option<i32>; 2],
-    pending_drop: Option<std::sync::mpsc::Receiver<bool>>,
+    pending_drop: Option<std::sync::mpsc::Receiver<dock_apps::DropResult>>,
 }
 impl Dock {
     pub fn new() -> Self {

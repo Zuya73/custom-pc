@@ -425,19 +425,18 @@ impl Dock {
 }
 impl Dock {
     pub fn files(&mut self, h: HWND, p: POINT, files: Vec<std::path::PathBuf>) {
-        if self.is_menu(h) && self.open && files.iter().all(|p| p.is_dir()) {
-            self.launcher.add_favorites(files);
+        let menu = self.is_menu(h) && self.open;
+        let app = self.slot(h, p).and_then(|i| self.apps.list().get(i));
+        if (!menu && app.is_none()) || files.is_empty() {
             return;
         }
-        if let Some(app) = self.slot(h, p).and_then(|i| self.apps.list().get(i)) {
-            if self.pending_drop.is_some() {
-                self.notify("Предыдущий файл ещё открывается");
-                return;
-            }
-            self.pending_drop = app.open_files(files);
-            if self.pending_drop.is_none() {
-                self.notify("Выберите документы одного типа и подходящее приложение")
-            }
+        if self.pending_drop.is_some() {
+            self.notify("Предыдущий файл ещё открывается");
+            return;
+        }
+        self.pending_drop = dock_apps::start_drop(app, menu, files);
+        if self.pending_drop.is_none() {
+            self.notify("Не удалось обработать перетаскивание");
         }
     }
 }

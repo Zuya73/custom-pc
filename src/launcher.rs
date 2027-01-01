@@ -130,7 +130,7 @@ pub struct Launcher {
     power: Option<usize>,
     confirm: Option<usize>,
     approve: bool,
-    pressed_confirm: bool,
+    pressed: Option<Hit>,
     delay: u64,
     timer_label: Option<u64>,
 }
@@ -184,7 +184,7 @@ impl Launcher {
             power: None,
             confirm: None,
             approve: false,
-            pressed_confirm: false,
+            pressed: None,
             delay: 0,
             timer_label: None,
         }
@@ -205,7 +205,7 @@ impl Launcher {
         self.hits.clear();
         self.power = None;
         self.confirm = None;
-        self.pressed_confirm = false;
+        self.release();
         self.query.clear();
         self.view = View::All;
         self.pins = 0;
@@ -307,6 +307,7 @@ impl Launcher {
     pub fn select_group(&mut self, idx: usize) {
         self.group = idx;
         self.pins = 0;
+        self.hits.clear();
         self.dirty = true;
     }
 }

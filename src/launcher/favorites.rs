@@ -48,7 +48,7 @@ impl Launcher {
         self.dirs.retain(|p| p.is_absolute());
         self.dirs.truncate(MAX_FAVORITES)
     }
-    pub(super) fn save_dirs(&mut self) {
+    fn save_dirs(&mut self) {
         let dir = crate::config::folder();
         let tmp = dir.join("favorite-folders.tmp");
         self.failed = (|| -> std::io::Result<()> {
@@ -57,6 +57,34 @@ impl Launcher {
             fs::rename(tmp, Self::favorite_file())
         })()
         .is_err();
+    }
+    pub(super) fn remove_favorite(&mut self, index: usize) {
+        let Some(target) = self.dirs.get(index).cloned() else {
+            return;
+        };
+        // Another monitor's Start menu may have updated the shared list.
+        self.load_dirs();
+        if let Some(i) = self.dirs.iter().position(|p| p == &target) {
+            self.dirs.remove(i);
+            self.save_dirs();
+            if self.failed {
+                self.load_dirs();
+            }
+        }
+        if index < self.favorite_index {
+            self.favorite_index -= 1;
+        }
+        self.refresh_favorites();
+    }
+
+    fn refresh_favorites(&mut self) {
+        self.favorite_index = self
+            .favorite_index
+            .min(self.dirs.len())
+            .min(MAX_FAVORITES - 1);
+        self.release();
+        self.hits.clear();
+        self.dirty = true;
     }
     pub fn favorite_open(&mut self, i: usize) -> bool {
         if let Some(path) = self.dirs.get(i) {
@@ -67,25 +95,30 @@ impl Launcher {
             let (tx, rx) = mpsc::channel();
             self.picker = Some(rx);
             thread::spawn(move || {
-                let _ = tx.send(pick_dir());
+                let _ = tx.send(pick_dir().filter(|p| p.is_dir()));
             });
             return true;
         }
         false
     }
+    // Both the picker and the drop worker have already verified directories.
     pub fn add_favorites(&mut self, dirs: Vec<PathBuf>) {
         self.load_dirs();
+        let before = self.dirs.len();
         for p in dirs {
-            if self.dirs.len() < MAX_FAVORITES
-                && p.is_absolute()
-                && p.is_dir()
-                && !self.dirs.contains(&p)
-            {
+            if self.dirs.len() < MAX_FAVORITES && p.is_absolute() && !self.dirs.contains(&p) {
                 self.dirs.push(p);
             }
         }
-        self.save_dirs();
-        self.dirty = true;
+        if self.dirs.len() != before {
+            self.save_dirs();
+            if self.failed {
+                self.load_dirs();
+            }
+        }
+        if self.favorites {
+            self.refresh_favorites();
+        }
     }
     pub fn poll_picker(&mut self) {
         if let Some(rx) = &self.picker {

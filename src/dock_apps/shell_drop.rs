@@ -132,23 +132,87 @@ unsafe fn invoke(exe: &Path, files: &[PathBuf], ext: &str) -> Option<()> {
     let data: IDataObject = array.BindToHandler(None, &BHID_DataObject).ok()?;
     handler.Invoke(&data).ok()
 }
-impl App {
-    pub fn open_files(&self, files: Vec<PathBuf>) -> Option<Receiver<bool>> {
-        let exe = self.target.clone()?;
-        let ext = documents(&exe, &files)?;
-        let (tx, rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("neon-shell-open".into())
-            .spawn(move || unsafe {
-                if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() {
-                    let ok = invoke(&exe, &files, &ext).is_some();
-                    CoUninitialize();
-                    let _ = tx.send(ok);
-                }
-            })
-            .ok()?;
-        Some(rx)
+#[derive(Debug, PartialEq)]
+pub(crate) enum DropResult {
+    Favorites(Vec<PathBuf>),
+    Unsupported,
+    Opened,
+    Failed,
+}
+
+pub(crate) fn start_drop(
+    app: Option<&App>,
+    menu: bool,
+    files: Vec<PathBuf>,
+) -> Option<Receiver<DropResult>> {
+    // Snapshot the target before the dock reorders or the user closes Start.
+    let exe = app.and_then(|app| app.target.clone());
+    check_drop(exe, menu, files, |p| p.is_dir())
+}
+
+fn check_drop(
+    exe: Option<PathBuf>,
+    menu: bool,
+    files: Vec<PathBuf>,
+    is_dir: impl Fn(&Path) -> bool + Send + 'static,
+) -> Option<Receiver<DropResult>> {
+    if !(1..=32).contains(&files.len()) {
+        return None;
     }
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("neon-shell-open".into())
+        .spawn(move || {
+            // Metadata access itself may block on redirected or offline folders.
+            let result = if menu && files.iter().all(|p| p.is_absolute() && is_dir(p)) {
+                DropResult::Favorites(files)
+            } else {
+                open_documents(exe.as_deref(), &files)
+            };
+            let _ = tx.send(result);
+        })
+        .ok()?;
+    Some(rx)
+}
+
+fn open_documents(exe: Option<&Path>, files: &[PathBuf]) -> DropResult {
+    let Some((exe, ext)) = exe.and_then(|p| documents(p, files).map(|ext| (p, ext))) else {
+        return DropResult::Unsupported;
+    };
+    unsafe {
+        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+            return DropResult::Failed;
+        }
+        let opened = invoke(exe, files, &ext).is_some();
+        CoUninitialize();
+        if opened {
+            DropResult::Opened
+        } else {
+            DropResult::Failed
+        }
+    }
+}
+
+#[test]
+fn drop_checks_directories_off_thread_and_keeps_documents_separate() {
+    use std::time::Duration;
+    let ui = std::thread::current().id();
+    let folders = vec![
+        PathBuf::from(r"\\server\photos"),
+        PathBuf::from(r"C:\Music"),
+    ];
+    let check = move |_: &Path| {
+        assert_ne!(ui, std::thread::current().id());
+        true
+    };
+    let result = |rx: Receiver<DropResult>| rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(check_drop(None, true, vec![], check).is_none());
+    let rx = check_drop(None, true, folders.clone(), check).unwrap();
+    assert_eq!(result(rx), DropResult::Favorites(folders.clone()));
+    let rx = check_drop(None, false, folders.clone(), |_| panic!("bar is not Start")).unwrap();
+    assert_eq!(result(rx), DropResult::Unsupported);
+    let rx = check_drop(None, true, folders, |p| p.ends_with("photos")).unwrap();
+    assert_eq!(result(rx), DropResult::Unsupported);
 }
 #[test]
 fn shell_only_local_documents() {

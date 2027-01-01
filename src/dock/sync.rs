@@ -58,10 +58,14 @@ impl Dock {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 result => {
                     self.pending_drop = None;
-                    if result == Ok(true) {
-                        crate::feedback::play(crate::feedback::Cue::Tap)
-                    } else {
-                        self.notify("Приложение не зарегистрировано для этого типа файлов");
+                    use dock_apps::DropResult;
+                    match result {
+                        Ok(DropResult::Opened) => crate::feedback::play(crate::feedback::Cue::Tap),
+                        Ok(DropResult::Favorites(dirs)) => self.launcher.add_favorites(dirs),
+                        Ok(DropResult::Unsupported) => {
+                            self.notify("Выберите документы одного типа и подходящее приложение")
+                        }
+                        _ => self.notify("Не удалось открыть файлы в выбранном приложении"),
                     }
                 }
             }

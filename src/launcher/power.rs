@@ -44,13 +44,13 @@ impl Launcher {
         self.creating = None;
         self.confirm = Some(action);
         self.approve = false;
-        self.pressed_confirm = false;
+        self.release();
         self.hits.clear();
         self.dirty = true;
     }
     pub(super) fn resolve_power(&mut self, approve: bool) -> bool {
         self.dirty = true;
-        self.pressed_confirm = false;
+        self.release();
         let Some(action) = self.confirm.take() else {
             return false;
         };

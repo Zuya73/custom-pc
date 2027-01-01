@@ -40,6 +40,7 @@ impl Launcher {
     }
     pub(super) fn filter(&mut self) {
         // Old hit regions may point at a different shortcut after re-indexing.
+        self.release();
         self.hits.clear();
         if self.commands() {
             self.filter_commands();
@@ -125,6 +126,7 @@ impl Launcher {
         if current != next {
             self.selected = next * n;
             // Until the new page is painted, old hit boxes target other apps.
+            self.release();
             self.hits.clear();
             self.dirty = true;
         }

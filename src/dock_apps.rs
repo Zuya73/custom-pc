@@ -7,6 +7,7 @@ pub(crate) mod launch;
 pub mod personal;
 mod progress;
 mod shell_drop;
+pub(crate) use shell_drop::{start_drop, DropResult};
 #[cfg(test)]
 mod tests;
 use crate::layer::{cursor, wide};

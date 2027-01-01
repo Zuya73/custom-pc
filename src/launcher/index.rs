@@ -13,7 +13,10 @@ use std::{
 use windows_sys::Win32::UI::Shell::*;
 pub(super) fn folder(csidl: u32) -> Option<PathBuf> {
     let mut buf = [0u16; 260];
-    let hr = unsafe { SHGetFolderPathW(null_mut(), csidl as i32, null_mut(), 0, buf.as_mut_ptr()) };
+    // Never ask the shell to contact a redirected share just to obtain its path.
+    // The index, folder and launch workers perform their own I/O.
+    let id = (csidl | CSIDL_FLAG_DONT_VERIFY) as i32;
+    let hr = unsafe { SHGetFolderPathW(null_mut(), id, null_mut(), 0, buf.as_mut_ptr()) };
     let n = buf.iter().position(|&x| x == 0)?;
     (hr == 0 && n != 0).then(|| PathBuf::from(OsString::from_wide(&buf[..n])))
 }
