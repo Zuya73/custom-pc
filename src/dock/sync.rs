@@ -152,6 +152,9 @@ impl Dock {
             self.dirty = true;
             self.menu_dirty = true;
         }
+        // While dragging we freeze the app list so slots cannot move under
+        // the cursor. A lost mouse-up must never freeze it indefinitely.
+        self.recover_grab(n);
         let due = n >= self.polled;
         {
             let limit = self.geo.limit(Layout::width(bar));

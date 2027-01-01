@@ -3,6 +3,7 @@ mod actions;
 mod badges;
 pub mod groups;
 mod icons;
+pub(crate) mod launch;
 pub mod personal;
 mod progress;
 mod shell_drop;
@@ -43,7 +44,7 @@ use windows_sys::Win32::{
     System::Threading::*,
     UI::{
         Controls::{ImageList_GetIcon, ILD_TRANSPARENT},
-        Shell::{SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_SYSICONINDEX},
+        Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_SYSICONINDEX},
         WindowsAndMessaging::*,
     },
 };

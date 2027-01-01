@@ -1,19 +1,7 @@
 use super::*;
 fn open(app: &App) {
     if let Some(path) = &app.link {
-        unsafe {
-            let status = ShellExecuteW(
-                null_mut(),
-                wide("open").as_ptr(),
-                wide_path(path).as_ptr(),
-                null(),
-                null(),
-                SW_SHOWNORMAL,
-            );
-            if status as usize > 32 {
-                crate::feedback::play(crate::feedback::Cue::Tap);
-            }
-        }
+        launch::open(path);
     }
 }
 pub(crate) fn focus(h: HWND) {

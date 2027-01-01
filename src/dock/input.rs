@@ -1,5 +1,48 @@
 use super::*;
+
+// A focus change (e.g. the secure desktop) can swallow the mouse-up
+// message. A short grace period lets a queued, normal click run first.
+fn missed_release(since: &mut Option<Instant>, down: bool, now: Instant) -> bool {
+    if down {
+        *since = None;
+        return false;
+    }
+    now.saturating_duration_since(*since.get_or_insert(now)) >= Duration::from_millis(150)
+}
+
+#[test]
+fn drag_recovery_waits_for_a_continuous_release() {
+    let mut since = None;
+    let now = Instant::now();
+    let at = |ms| now + Duration::from_millis(ms);
+    assert!(!missed_release(&mut since, false, at(0)));
+    assert!(!missed_release(&mut since, false, at(80)));
+    assert!(!missed_release(&mut since, true, at(120)));
+    assert!(!missed_release(&mut since, true, at(1600)));
+    assert!(!missed_release(&mut since, false, at(1700)));
+    assert!(missed_release(&mut since, false, at(1860)));
+}
+
 impl Dock {
+    pub(super) fn recover_grab(&mut self, now: Instant) {
+        if self.grab.is_none() {
+            return;
+        }
+        let held = unsafe {
+            let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+                VK_RBUTTON
+            } else {
+                VK_LBUTTON
+            };
+            GetAsyncKeyState(button as i32) < 0
+        };
+        if missed_release(&mut self.released_since, held, now) {
+            self.up();
+            self.polled = now;
+            self.dirty = true;
+            self.menu_dirty = true;
+        }
+    }
     pub fn key(&mut self, h: HWND, key: u32) {
         if self.deck.owns(h) {
             match key {
@@ -110,6 +153,7 @@ impl Dock {
             return;
         }
         if let Some(i) = self.slot(h, p) {
+            self.released_since = None;
             self.original_slot = i;
             self.grab = Some((h, i, false));
             if self.open {
@@ -137,6 +181,7 @@ impl Dock {
         }
     }
     pub fn up(&mut self) {
+        self.released_since = None;
         self.deck.up();
         self.motion.press(None);
         self.launcher.release();
@@ -239,6 +284,9 @@ impl Dock {
             if owner != h || moved || self.slot(h, p) != Some(i) {
                 return;
             }
+            // Click is dispatched before Up. Release our drag capture before
+            // another process can take focus or present a modal dialog.
+            self.up();
         }
         if self.flyout.owns(h) {
             self.flyout.click(p);

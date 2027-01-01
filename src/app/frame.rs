@@ -79,6 +79,9 @@ impl App {
     }
 
     pub(super) fn tick(&mut self) {
+        if let Some(message) = crate::dock_apps::launch::poll() {
+            self.notify(message);
+        }
         if let Some(rx) = &self.customize {
             match rx.try_recv() {
                 Ok(Ok(s)) | Ok(Err(s)) => {
