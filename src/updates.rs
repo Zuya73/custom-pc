@@ -234,6 +234,7 @@ impl ReleaseInfo {
 type Problem = &'static str;
 const INVALID: Problem = "Релиз неполный или не прошёл проверку";
 const NETWORK: Problem = "Нет ответа от GitHub. Повторите позже";
+const WORKER: Problem = "Проверка прервана. Повторите позже";
 const DISK: Problem = "Не удалось записать установщик";
 const VERIFY: Problem = "Файл не прошёл проверку SHA-256";
 const RECHECK: Problem = "Релиз изменился. Проверьте обновления снова";
@@ -347,12 +348,20 @@ impl Job {
     }
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum Notice {
+    #[default]
+    Idle,
+    Pending,
+    Sent,
+}
+
 #[derive(Default)]
 pub struct Updater {
     next: Option<Instant>,
     worker: Option<(bool, Receiver<Result<Outcome, Problem>>)>,
     available: Option<ReleaseInfo>,
-    announced: bool,
+    notice: Notice,
     preload_skipped: bool,
     pub status: Status,
 }
@@ -378,9 +387,13 @@ impl Updater {
         };
         let background = matches!(job, Job::Check { manual: false, .. });
         self.worker = Some((background, rx));
-        std::thread::spawn(move || {
-            let _ = tx.send(job.run());
-        });
+        // A failed spawn drops the sender. Let tick handle it like a worker
+        // that stopped before returning a result, without crashing the UI.
+        let _ = std::thread::Builder::new()
+            .name("neon-updater".into())
+            .spawn(move || {
+                let _ = tx.send(job.run());
+            });
     }
     pub fn check(&mut self, preload: bool) {
         self.start(Job::Check {
@@ -394,11 +407,11 @@ impl Updater {
         }
     }
     fn offer_notice(&mut self, visible: bool) -> Option<String> {
-        if self.announced || !visible {
+        if self.notice != Notice::Pending || !visible {
             return None;
         }
         let info = self.available.as_ref()?;
-        self.announced = true;
+        self.notice = Notice::Sent;
         Some(format!("Neon {} · Настройки → Обновления", info.tag))
     }
 
@@ -407,7 +420,7 @@ impl Updater {
         if let Some((_, rx)) = &self.worker {
             let result = match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => return None,
-                Err(mpsc::TryRecvError::Disconnected) => Err(NETWORK),
+                Err(mpsc::TryRecvError::Disconnected) => Err(WORKER),
                 Ok(v) => v,
             };
             let (background, _) = self.worker.take()?;
@@ -426,11 +439,12 @@ impl Updater {
             let message = match result {
                 Ok(Outcome::Current) => {
                     self.available = None;
+                    self.notice = Notice::Idle;
                     "Установлена последняя версия".to_owned()
                 }
                 Ok(Outcome::Available(info, state)) => {
-                    if self.available.as_ref() != Some(&info) {
-                        self.announced = false;
+                    if self.available.as_ref() != Some(&info) || self.notice != Notice::Sent {
+                        self.notice = Notice::Pending;
                     }
                     let message = match state {
                         Preload::Skipped => format!("Доступна версия {}", info.tag),
@@ -462,13 +476,22 @@ impl Updater {
                     "Перезапуск Neon Tokyo…".to_owned()
                 }
                 Err(problem) => {
-                    if problem == RECHECK {
+                    // A failed refresh must not flush yesterday's deferred
+                    // notification on the very next tick. Preserve a manual
+                    // retry after a transient fault: Install rechecks latest().
+                    if matches!(problem, INVALID | RECHECK) {
                         self.available = None;
+                        self.notice = Notice::Idle;
+                    } else if self.notice == Notice::Pending {
+                        self.notice = Notice::Idle;
                     }
                     if !background {
                         note = Some(problem.into())
                     }
-                    problem.into()
+                    match &self.available {
+                        Some(info) => format!("{} · {problem}", info.tag),
+                        None => problem.into(),
+                    }
                 }
             };
             self.status = Status {
@@ -764,6 +787,59 @@ mod tests {
             assert_eq!(u.tick(true, false, true).is_some(), !withdrawn);
             assert!(u.tick(true, false, true).is_none());
         }
+    }
+
+    #[test]
+    fn failed_refresh_cannot_announce_a_stale_offer() {
+        let info = ReleaseInfo {
+            tag: "v999.0.0".into(),
+            size: 20,
+            sha: [0; 32],
+        };
+        let offer = || Ok(Outcome::Available(info.clone(), Preload::Skipped));
+        for error in [INVALID, RECHECK, NETWORK] {
+            let mut u = Updater::default();
+            let (tx, rx) = mpsc::channel();
+            u.worker = Some((true, rx));
+            tx.send(offer()).ok().unwrap();
+            assert!(u.tick(true, false, false).is_none());
+            assert!(u.status.can_install);
+            let before = Instant::now();
+            assert!(reply(&mut u, true, Err(error)).is_none());
+            assert_eq!(u.status.can_install, error == NETWORK);
+            assert_eq!(u.available.is_some(), error == NETWORK);
+            assert!(u.status.message.contains(error));
+            assert!(u.next.unwrap() >= before + RETRY_INTERVAL);
+            // Preload was previously skipped. Turning it on during a
+            // failure must not bypass the delay or announce the old offer.
+            assert!(u.tick(true, true, true).is_none());
+            assert!(u.worker.is_none());
+            assert!(reply(&mut u, true, offer()).is_some());
+            assert!(reply(&mut u, true, offer()).is_none());
+        }
+    }
+
+    #[test]
+    fn interrupted_job_releases_busy_state_without_repeating_the_notice() {
+        let mut u = Updater::default();
+        let info = ReleaseInfo {
+            tag: "v999.0.0".into(),
+            size: 20,
+            sha: [0; 32],
+        };
+        let offer = || Ok(Outcome::Available(info.clone(), Preload::Cached));
+        assert!(reply(&mut u, true, offer()).is_some());
+        let (tx, rx) = mpsc::channel();
+        u.worker = Some((false, rx));
+        u.status.busy = true;
+        u.status.can_install = false;
+        drop(tx);
+        assert_eq!(u.tick(true, true, true).as_deref(), Some(WORKER));
+        assert!(!u.status.busy && u.status.can_install);
+        assert!(u.status.message.contains(&info.tag));
+        assert!(u.worker.is_none() && !u.due(Instant::now(), true));
+        assert!(reply(&mut u, true, offer()).is_none());
+        assert!(LAUNCH.get().is_none());
     }
 
     #[test]
