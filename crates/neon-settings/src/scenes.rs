@@ -1,4 +1,4 @@
-use super::Settings;
+use super::{model::game_key, Settings};
 use std::time::{Duration, Instant};
 pub const SCENES: [&str; 6] = ["Gaming", "Audio", "Work", "Cinema", "Night", "Showcase"];
 
@@ -49,16 +49,26 @@ impl Settings {
                 accent,
                 fps,
                 spectrum_style,
-                hidden,
                 audio,
                 notifications,
                 card_opacity,
                 animations,
                 show_weather,
-                extra,
                 media_only,
                 spectrum_height
             );
+            // A change to one widget must not pin the entire scene's visibility.
+            for ((current, preset), original) in self
+                .hidden
+                .iter_mut()
+                .chain(&mut self.extra)
+                .zip(applied.hidden.into_iter().chain(applied.extra))
+                .zip(before.hidden.into_iter().chain(before.extra))
+            {
+                if *current == preset {
+                    *current = original;
+                }
+            }
         }
     }
     fn switch_scene(&mut self, id: Option<usize>) -> bool {
@@ -74,8 +84,9 @@ impl Settings {
         true
     }
     pub fn bind_scene(&mut self, path: String) {
+        let key = game_key(&path);
         for s in &mut self.scene_apps {
-            if s.eq_ignore_ascii_case(&path) {
+            if !s.is_empty() && game_key(s) == key {
                 s.clear();
             }
         }
@@ -105,9 +116,10 @@ impl SceneScheduler {
         }
         self.next = Some(now + Duration::from_millis(500));
         let id = foreground_path().and_then(|path| {
+            let key = game_key(&path);
             s.scene_apps
                 .iter()
-                .position(|v| v.eq_ignore_ascii_case(&path))
+                .position(|v| !v.is_empty() && game_key(v) == key)
         });
         s.switch_scene(id)
     }
@@ -133,6 +145,34 @@ fn polling_is_bounded_and_separate_for_each_session() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cinema_restores_each_untouched_widget_on_save_and_exit() {
+        let mut s = Settings::new(crate::Rect::new(0, 0, 1920, 1080));
+        s.extra[2] = true;
+        s.extra[3] = true;
+        s.switch_scene(Some(3));
+        s.hidden[0] = false;
+        s.extra[1] = true;
+        let mut saved = s.clone();
+        saved.restore_scene();
+        assert_eq!(saved.hidden, [false, false, false, true]);
+        assert_eq!(&saved.extra[1..4], &[true; 3]);
+        assert!(s.switch_scene(None));
+        assert!(s == saved);
+    }
+
+    #[test]
+    fn scene_paths_match_windows_case_and_separators() {
+        let mut s = Settings::new(crate::Rect::new(0, 0, 1920, 1080));
+        s.bind_scene("D:/Игры/Игра.exe".into());
+        s.scene = 3;
+        s.bind_scene(r"d:\игры\игра.EXE".into());
+        assert!(s.scene_apps[0].is_empty());
+        let mut scheduler = SceneScheduler::default();
+        assert!(scheduler.tick(&mut s, Instant::now(), || Some(r"D:\Игры\Игра.exe".into())));
+        assert_eq!(s.hidden, [true; 4]);
+    }
+
     #[test]
     fn temporary_scene_restores_without_chaining() {
         let mut s = Settings::new(crate::Rect::new(0, 0, 1920, 1080));

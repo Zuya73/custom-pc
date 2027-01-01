@@ -130,6 +130,15 @@ impl Layout {
         .then_some(item)
     }
     pub(super) fn apply(&self, cfg: &Settings, area: Rect) -> Option<Settings> {
+        self.apply_with(cfg, area, crate::layer::work_for)
+    }
+
+    fn apply_with(
+        &self,
+        cfg: &Settings,
+        area: Rect,
+        work_for: impl Fn(Rect) -> Rect,
+    ) -> Option<Settings> {
         let mut s = cfg.clone();
         self.copy_fields(&mut s);
         s.gradient.clear();
@@ -139,6 +148,15 @@ impl Layout {
         s.retire_cards();
         let place = |[x, y]: [i32; 2], i| {
             let (w, h) = s.card_size(i);
+            // Secondary coordinates are already relative to the primary origin.
+            // Only keep them if a physical monitor still contains the card.
+            if x + w <= 0 || y + h <= 0 || x >= self.frame[0] || y >= self.frame[1] {
+                let saved = Rect::new(area.x + x, area.y + y, w, h);
+                let work = work_for(saved);
+                if work != area && saved.fit(work) == saved {
+                    return saved;
+                }
+            }
             let adapt = |v: i32, old: i32, new: i32, size: i32| {
                 let p = v as f64 / (old - size).max(1) as f64;
                 (p.clamp(0., 1.) * (new - size).max(0) as f64).round() as i32
@@ -155,7 +173,7 @@ impl Layout {
         s.panels = panels;
         s.retire_cards();
         let mut checked = s.clone();
-        checked.normalize(area, crate::layer::work_for);
+        checked.normalize(area, &work_for);
         // Normalization may arrange positions, but should never have to repair
         // untrusted control values. Never store a partially imported layout.
         let mut original = checked.clone();
@@ -164,7 +182,7 @@ impl Layout {
         if original != checked {
             return None;
         }
-        s.arrange_cards(area, crate::layer::work_for);
+        s.arrange_cards(area, work_for);
         Some(s)
     }
 }
@@ -172,6 +190,35 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn layouts_keep_secondary_positions_only_while_reachable() {
+        let area = Rect::new(0, 0, 2560, 1392);
+        let base = Settings::new(area);
+        for screen in [
+            Rect::new(-1920, -160, 1920, 1032),
+            Rect::new(2560, 0, 1920, 1032),
+        ] {
+            let mut s = base.clone();
+            s.panels[1] = Rect::new(screen.x + 82, screen.y + 120, 412, 154);
+            s.extra[0] = true;
+            s.extra_pos[0] = Some(Rect::new(screen.x + 82, screen.y + 420, 412, 154));
+            let layout = Layout::capture(&s, area);
+            let restored = layout
+                .apply_with(
+                    &base,
+                    area,
+                    |r| if r.fit(screen) == r { screen } else { area },
+                )
+                .unwrap();
+            assert_eq!(restored.panels[1], s.panels[1]);
+            assert_eq!(restored.extra_pos[0], s.extra_pos[0]);
+            let single = layout.apply_with(&base, area, |_| area).unwrap();
+            for r in [single.panels[1], single.extra_pos[0].unwrap()] {
+                assert_eq!(r.fit(area), r);
+            }
+        }
+    }
+
     #[test]
     fn legacy_cards_do_not_reappear_on_layout_import() {
         let area = Rect::new(0, 0, 1920, 1080);

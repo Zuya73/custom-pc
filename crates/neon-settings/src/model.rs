@@ -117,7 +117,7 @@ fn absolute_game_key(key: &str) -> bool {
     }
     matches!(key.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
 }
-fn game_key(path: &str) -> String {
+pub(crate) fn game_key(path: &str) -> String {
     path.trim_matches('"').replace('/', "\\").to_lowercase()
 }
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
