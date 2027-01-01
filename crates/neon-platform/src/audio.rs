@@ -16,6 +16,7 @@ use windows::{
 
 pub const BANDS: usize = 68;
 const N: usize = 4096;
+const INITIAL_PEAK: f32 = -40.;
 pub type Levels = [f32; BANDS];
 #[derive(Clone, Copy)]
 pub struct State {
@@ -44,7 +45,7 @@ impl Analyzer {
             fft,
             ring: [0.; N],
             cursor: 0,
-            peak: -40.,
+            peak: INITIAL_PEAK,
             bands: {
                 let rate = rate as f32;
                 let hi = 16000f32.min(rate * 0.47);
@@ -64,6 +65,11 @@ impl Analyzer {
     fn push(&mut self, v: f32) {
         self.ring[self.cursor] = if v.abs() <= 4. { v } else { 0. };
         self.cursor = (self.cursor + 1) % N;
+    }
+    fn reset(&mut self) {
+        self.ring.fill(0.);
+        self.cursor = 0;
+        self.peak = INITIAL_PEAK;
     }
     fn analyze(&mut self) -> Option<Levels> {
         if self.ring.iter().map(|x| x * x).sum::<f32>() < 1e-10 * N as f32 {
@@ -117,7 +123,14 @@ impl Format {
             match self.bytes {
                 2 => i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.,
                 3 => i32::from_le_bytes([0, b[0], b[1], b[2]]) as f32 / 2147483648.,
-                _ if self.float => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                _ if self.float => {
+                    let value = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    if value.abs() <= 4. {
+                        value
+                    } else {
+                        0.
+                    }
+                }
                 _ => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2147483648.,
             }
         };
@@ -126,7 +139,10 @@ impl Format {
             v = v * 0.55 + sample(1) * 0.45
         }
         if self.channels > 2 {
-            v = v * 0.8 + sample(2) * 0.2
+            // Include center, LFE and surround-only content on 5.1/7.1 endpoints.
+            // Keep the summed gain at unity for identical content on all channels.
+            let extra = (2..self.channels).map(sample).sum::<f32>();
+            v = v * 0.8 + extra * (0.2 / (self.channels - 2) as f32)
         }
         v
     }
@@ -215,7 +231,12 @@ unsafe fn capture(shared: &Shared, player: &mut Option<Player>) -> Result<()> {
         while count < rate / 4 && samples.GetNextPacketSize()? > 0 {
             let (mut p, mut n, mut flags) = (null_mut(), 0, 0);
             samples.GetBuffer(&mut p, &mut n, &mut flags, None, None)?;
-            if flags & 2 != 0 || p.is_null() {
+            if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 {
+                dsp.reset();
+                since = None;
+                shared.lock().unwrap().levels.fill(0.);
+            }
+            if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || p.is_null() {
                 for _ in 0..n {
                     dsp.push(0.)
                 }
@@ -241,9 +262,8 @@ unsafe fn capture(shared: &Shared, player: &mut Option<Player>) -> Result<()> {
                 {
                     shared.lock().unwrap().levels = levels
                 }
-            } else {
-                since = None;
-                dsp.ring.fill(0.);
+            } else if since.take().is_some() {
+                dsp.reset();
                 shared.lock().unwrap().levels = [0.; BANDS];
             }
         }
@@ -289,6 +309,41 @@ pub fn start(enabled: bool, media: bool) -> Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn all_surround_channels_contribute_without_amplifying_the_mix() {
+        for channels in [1, 2, 3, 6, 8] {
+            let f = Format {
+                bytes: 4,
+                stride: channels * 4,
+                channels,
+                float: true,
+            };
+            for channel in 0..channels {
+                let mut frame = vec![0u8; f.stride];
+                frame[channel * 4..][..4].copy_from_slice(&0.5f32.to_le_bytes());
+                assert!(f.mono(&frame) > 0.);
+            }
+            let mut frame = 0.5f32.to_le_bytes().repeat(channels);
+            assert!((f.mono(&frame) - 0.5).abs() < 1e-6);
+            if channels > 1 {
+                frame[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+                assert!(f.mono(&frame) > 0.);
+            }
+        }
+    }
+
+    #[test]
+    fn discontinuity_drops_old_samples_and_loudness_history() {
+        let mut dsp = Analyzer::new(48000);
+        for i in 0..N {
+            dsp.push((i as f32 * 0.05).sin());
+        }
+        assert!(dsp.analyze().is_some());
+        assert!(dsp.peak > INITIAL_PEAK);
+        dsp.reset();
+        assert!(dsp.analyze().is_none());
+        assert_eq!(dsp.peak, INITIAL_PEAK);
+    }
     #[test]
     fn silence_and_tone() {
         let mut dsp = Analyzer::new(48000);

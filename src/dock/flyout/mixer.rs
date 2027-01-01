@@ -276,8 +276,14 @@ impl Mixer {
         while let Ok(update) = self.recv.try_recv() {
             match update {
                 Update::Snapshot(Some(rows)) => {
-                    if self.drag.is_some() {
-                        continue;
+                    if let Some((id, _)) = &self.drag {
+                        if rows.iter().any(|row| row.id == *id) {
+                            // Keep the grabbed slider under the pointer.
+                            continue;
+                        }
+                        // A session or device can disappear during the gesture.
+                        // Never let the next movement target a replacement row.
+                        self.drag = None;
                     }
                     changed |= self.rows != rows || self.status.is_some();
                     self.rows = rows;
@@ -285,6 +291,7 @@ impl Mixer {
                     self.status = None;
                 }
                 Update::Snapshot(None) => {
+                    self.drag = None;
                     self.rows.clear();
                     self.page = 0;
                     self.status = Some("Устройство недоступно");
@@ -292,7 +299,7 @@ impl Mixer {
                 }
                 Update::Level(id, n, m) => {
                     if let Some(row) = self.rows.iter_mut().find(|r| r.id == id) {
-                        if self.drag.is_none() {
+                        if self.drag.as_ref().is_none_or(|(owner, _)| *owner != id) {
                             row.level = n;
                         }
                         row.muted = m;
@@ -338,13 +345,21 @@ impl Mixer {
         if n == *last {
             return;
         }
-        *last = n;
         if let Some(row) = self.rows.iter_mut().find(|r| r.id == *id) {
-            row.level = n;
-            let _ = self.send.send(Request {
-                id: id.clone(),
-                change: Change::Set(n),
-            });
+            if self
+                .send
+                .send(Request {
+                    id: id.clone(),
+                    change: Change::Set(n),
+                })
+                .is_ok()
+            {
+                *last = n;
+                row.level = n;
+            } else {
+                self.drag = None;
+                self.status = Some("Устройство недоступно");
+            }
         }
     }
     pub fn up(&mut self) {
@@ -524,6 +539,41 @@ mod tests {
             tx,
         )
     }
+    #[test]
+    fn mixer_drag_keeps_other_updates_and_stops_when_session_disappears() {
+        let (mut m, rx, tx) = sandbox();
+        assert!(m.down(38, FIRST_TRACK));
+        m.drag(START + TRACK);
+        assert_eq!(rx.try_recv().unwrap().id, "1");
+        tx.send(Update::Level("2".into(), 80, false)).unwrap();
+        tx.send(Update::Level("1".into(), 15, false)).unwrap();
+        assert!(m.tick());
+        assert_eq!(m.rows[0].level, 100);
+        assert_eq!(m.rows[1].level, 80);
+        tx.send(Update::Snapshot(Some(m.rows[1..].to_vec())))
+            .unwrap();
+        assert!(m.tick());
+        assert!(m.drag.is_none());
+        assert_eq!(m.rows[0].id, "2");
+        m.drag(START);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(m.rows[0].level, 80);
+        assert!(m.down(38, FIRST_TRACK));
+        tx.send(Update::Snapshot(None)).unwrap();
+        assert!(m.tick());
+        assert!(m.rows.is_empty() && m.drag.is_none());
+    }
+
+    #[test]
+    fn mixer_disconnected_worker_never_reports_an_unapplied_level() {
+        let (mut m, rx, _tx) = sandbox();
+        drop(rx);
+        assert!(m.down(38, FIRST_TRACK));
+        m.drag(START + TRACK);
+        assert_eq!(m.rows[0].level, 17);
+        assert!(m.drag.is_none() && m.status.is_some());
+    }
+
     #[test]
     fn mixer_profiles_render() {
         let (mut m, rx, _) = sandbox();

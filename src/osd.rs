@@ -158,6 +158,7 @@ struct Route {
 thread_local! {
     static ROUTE: std::cell::RefCell<Option<Route>>=const{std::cell::RefCell::new(None)};
     static HELD:std::cell::Cell<u8>=const{std::cell::Cell::new(0)};
+    static PASSED:std::cell::Cell<u8>=const{std::cell::Cell::new(0)};
 }
 // Called on the UI thread by the binding. Keep COM, rendering and waits out
 // of the keyboard callback. Only consume a press accepted by a live worker.
@@ -172,20 +173,35 @@ pub fn volume_key(key: u16, down: bool, modified: bool) -> bool {
     let held = HELD.get();
     if !down {
         HELD.set(held & !bit);
+        PASSED.set(PASSED.get() & !bit);
         return held & bit != 0;
     }
-    if modified {
+    // Keep auto-repeat and key-up with the same handler. Otherwise changing a
+    // modifier or filling the queue mid-press brings up both volume overlays.
+    if PASSED.get() & bit != 0 {
         return false;
     }
-    if command == Command::Toggle && held & bit != 0 {
+    let repeat = held & bit != 0;
+    if repeat && (modified || command == Command::Toggle) {
         return true;
     }
-    let accepted = ROUTE.with_borrow(|slot| {
-        slot.as_ref()
-            .is_some_and(|r| r.ready.load(Ordering::Acquire) && r.tx.try_send(command).is_ok())
-    });
+    let accepted = !modified
+        && ROUTE.with_borrow(|slot| {
+            slot.as_ref().is_some_and(|r| {
+                r.ready.load(Ordering::Acquire)
+                    && match r.tx.try_send(command) {
+                        Ok(()) => true,
+                        Err(std::sync::mpsc::TrySendError::Full(_)) => repeat,
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+                    }
+            })
+        });
     if accepted {
         HELD.set(held | bit);
+    } else {
+        // The worker may go away when the endpoint is disconnected.
+        HELD.set(held & !bit);
+        PASSED.set(PASSED.get() | bit);
     }
     accepted
 }
@@ -269,6 +285,7 @@ impl Worker {
         if self.bound != enabled {
             self.bound = enabled;
             HELD.set(0);
+            PASSED.set(0);
             ROUTE.set(enabled.then(|| self.route.clone()));
         }
     }
@@ -633,6 +650,32 @@ fn read_only_osd() {
 mod controls {
     use super::*;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    #[test]
+    fn held_volume_key_never_switches_overlays_on_modifiers_or_queue_pressure() {
+        let (tx, rx) = sync_channel(1);
+        let mut w = Worker {
+            route: Route {
+                tx,
+                ready: Arc::new(AtomicBool::new(true)),
+            },
+            events: channel().1,
+            bound: false,
+        };
+        w.bind(true);
+        assert!(volume_key(VK_VOLUME_UP, true, false));
+        assert!(volume_key(VK_VOLUME_UP, true, false));
+        assert!(volume_key(VK_VOLUME_UP, true, true));
+        assert_eq!(rx.try_recv(), Ok(Command::Louder));
+        assert!(volume_key(VK_VOLUME_UP, false, true));
+        assert!(!volume_key(VK_VOLUME_DOWN, true, true));
+        assert!(!volume_key(VK_VOLUME_DOWN, true, false));
+        assert!(!volume_key(VK_VOLUME_DOWN, false, false));
+        assert!(rx.try_recv().is_err());
+        assert!(volume_key(VK_VOLUME_DOWN, true, false));
+        drop(rx);
+        assert!(!volume_key(VK_VOLUME_DOWN, true, false));
+        assert!(!volume_key(VK_VOLUME_DOWN, false, false));
+    }
     #[test]
     fn safe_bounds_and_mute() {
         assert_eq!(target((99, false), Command::Louder), (100, false));
