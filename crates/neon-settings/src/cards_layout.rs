@@ -47,6 +47,10 @@ impl Settings {
     }
 
     pub fn slot_available(&self, i: usize, r: Rect) -> bool {
+        self.can_place(i, r, false)
+    }
+
+    fn can_place(&self, i: usize, r: Rect, moving_column: bool) -> bool {
         let seam = (self.card_scale(i) * 3 + 50) / 100;
         let overlaps = |p: Rect, margin: i32| {
             r.right() > p.x
@@ -57,6 +61,7 @@ impl Settings {
         !self.protected.is_some_and(|p| overlaps(p, 0))
             && !CARD_IDS.into_iter().any(|j| {
                 i != j
+                    && (!moving_column || !self.column[j])
                     && self.present_card(j)
                     && self.card_rect(j).is_some_and(|p| overlaps(p, seam))
             })
@@ -65,13 +70,26 @@ impl Settings {
     // Use the persistent ID, including for main widgets leaving a stack.
     pub fn free_card_slot(&self, i: usize, area: Rect) -> Rect {
         let (w, h) = self.card_size(i);
+        self.find_slot(i, area, (w, h), false).unwrap_or_else(|| {
+            let step = h - (self.card_scale(i) * 3 + 50) / 100;
+            Rect::new(area.x, area.y + i.saturating_sub(4) as i32 * step, w, h).fit(area)
+        })
+    }
+
+    fn find_slot(
+        &self,
+        i: usize,
+        area: Rect,
+        (w, h): (i32, i32),
+        moving_column: bool,
+    ) -> Option<Rect> {
         let step = h - (self.card_scale(i) * 3 + 50) / 100;
         for column in 0..(area.w / w).max(1) {
             for row in 0..=(area.h - h).max(0) / step {
                 let r =
                     Rect::new(area.right() - (column + 1) * w, area.y + row * step, w, h).fit(area);
-                if self.slot_available(i, r) {
-                    return r;
+                if self.can_place(i, r, moving_column) {
+                    return Some(r);
                 }
             }
         }
@@ -89,17 +107,18 @@ impl Settings {
         for y in ys {
             for x in xs.clone() {
                 let r = Rect::new(x, y, w, h);
-                if r.fit(area) == r && self.slot_available(i, r) {
-                    return r;
+                if r.fit(area) == r && self.can_place(i, r, moving_column) {
+                    return Some(r);
                 }
             }
         }
-        Rect::new(area.x, area.y + i.saturating_sub(4) as i32 * step, w, h).fit(area)
+        None
     }
 
     // The primary work area can stay exactly the same when another display
     // disappears. Leave reachable cards alone, including intentional overlaps.
     pub fn recover_cards(&mut self, area: Rect, work_for: impl Fn(Rect) -> Rect) {
+        let mut column_recovery = None;
         for i in CARD_IDS {
             let Some(r) = self.card_rect(i) else { continue };
             if r.fit(area) == r {
@@ -110,14 +129,23 @@ impl Settings {
             if next == r {
                 continue;
             }
+            if self.column[i] && self.present_card(i) {
+                column_recovery.get_or_insert((i, r, work));
+                continue;
+            }
             if self.present_card(i) && !self.slot_available(i, next) {
                 next = self.free_card_slot(i, work);
             }
             self.put_card(i, next);
         }
+        if let Some((i, target, work)) = column_recovery {
+            // A wrapped column is a single draggable unit. Recovering each
+            // member separately would undo collision checks on the next layout.
+            self.arrange_column(i, target, work, true);
+        }
     }
     // A tall column wraps beside itself and remains one draggable group.
-    fn arrange_column(&mut self, anchor: usize, target: Rect, area: Rect) {
+    fn arrange_column(&mut self, anchor: usize, target: Rect, area: Rect, recover: bool) {
         let mut ids = [0usize; CARD_IDS.len()];
         let mut len = 0;
         for i in CARD_IDS {
@@ -138,8 +166,19 @@ impl Settings {
         let x = target.x + (k as i32 / rows) * (w + 5);
         let y = target.y - (k as i32 % rows) * stride;
         let left = (area.x + (cols - 1) * (w + 5)).min((area.right() - w).max(area.x));
-        let x = x.clamp(left, (area.right() - w).max(left));
-        let y = y.clamp(area.y, (area.bottom() + gap - rows * stride).max(area.y));
+        let mut x = x.clamp(left, (area.right() - w).max(left));
+        let mut y = y.clamp(area.y, (area.bottom() + gap - rows * stride).max(area.y));
+        if recover {
+            let width = cols * (w + 5) - 5;
+            let height = rows * stride - gap;
+            let bounds = Rect::new(x + w - width, y, width, height);
+            if width <= area.w && height <= area.h && !self.can_place(anchor, bounds, true) {
+                if let Some(slot) = self.find_slot(anchor, area, (width, height), true) {
+                    x = slot.right() - w;
+                    y = slot.y;
+                }
+            }
+        }
         for (n, &i) in ids.iter().enumerate() {
             let n = n as i32;
             self.put_card(
@@ -156,7 +195,7 @@ impl Settings {
         let r = Rect::new(target.x, target.y, w, h).fit(area);
         self.put_card(i, r);
         if self.column[i] {
-            self.arrange_column(i, r, area)
+            self.arrange_column(i, r, area, false)
         } else if self.stacks[i] != 0 {
             for j in CARD_IDS {
                 if !self.column[j] && self.stacks[j] == self.stacks[i] && self.present_card(j) {
@@ -233,7 +272,7 @@ impl Settings {
         if let Some(i) = anchor {
             let r = self.card_rect(i).unwrap();
             let a = if r.fit(area) == r { area } else { work_for(r) };
-            self.arrange_column(i, r, a);
+            self.arrange_column(i, r, a, false);
         }
     }
     pub fn can_drag(&self, i: usize, separate: bool) -> bool {
@@ -295,7 +334,7 @@ impl Settings {
         self.widget_scale[i] = self.widget_scale[j];
         self.column[i] = true;
         self.column[j] = true;
-        self.arrange_column(j, anchor, work);
+        self.arrange_column(j, anchor, work, false);
         true
     }
     pub fn column_edges(&self, i: usize) -> (bool, bool) {
@@ -322,6 +361,46 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unplugged_column_does_not_cover_a_reachable_clock_after_reflow() {
+        let area = Rect::new(0, 0, 1920, 1032);
+        let secondary = Rect::new(1920, 0, 1280, 720);
+        let mut cfg = Settings::new(area);
+        cfg.panels[0].y = 154;
+        let clock = cfg.panels[0];
+        cfg.column[1..=2].fill(true);
+        cfg.move_card(1, Rect::new(2100, 0, 412, 154), secondary);
+        let before = cfg.panels;
+        cfg.recover_cards(area, |_| secondary);
+        assert_eq!(cfg.panels, before);
+        cfg.recover_cards(area, |_| area);
+        cfg.arrange_cards(area, |_| area);
+        assert_eq!(cfg.panels[0], clock);
+        assert_eq!(cfg.panels[1].x, cfg.panels[2].x);
+        assert_eq!(cfg.panels[1].bottom(), cfg.panels[2].y);
+        for i in 1..=2 {
+            assert_eq!(cfg.panels[i].fit(area), cfg.panels[i]);
+            assert!(cfg.slot_available(i, cfg.panels[i]));
+        }
+    }
+    #[test]
+    fn wrapped_column_recovers_outside_protected_strip_on_a_short_screen() {
+        let area = Rect::new(0, 0, 1920, 340);
+        let secondary = Rect::new(-1600, 0, 1600, 900);
+        let mut cfg = Settings::new(area);
+        cfg.column[..3].fill(true);
+        cfg.protected = Some(Rect::new(450, 0, 250, 340));
+        cfg.move_card(0, Rect::new(-1000, 0, 412, 154), secondary);
+        cfg.recover_cards(area, |_| area);
+        cfg.arrange_cards(area, |_| area);
+        assert!(cfg.panels[2].right() < cfg.panels[0].x);
+        for i in 0..3 {
+            assert!(cfg.panels[i].x >= 700);
+            assert_eq!(cfg.panels[i].fit(area), cfg.panels[i]);
+            assert!(cfg.slot_available(i, cfg.panels[i]));
+        }
+    }
+
     #[test]
     fn narrow_desktop_uses_space_between_cards_and_protected_strip() {
         let area = Rect::new(0, 0, 1024, 600);
